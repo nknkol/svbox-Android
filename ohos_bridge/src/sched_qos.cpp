@@ -419,6 +419,18 @@ std::string ResolveCpuset(const std::string& profile,
             appendUnique(topo.mediumCores);
             appendUnique(topo.bigCores);
         } else if (p == "balanced") {
+            // On 3-tier SoCs with plenty of big cores (e.g. Kirin X90: L=4 M=8 B=8),
+            // give balanced workloads a mix of big cores (reserving the top 2 big
+            // cores for host UI/compositor) + medium cores so single-threaded game
+            // loops aren't trapped exclusively on medium cores.
+            if (topo.bigCores.size() >= 4 && want >= 2) {
+                const size_t reserveBig = 2;
+                const size_t availBig = topo.bigCores.size() - reserveBig;
+                const size_t takeBig = std::min<size_t>(availBig, static_cast<size_t>(want / 2));
+                for (size_t i = 0; i < takeBig; ++i) {
+                    ranked.push_back(topo.bigCores[reserveBig + i]);
+                }
+            }
             appendUnique(topo.mediumCores);
             appendUnique(topo.bigCores);
             appendUnique(topo.littleCores);

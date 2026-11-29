@@ -56,3 +56,9 @@ ohos_bridge/build/
 ime_bridge/.tools/
 ime_bridge/build/
 ime_bridge/SvboxHostIme.apk
+
+# External user-supplied binary translators (never committed)
+Tango.zip
+tango_translator
+tango_pretranslator
+ubt_a32a64
