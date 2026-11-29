@@ -213,6 +213,20 @@ bool FileExists(const std::string& path) {
     return stat(path.c_str(), &st) == 0;
 }
 
+bool EntryExists(const std::string& path) {
+    struct stat st = {};
+    return lstat(path.c_str(), &st) == 0;
+}
+
+bool IsElf32Binary(const std::string& path) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    unsigned char hdr[5] = {};
+    ssize_t n = read(fd, hdr, sizeof(hdr));
+    close(fd);
+    return n == 5 && hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' && hdr[4] == 1;
+}
+
 void WriteFile(const std::string& path, const std::string& content) {
     std::ofstream f(path, std::ios::out | std::ios::trunc);
     if (f) {
@@ -1099,6 +1113,7 @@ bool CopyRegularFile(const std::string& src, const std::string& dst) {
     while ((r = read(inFd, buf, sizeof(buf))) > 0) {
         (void)write(outFd, buf, static_cast<size_t>(r));
     }
+    fchmod(outFd, ((st.st_mode & 0755) | 0644) & ~static_cast<mode_t>(0022));
     close(outFd);
     close(inFd);
     return true;
@@ -2927,6 +2942,10 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
         FileExists(hnpBin + "/audio.primary.svbox.so")
             ? (hnpBin + "/audio.primary.svbox.so")
             : (androidDir + "/audio_hal/audio.primary.svbox.so");
+    const std::string audioHal32 =
+        FileExists(hnpBin + "/audio.primary.svbox.32.so")
+            ? (hnpBin + "/audio.primary.svbox.32.so")
+            : (androidDir + "/audio_hal/audio.primary.svbox.32.so");
     const std::string audioSvc =
         FileExists(hnpBin + "/svbox-audio-service")
             ? (hnpBin + "/svbox-audio-service")
@@ -2971,46 +2990,52 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     }
     const std::string imgRedroid64 = sandboxFiles + "/images/redroid14/rootfs";
     const std::string imgRedroid3264 = sandboxFiles + "/images/redroid14_3264/rootfs";
-    const std::string extRedroid3264 = androidDir + "/rootfs14_3264";
+    const std::string imgRedroid3264Ready = sandboxFiles + "/images/redroid14_3264/.ready";
+    const std::string rootfs3264TarGz = androidDir + "/rootfs14_3264.tar.gz";
     const std::string imgAospPlay = sandboxFiles + "/images/aosp14_play/rootfs";
     const std::string sandboxRootfs = sandboxFiles + "/rootfs14";
-    const std::string externalRootfs = androidDir + "/rootfs14";
 
     auto hasRootfs = [](const std::string& dir) -> bool {
         return FileExists(dir + "/system/bin/surfaceflinger") || FileExists(dir + "/system/build.prop");
     };
+    auto hasUsableSandboxRootfs = [&](const std::string& dir) -> bool {
+        return hasRootfs(dir) && EntryExists(dir + "/system/bin/linker64");
+    };
 
     bool useSandboxTar = false;
+    bool useSandboxTar3264 = false;
     std::string rootfs;
     if (chosenBaseImage == "redroid14_3264") {
-        if (hasRootfs(imgRedroid3264)) {
+        if (hasUsableSandboxRootfs(imgRedroid3264) && FileExists(imgRedroid3264 + "/system/bin/app_process32")) {
             rootfs = imgRedroid3264;
-        } else if (hasRootfs(extRedroid3264)) {
-            rootfs = extRedroid3264;
+        } else if (FileExists(rootfs3264TarGz)) {
+            useSandboxTar3264 = true;
+            rootfs = imgRedroid3264;
         } else {
             return "未找到 Redroid 14 (32/64位) 镜像，请先在镜像管理中下载安装";
         }
-    } else if (chosenBaseImage == "aosp14_play" && hasRootfs(imgAospPlay)) {
+    } else if (chosenBaseImage == "aosp14_play" && hasUsableSandboxRootfs(imgAospPlay)) {
         rootfs = imgAospPlay;
     } else {
-        if (hasRootfs(imgRedroid64)) {
+        if (hasUsableSandboxRootfs(imgRedroid64)) {
             rootfs = imgRedroid64;
-        } else if (FileExists(sandboxRootfs + "/.imported_a14_v1") || FileExists(rootfsTar)) {
+        } else if (FileExists(sandboxRootfs + "/.imported_a14_v2") ||
+                   FileExists(sandboxRootfs + "/.imported_a14_v1") ||
+                   FileExists(rootfsTar)) {
             useSandboxTar = true;
             rootfs = sandboxRootfs;
-        } else if (hasRootfs(externalRootfs)) {
-            rootfs = externalRootfs;
         } else {
             return "未找到 Android 14 系统镜像，请先下载 Redroid 14 镜像";
         }
     }
+    (void)imgRedroid3264Ready;
 
     OH_LOG_INFO(LOG_APP, "AndroidRuntime::Start temp=%{public}s svbox=%{public}s img=%{public}s rootfs=%{public}s mode=%{public}s %dx%d",
                 sandboxTempDir.c_str(), resolvedSvbox.c_str(), chosenBaseImage.c_str(), rootfs.c_str(), mode.c_str(), width, height);
     if (!FileExists(resolvedSvbox)) return "Missing svbox binary: " + resolvedSvbox;
     if (!FileExists(binderd)) return "Missing svbox-binderd: " + binderd;
     if (!FileExists(propd)) return "Missing svbox-propd: " + propd;
-    if (!useSandboxTar && !hasRootfs(rootfs)) {
+    if (!useSandboxTar && !useSandboxTar3264 && !hasRootfs(rootfs)) {
         return "Missing Android 14 rootfs at: " + rootfs;
     }
 
@@ -3028,6 +3053,7 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     svboxPath_ = resolvedSvbox;
     qemuArmPath_ = resolvedQemuArm;
     audioHalPath_ = FileExists(audioHal) ? audioHal : "";
+    audioHal32Path_ = FileExists(audioHal32) ? audioHal32 : "";
     audioSvcPath_ = FileExists(audioSvc) ? audioSvc : "";
     cameraSvcPath_ = FileExists(cameraSvc) ? cameraSvc : "";
     sensorsSvcPath_ = FileExists(sensorsSvc) ? sensorsSvc : "";
@@ -3035,7 +3061,8 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     gpuGuest32Dir_ = gpuGuest32Dir;
     androidDir_ = androidDir;
     rootfs_ = rootfs;
-    has32Bit_ = (!useSandboxTar && FileExists(rootfs + "/system/bin/app_process32") && !qemuArmPath_.empty());
+    has32Bit_ = ((useSandboxTar3264 || (!useSandboxTar && FileExists(rootfs + "/system/bin/app_process32"))) &&
+                 !qemuArmPath_.empty());
     OH_LOG_INFO(LOG_APP, "AndroidRuntime::Start 32-bit support=%{public}d qemu=%{public}s gpu32=%{public}s",
                 has32Bit_ ? 1 : 0, qemuArmPath_.c_str(), gpuGuest32Dir_.c_str());
     gmsLayerDir_.clear();
@@ -4222,6 +4249,30 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         WriteFile(rootfs_ + "/.imported_a14_v2", "ok\n");
         logLine("Rootfs14 import complete -> " + rootfs_ + " (" + diagMsg + ")");
     }
+    const std::string img3264Dir = sandboxFiles_ + "/images/redroid14_3264";
+    const std::string rootfs3264TarGz = androidDir_ + "/rootfs14_3264.tar.gz";
+    if (rootfs_ == img3264Dir + "/rootfs" &&
+        (!FileExists(img3264Dir + "/.ready") ||
+         !EntryExists(rootfs_ + "/system/bin/linker64") ||
+         !EntryExists(rootfs_ + "/system/bin/linker")) &&
+        FileExists(rootfs3264TarGz)) {
+        logLine("Importing Redroid 14 (32/64-bit) rootfs into sandbox from " + rootfs3264TarGz + " ...");
+        SetStatus("正在导入 Redroid 14 (32/64位) 镜像到应用沙盒（约 10 秒）...");
+        RemoveDirRecursive(rootfs_);
+        MkdirP(rootfs_);
+        std::string extRes = ExtractTarGzSync(rootfs3264TarGz, rootfs_);
+        if (extRes.rfind("OK:", 0) != 0 ||
+            !EntryExists(rootfs_ + "/system/bin/linker64") ||
+            !EntryExists(rootfs_ + "/system/bin/linker") ||
+            !FileExists(rootfs_ + "/system/bin/app_process32")) {
+            logLine("Rootfs14_3264 import failed: " + extRes);
+            SetStatus("Redroid 14 (32/64位) 镜像导入失败: " + extRes);
+            running_.store(false);
+            return;
+        }
+        WriteFile(img3264Dir + "/.ready", "image=redroid/redroid:14.0.0-latest\n");
+        logLine("Rootfs14_3264 import complete -> " + rootfs_ + " (" + extRes + ")");
+    }
 
     static const char* kGuestGpuLibs[] = {
         "libandroidemu.so",
@@ -4422,6 +4473,13 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             MkdirP(injectLayer_ + "/vendor/lib64/hw");
             const std::string dst = injectLayer_ + "/vendor/lib64/hw/audio.primary.default.so";
             if (CopyRegularFile(audioHalPath_, dst)) {
+                chmod(dst.c_str(), 0644);
+            }
+        }
+        if (has32Bit_ && !audioHal32Path_.empty() && FileExists(audioHal32Path_)) {
+            MkdirP(injectLayer_ + "/vendor/lib/hw");
+            const std::string dst = injectLayer_ + "/vendor/lib/hw/audio.primary.default.so";
+            if (CopyRegularFile(audioHal32Path_, dst)) {
                 chmod(dst.c_str(), 0644);
             }
         }
@@ -4695,9 +4753,22 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             struct stat lst1 = {}, lst2 = {};
             int r1 = lstat((rootfs_ + "/system/bin/linker64").c_str(), &lst1);
             int r2 = lstat((rootfs_ + "/system/lib64/libc.so").c_str(), &lst2);
-            logLine("Rootfs link check: linker64(r=" + std::to_string(r1) + ",islnk=" +
-                    std::to_string(r1 == 0 && S_ISLNK(lst1.st_mode)) + ") libc(r=" + std::to_string(r2) +
-                    ",islnk=" + std::to_string(r2 == 0 && S_ISLNK(lst2.st_mode)) + ")");
+            std::string linkDiag = "Rootfs link check: linker64(r=" + std::to_string(r1) + ",islnk=" +
+                    std::to_string(r1 == 0 && S_ISLNK(lst1.st_mode)) + ",mode=" +
+                    std::to_string(r1 == 0 ? static_cast<int>(lst1.st_mode & 0777) : 0) +
+                    ") libc64(r=" + std::to_string(r2) +
+                    ",islnk=" + std::to_string(r2 == 0 && S_ISLNK(lst2.st_mode)) + ")";
+            if (has32Bit_) {
+                struct stat lst3 = {}, lst4 = {};
+                int r3 = lstat((rootfs_ + "/system/bin/linker").c_str(), &lst3);
+                int r4 = lstat((rootfs_ + "/system/lib/libc.so").c_str(), &lst4);
+                linkDiag += " linker32(r=" + std::to_string(r3) + ",islnk=" +
+                            std::to_string(r3 == 0 && S_ISLNK(lst3.st_mode)) + ",mode=" +
+                            std::to_string(r3 == 0 ? static_cast<int>(lst3.st_mode & 0777) : 0) +
+                            ") libc32(r=" + std::to_string(r4) + ",islnk=" +
+                            std::to_string(r4 == 0 && S_ISLNK(lst4.st_mode)) + ")";
+            }
+            logLine(linkDiag);
             // If sandbox extracted symlinks as regular files, ensure linker64 resolves
             // libc/libdl/libm from canonical /apex/com.android.runtime/${LIB}/bionic first.
             if (r2 == 0 && !S_ISLNK(lst2.st_mode)) {
@@ -4748,6 +4819,16 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "/apex/com.android.i18n/lib64:/apex/com.android.media/lib64:"
         "/apex/com.android.media.swcodec/lib64:/apex/com.android.neuralnetworks/lib64:"
         "/apex/com.android.resolv/lib64:/apex/com.android.tethering/lib64";
+    const std::string sfLdPath32 =
+        "LD_LIBRARY_PATH=/system/lib:/system_ext/lib:/product/lib:"
+        "/vendor/lib:/vendor/lib/egl:/vendor/lib/hw:"
+        "/apex/com.android.vndk.v34/lib:/apex/com.android.vndk.current/lib:"
+        "/apex/com.android.art/lib:/apex/com.android.adbd/lib:"
+        "/apex/com.android.runtime/lib:/apex/com.android.runtime/lib/bionic:"
+        "/apex/com.android.os.statsd/lib:/apex/com.android.conscrypt/lib:"
+        "/apex/com.android.i18n/lib:/apex/com.android.media/lib:"
+        "/apex/com.android.media.swcodec/lib:/apex/com.android.neuralnetworks/lib:"
+        "/apex/com.android.resolv/lib:/apex/com.android.tethering/lib";
 
     // 4. Graphics HALs
     runSvbox("hidl_alloc", { "-e", sfLdPath, "system/bin/hw/android.hidl.allocator@1.0-service" });
@@ -4814,8 +4895,10 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             SleepCancelableMs(8);
         };
         if (useRealAudio) {
-            launchPaced("audio_hal", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.audio.service" });
-            SleepCancelableMs(80);
+            const bool audioHalIs32 = IsElf32Binary(rootfs_ + "/vendor/bin/hw/android.hardware.audio.service");
+            launchPaced("audio_hal", { "-e", audioHalIs32 ? sfLdPath32 : sfLdPath,
+                                       "vendor/bin/hw/android.hardware.audio.service" });
+            SleepCancelableMs(audioHalIs32 ? 200 : 80);
             launchPaced("audioserver", { "-e", sfLdPath, "system/bin/audioserver" });
         }
         if (FileExists(rootfs_ + "/system/bin/cameraserver")) {
@@ -4823,6 +4906,12 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         }
         if (FileExists(rootfs_ + "/system/bin/mediaextractor")) {
             launchPaced("mediaextractor", { "system/bin/mediaextractor" });
+        }
+        if (FileExists(rootfs_ + "/vendor/bin/hw/android.hardware.media.omx@1.0-service")) {
+            const bool omxIs32 = IsElf32Binary(rootfs_ + "/vendor/bin/hw/android.hardware.media.omx@1.0-service");
+            launchPaced("media_omx", { "-e", omxIs32 ? sfLdPath32 : sfLdPath,
+                                       "vendor/bin/hw/android.hardware.media.omx@1.0-service" });
+            SleepCancelableMs(omxIs32 ? 120 : 40);
         }
         if (FileExists(rootfs_ + "/system/bin/mediaserver")) {
             launchPaced("mediaserver", { "system/bin/mediaserver" });
@@ -6358,6 +6447,7 @@ std::string AndroidRuntime::ExtractTarGzSync(const std::string& tarGzPath,
         }
     }
 
+    int matOk = 0;
     for (int pass = 0; pass < 3 && !deferredSymlinks.empty(); ++pass) {
         std::vector<std::pair<std::string, std::string>> stillPending;
         for (const auto& kv : deferredSymlinks) {
@@ -6365,7 +6455,14 @@ std::string AndroidRuntime::ExtractTarGzSync(const std::string& tarGzPath,
             std::string srcFull = ResolveAndroidTarget(outDir, kv.first, kv.second);
             struct stat tst = {};
             if (!srcFull.empty() && stat(srcFull.c_str(), &tst) == 0 && S_ISREG(tst.st_mode)) {
-                if (link(srcFull.c_str(), dstFull.c_str()) != 0 && !CopyRegularFile(srcFull, dstFull)) {
+                size_t dslash = dstFull.rfind('/');
+                if (dslash != std::string::npos) {
+                    MkdirP(dstFull.substr(0, dslash));
+                }
+                unlink(dstFull.c_str());
+                if (link(srcFull.c_str(), dstFull.c_str()) == 0 || CopyRegularFile(srcFull, dstFull)) {
+                    matOk++;
+                } else {
                     stillPending.push_back(kv);
                 }
             } else {
@@ -6376,5 +6473,5 @@ std::string AndroidRuntime::ExtractTarGzSync(const std::string& tarGzPath,
         deferredSymlinks.swap(stillPending);
     }
 
-    return "OK:" + std::to_string(filesExtracted);
+    return "OK:" + std::to_string(filesExtracted) + ":mat=" + std::to_string(matOk);
 }
