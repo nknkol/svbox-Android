@@ -16,8 +16,10 @@ import {
   Spacing
 } from '../common/DesignTokens';
 import {
+  CtrlVKeyTracker,
+  pasteFromCtrlV,
   pasteHostClipboardToAndroid,
-  syncHostClipboardToAndroid
+  pollSharedWmEvents
 } from '../common/InputBridgeHelper';
 import { hostImeManager } from '../common/HostImeController';
 import { getDeviceFormFactor, supportsPcKeymap } from '../common/DeviceProfile';
@@ -31,7 +33,7 @@ import {
   KeymapHintLayer,
   MacroAutomationOverlay
 } from '../components/KeymapOverlay';
-import { getSlotWindow } from '../common/WindowHelper';
+import { getSlotWindow, snapWindowToStageAspect, WindowSnapResult } from '../common/WindowHelper';
 import { DeviceInstance, instanceManager } from '../model/InstanceModel';
 
 const TAG: string = 'SvboxEmuPage';
@@ -55,7 +57,9 @@ interface RotationReply {
 struct EmulatorWindowPage {
   @LocalStorageProp('sandboxTempDir') sandboxTempDir: string = '';
   @LocalStorageProp('sandboxFilesDir') sandboxFilesDir: string = '';
-  @LocalStorageProp('decorRightAvoidVp') decorRightAvoidVp: number = 152;
+  @LocalStorageProp('decorRightAvoidVp') decorRightAvoidVp: number = 124;
+  @LocalStorageProp('winPxW') @Watch('onWinPxChanged') winPxW: number = 0;
+  @LocalStorageProp('winPxH') @Watch('onWinPxChanged') winPxH: number = 0;
   @LocalStorageProp('emuInstanceName') emuInstanceName: string = '';
   @LocalStorageProp('emuInstanceId') emuInstanceId: string = '';
   @StorageProp('hostImeAttachedSlot') hostImeAttachedSlot: number = -1;
@@ -76,8 +80,15 @@ struct EmulatorWindowPage {
   @State private showMacroPanel: boolean = false;
 
   private pollTimer: number = -1;
+  private snapDebounceTimer: number = -1;
+  private snapInFlight: boolean = false;
+  private ignoreSnapUntilMs: number = 0;
+  private lastSnapW: number = 0;
+  private lastSnapH: number = 0;
   private rotSynced: boolean = false;
   private manualRotating: boolean = false;
+  private notifiedZygoteErr: boolean = false;
+  private ctrlVTracker: CtrlVKeyTracker = new CtrlVKeyTracker();
   private svboxPath: string = '/storage/Users/currentUser/Workspace/svbox/build/svbox';
   private androidDir: string = '/storage/Users/currentUser/Workspace/svbox-Android';
 
@@ -112,20 +123,28 @@ struct EmulatorWindowPage {
     const padW: number = Math.max(120, this.stageW);
     const padH: number = Math.max(120, this.stageH);
     const aspect: number = this.visualW() / Math.max(1, this.visualH());
-    if (padW / padH > aspect) {
-      return Math.floor(padH * aspect);
+    const stageAspect: number = padW / padH;
+    if (Math.abs(stageAspect - aspect) / aspect < 0.015) {
+      return padW;
     }
-    return Math.floor(padW);
+    if (stageAspect > aspect) {
+      return padH * aspect;
+    }
+    return padW;
   }
 
   private computeFitHeight(): number {
     const padW: number = Math.max(120, this.stageW);
     const padH: number = Math.max(120, this.stageH);
     const aspect: number = this.visualW() / Math.max(1, this.visualH());
-    if (padW / padH > aspect) {
-      return Math.floor(padH);
+    const stageAspect: number = padW / padH;
+    if (Math.abs(stageAspect - aspect) / aspect < 0.015) {
+      return padH;
     }
-    return Math.floor(padW / aspect);
+    if (stageAspect > aspect) {
+      return padH;
+    }
+    return padW / aspect;
   }
 
   // Unrotated XComponent dimensions (when rotated -90 deg, width/height swap visually to fitW x fitH)
@@ -138,7 +157,15 @@ struct EmulatorWindowPage {
   }
 
   private availBarVp(): number {
-    return Math.max(0, this.barVpW - Math.max(152, this.decorRightAvoidVp) - 24);
+    return Math.max(0, this.barVpW - Math.max(120, this.decorRightAvoidVp) - 20);
+  }
+
+  private showIconInBar(): boolean {
+    return this.availBarVp() >= 156;
+  }
+
+  private showTitleInBar(): boolean {
+    return this.availBarVp() >= 204;
   }
 
   private showRecentsInBar(): boolean {
@@ -165,26 +192,82 @@ struct EmulatorWindowPage {
     return this.availBarVp() >= 468;
   }
 
+  private measureChromePx(): number | undefined {
+    if (this.winPxH <= 0 || this.stageH <= 100) return undefined;
+    try {
+      const stagePxH: number = Math.round(this.getUIContext().vp2px(this.stageH));
+      const diff: number = this.winPxH - stagePxH;
+      if (diff > 20 && diff < 260) {
+        return diff;
+      }
+    } catch (_e) {
+    }
+    return undefined;
+  }
+
+  private onWinPxChanged(): void {
+    if (getDeviceFormFactor() === 'phone') return;
+    if (this.winPxW <= 100 || this.winPxH <= 100) return;
+    if (Date.now() < this.ignoreSnapUntilMs) return;
+    if (Math.abs(this.winPxW - this.lastSnapW) <= 1 && Math.abs(this.winPxH - this.lastSnapH) <= 1) {
+      return;
+    }
+    if (this.snapDebounceTimer !== -1) {
+      clearTimeout(this.snapDebounceTimer);
+    }
+    this.snapDebounceTimer = setTimeout(() => {
+      this.snapDebounceTimer = -1;
+      this.runAspectSnap();
+    }, 90);
+  }
+
+  private async runAspectSnap(): Promise<void> {
+    if (this.snapInFlight || getDeviceFormFactor() === 'phone') return;
+    const win: window.Window | undefined = getSlotWindow(0);
+    if (!win) return;
+    this.snapInFlight = true;
+    try {
+      const res: WindowSnapResult = await snapWindowToStageAspect(
+        win,
+        this.visualW(),
+        this.visualH(),
+        ControlSize.EMU_BAR_H,
+        this.measureChromePx()
+      );
+      if (res.width > 0 && res.height > 0) {
+        this.lastSnapW = res.width;
+        this.lastSnapH = res.height;
+        if (res.resized) {
+          this.ignoreSnapUntilMs = Date.now() + 260;
+        }
+      }
+    } catch (_e) {
+    } finally {
+      this.snapInFlight = false;
+    }
+  }
+
   private async applyEmulatorAspectLock(resizeWindow: boolean): Promise<void> {
     if (getDeviceFormFactor() === 'phone') return;
     const win: window.Window | undefined = getSlotWindow(0);
     if (!win) return;
-    let barPx: number = 80;
-    try {
-      barPx = Math.round(this.getUIContext().vp2px(ControlSize.EMU_BAR_H));
-    } catch (_e) {
-    }
     const vw: number = this.visualW();
     const vh: number = this.visualH();
     const isLand: boolean = vw > vh;
-    const targetW: number = isLand ? 1480 : 760;
-    const stageH: number = Math.round(targetW * (vh / Math.max(1, vw)));
-    const targetH: number = stageH + barPx;
-    const ratio: number = targetW / Math.max(1, targetH);
+    const explicitW: number | undefined = resizeWindow ? (isLand ? 1480 : 760) : undefined;
     try {
-      await win.setContentAspectRatio(ratio, false, false);
-      if (resizeWindow) {
-        await win.resize(targetW, targetH);
+      this.ignoreSnapUntilMs = Date.now() + 320;
+      const res: WindowSnapResult = await snapWindowToStageAspect(
+        win,
+        vw,
+        vh,
+        ControlSize.EMU_BAR_H,
+        this.measureChromePx(),
+        explicitW
+      );
+      if (res.width > 0 && res.height > 0) {
+        this.lastSnapW = res.width;
+        this.lastSnapH = res.height;
       }
     } catch (err) {
       hilog.warn(0x0000, TAG, 'applyEmulatorAspectLock warn: %{public}s', String(err));
@@ -251,7 +334,6 @@ struct EmulatorWindowPage {
     }
     const attachedNow: boolean = await hostImeManager.toggleManualAttach(0);
     if (attachedNow) {
-      syncHostClipboardToAndroid(false);
       this.showToast('已直接接管鸿蒙系统输入法，可直接打字');
     } else {
       this.showToast('已释放鸿蒙输入法，恢复键鼠直通');
@@ -293,6 +375,9 @@ struct EmulatorWindowPage {
     }
 
     try {
+      native.setCtrlVHandler(0, (slot: number): void => {
+        pasteFromCtrlV(slot);
+      });
       native.setDisplayVisible(0, true);
       if (native.isWmAgentReady()) {
         native.wmRpcAsync('FOCUS_DISPLAY 0');
@@ -315,6 +400,9 @@ struct EmulatorWindowPage {
             this.syncDisplayRotationFromGuest();
           }
         }
+        if (cur.wmAgentReady) {
+          pollSharedWmEvents();
+        }
         if (this.fps !== cur.fps) this.fps = cur.fps;
         if (cur.width > 0 && cur.height > 0 && (this.dispW !== cur.width || this.dispH !== cur.height)) {
           this.dispW = cur.width;
@@ -333,7 +421,16 @@ struct EmulatorWindowPage {
             this.refreshRate !== cur.refreshRate) {
           this.refreshRate = cur.refreshRate;
         }
-        if (this.statusText !== cur.statusText) this.statusText = cur.statusText;
+        if (this.statusText !== cur.statusText) {
+          this.statusText = cur.statusText;
+          if (cur.statusText.indexOf('Zygote64 启动异常退出') >= 0 && !this.notifiedZygoteErr) {
+            this.notifiedZygoteErr = true;
+            this.showToast(cur.statusText);
+          }
+        }
+        if (!cur.running) {
+          this.notifiedZygoteErr = false;
+        }
       } catch (_e) {
       }
     }, 250);
@@ -344,7 +441,13 @@ struct EmulatorWindowPage {
       clearInterval(this.pollTimer);
       this.pollTimer = -1;
     }
+    if (this.snapDebounceTimer !== -1) {
+      clearTimeout(this.snapDebounceTimer);
+      this.snapDebounceTimer = -1;
+    }
     try {
+      this.ctrlVTracker.reset();
+      native.clearCtrlVHandler(0);
       hostImeManager.setWindowActive(0, false);
       native.setKeymapConfig(0, false, '');
       native.setDisplayVisible(0, false);
@@ -440,9 +543,6 @@ struct EmulatorWindowPage {
           .enabled(this.wmAgentReady)
           .onClick(() => { this.handlePopOutCurrentApp(); })
       }
-      MenuItem({ content: '粘贴鸿蒙剪贴板到 Android' })
-        .enabled(this.wmAgentReady)
-        .onClick(() => { this.handlePasteClipboard(); })
       if (supportsPcKeymap()) {
         MenuItem({ content: this.keymapProfile.enabled ? '关闭键鼠映射' : '开启键鼠映射' })
           .onClick(() => { this.toggleKeymapEnabled(); })
@@ -530,27 +630,31 @@ struct EmulatorWindowPage {
       // Responsive HarmonyOS PC Top Toolbar (40vp): collapses secondary items into More (⋮) to prevent clipping
       Row({ space: Spacing.XS }) {
         Row({ space: Spacing.SM }) {
-          Stack({ alignContent: Alignment.Center }) {
-            Column()
-              .width(24)
-              .height(24)
-              .borderRadius(Radius.BADGE)
-              .backgroundColor($r('sys.color.brand'))
-            SymbolGlyph($r('sys.symbol.pad_fill'))
-              .fontSize(IconSize.XS)
-              .fontColor([$r('sys.color.icon_on_primary')])
+          if (this.showIconInBar()) {
+            Stack({ alignContent: Alignment.Center }) {
+              Column()
+                .width(24)
+                .height(24)
+                .borderRadius(Radius.BADGE)
+                .backgroundColor($r('sys.color.brand'))
+              SymbolGlyph($r('sys.symbol.pad_fill'))
+                .fontSize(IconSize.XS)
+                .fontColor([$r('sys.color.icon_on_primary')])
+            }
+            .width(24)
+            .height(24)
+            .flexShrink(0)
           }
-          .width(24)
-          .height(24)
-          .flexShrink(0)
 
-          Text(this.emuInstanceName.length > 0 ? this.emuInstanceName : 'Android 14 · 默认设备')
-            .fontSize(FontSize.BODY_MD)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('sys.color.font_primary'))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
-            .layoutWeight(1)
+          if (this.showTitleInBar()) {
+            Text(this.emuInstanceName.length > 0 ? this.emuInstanceName : 'Android 14 · 默认设备')
+              .fontSize(FontSize.BODY_MD)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_primary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+          }
 
           if (this.showFpsInBar()) {
             Text(`${this.fps}/${this.refreshRate}Hz`)
@@ -598,6 +702,25 @@ struct EmulatorWindowPage {
             this.topIconBtn($r('sys.symbol.arrow_up_right'), false, () => { this.handlePopOutCurrentApp(); })
           }
 
+          PasteButton({
+            icon: PasteIconStyle.LINES,
+            buttonType: ButtonType.Normal
+          })
+            .width(ControlSize.BTN_SM)
+            .height(ControlSize.BTN_SM)
+            .iconSize(IconSize.SM)
+            .iconColor($r('sys.color.icon_primary'))
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .borderRadius(Radius.SM)
+            .enabled(this.wmAgentReady)
+            .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
+              if (result === PasteButtonOnClickResult.SUCCESS) {
+                this.handlePasteClipboard();
+              } else {
+                this.showToast('剪贴板授权失败，请直接按 Ctrl+V 粘贴');
+              }
+            })
+
           Button({ type: ButtonType.Normal }) {
             SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
               .fontSize(IconSize.SM)
@@ -617,7 +740,7 @@ struct EmulatorWindowPage {
       }
       .width('100%')
       .height(ControlSize.EMU_BAR_H)
-      .padding({ left: Spacing.MD, right: Math.max(152, this.decorRightAvoidVp) })
+      .padding({ left: Spacing.MD, right: Math.max(120, this.decorRightAvoidVp) })
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: { bottom: 0.6 }, color: $r('sys.color.comp_divider') })
       .alignItems(VerticalAlign.Center)
@@ -637,6 +760,7 @@ struct EmulatorWindowPage {
         })
           .focusable(true)
           .defaultFocus(true)
+          .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, 0))
           .width(this.surfaceBoxW())
           .height(this.surfaceBoxH())
           .rotate({ angle: this.surfaceRotateAngle() })
@@ -706,5 +830,6 @@ struct EmulatorWindowPage {
     .width('100%')
     .height('100%')
     .backgroundColor('#0D0F14')
+    .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, 0))
   }
 }

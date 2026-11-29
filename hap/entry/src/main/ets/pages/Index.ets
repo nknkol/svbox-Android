@@ -29,7 +29,10 @@ import {
   Spacing
 } from '../common/DesignTokens';
 import { arrangeOpenWindows } from '../common/WindowHelper';
-import { applyAndroidClipboardToHost } from '../common/InputBridgeHelper';
+import {
+  pollSharedWmEvents,
+  registerCrossAppLaunchHandler
+} from '../common/InputBridgeHelper';
 import {
   getDeviceFormLabel,
   isMobileDevice,
@@ -45,6 +48,7 @@ import {
 } from '../model/InstanceModel';
 import { CreateInstanceSheet } from '../components/CreateInstanceDialog';
 import { DeviceSettingsSheet } from '../components/DeviceSettingsDialog';
+import { GmsRegisterSheet } from '../components/GmsRegisterDialog';
 import { RenameDialog } from '../components/RenameDialog';
 import { BackupRestoreSheet } from '../components/BackupRestoreDialog';
 import { GlobalSettingsSheet } from '../components/GlobalSettingsDialog';
@@ -84,6 +88,7 @@ struct Index {
   // Half-Modal Sheet Visibility & Context
   @State private showCreateSheet: boolean = false;
   @State private showDeviceSettingsSheet: boolean = false;
+  @State private showGmsRegisterSheet: boolean = false;
   @State private showBackupSheet: boolean = false;
   @State private showGlobalSettingsSheet: boolean = false;
   @State private editingInstance: DeviceInstance | undefined = undefined;
@@ -105,6 +110,7 @@ struct Index {
   @State private gpuRenderer: string = '';
   @State private statusText: string = '就绪';
   @State private cloningBusy: boolean = false;
+  @State private stoppingBusy: boolean = false;
 
   // Integrated Apps Center State
   @State private iconsDir: string = '';
@@ -133,7 +139,8 @@ struct Index {
 
   private showToast(msg: string): void {
     try {
-      this.getUIContext().getPromptAction().showToast({ message: msg, duration: 2200 });
+      const dur: number = msg.length > 36 ? 4500 : 2400;
+      this.getUIContext().getPromptAction().showToast({ message: msg, duration: dur });
     } catch (_e) {
     }
   }
@@ -302,6 +309,10 @@ struct Index {
       }
     }
 
+    registerCrossAppLaunchHandler((pkg: string, comp: string, label: string, taskId: number): void => {
+      this.openAndroidAppWindow(pkg, comp, label, taskId);
+    });
+
     this.pollTimer = setInterval(() => {
       this.pollRuntime();
     }, 500);
@@ -376,11 +387,12 @@ struct Index {
           if (mode === 'bootanim' || mode === 'full') {
             this.startDeviceInstance(target, mode);
           } else if (mode === 'restart') {
-            native.stopContainer();
             this.running = false;
-            setTimeout(() => {
+            native.stopContainerAsync().then(() => {
               this.startDeviceInstance(target, 'full');
-            }, 320);
+            }).catch(() => {
+              this.startDeviceInstance(target, 'full');
+            });
           }
         }
       }
@@ -545,30 +557,7 @@ struct Index {
   }
 
   private drainWmEvents(): void {
-    try {
-      const raw: string = native.pollWmEvents();
-      if (!raw || raw === '[]') return;
-      const items: Record<string, Object>[] = JSON.parse(raw) as Record<string, Object>[];
-      for (let i: number = 0; i < items.length; i++) {
-        const ev: Record<string, Object> = items[i];
-        const evName: string = String(ev['event'] ?? '');
-        const pkg: string = String(ev['packageName'] ?? '');
-        if (evName === 'CROSS_APP_LAUNCH' && pkg.length > 0) {
-          this.openAndroidAppWindow(
-            pkg,
-            String(ev['component'] ?? ''),
-            String(ev['label'] ?? pkg),
-            Number(ev['taskId'] ?? -1)
-          );
-        } else if (evName === 'CLIPBOARD_CHANGED') {
-          const b64: string = String(ev['b64'] ?? '');
-          if (b64.length > 0) {
-            applyAndroidClipboardToHost(b64);
-          }
-        }
-      }
-    } catch (_e) {
-    }
+    pollSharedWmEvents();
   }
 
   private async openAndroidAppWindow(pkg: string, comp: string, label: string, moveTaskId: number): Promise<void> {
@@ -582,7 +571,8 @@ struct Index {
           AppStorage.setOrCreate<number>('refreshRate', primary.refreshRate);
           native.setInstanceConfig(
             primary.id, primary.dataSubdir, primary.dpi, primary.enableAudio,
-            primary.enableRoot, primary.deviceBrand, primary.deviceModel, primary.adbPort, primary.enableGms
+            primary.enableRoot, primary.deviceBrand, primary.deviceModel, primary.adbPort,
+            primary.enableGms, primary.gmsMode
           );
           native.setResourceConfig(
             primary.profile, '', primary.memLimitMb, primary.diskLimitGb, primary.cpuCores
@@ -651,14 +641,16 @@ struct Index {
         secondaryButton: {
           value: '切换并启动',
           action: () => {
-            native.stopContainer();
             this.running = false;
             this.appsFetchedOnce = false;
             this.appList = [];
             AppStorage.setOrCreate<AndroidAppItem[]>('androidApps', []);
-            setTimeout(() => {
+            this.statusText = '正在停止当前设备...';
+            native.stopContainerAsync().then(() => {
               this.doStartDeviceInstance(inst, bootMode);
-            }, 350);
+            }).catch(() => {
+              this.doStartDeviceInstance(inst, bootMode);
+            });
           }
         }
       });
@@ -680,7 +672,8 @@ struct Index {
         inst.deviceBrand,
         inst.deviceModel,
         inst.adbPort,
-        inst.enableGms
+        inst.enableGms,
+        inst.gmsMode
       );
       native.setResourceConfig(inst.profile, '', inst.memLimitMb, inst.diskLimitGb, inst.cpuCores);
       native.setGpuMode(inst.gpuMode);
@@ -710,9 +703,14 @@ struct Index {
     }
   }
 
-  private stopActiveInstance(): void {
+  private async stopActiveInstance(): Promise<void> {
+    if (this.stoppingBusy) {
+      return;
+    }
+    this.stoppingBusy = true;
+    this.statusText = '正在停止设备...';
     try {
-      this.statusText = native.stopContainer();
+      this.statusText = await native.stopContainerAsync();
       this.runAnimated(Motion.SPRING_SMOOTH, Motion.DUR_SHORT, () => {
         this.running = false;
         this.paused = false;
@@ -725,6 +723,8 @@ struct Index {
       this.showToast('设备已关闭');
     } catch (e) {
       this.showToast(`停止失败：${String(e)}`);
+    } finally {
+      this.stoppingBusy = false;
     }
   }
 
@@ -782,13 +782,14 @@ struct Index {
     }
   }
 
-  private cleanDeviceDisk(inst: DeviceInstance): void {
+  private async cleanDeviceDisk(inst: DeviceInstance): Promise<void> {
     if (this.isInstanceRunning(inst)) {
       this.showToast('请先停止该设备后再执行磁盘清理');
       return;
     }
+    this.showToast(`正在清理「${inst.name}」缓存...`);
     try {
-      const freed: number = native.cleanInstanceCache(this.getSandboxFilesDir(), inst.dataSubdir);
+      const freed: number = await native.cleanInstanceCacheAsync(this.getSandboxFilesDir(), inst.dataSubdir);
       if (freed < 0) {
         this.showToast('请先停止该设备后再执行磁盘清理');
         return;
@@ -871,7 +872,7 @@ struct Index {
   }
 
   // --- Batch Actions ---
-  private batchCleanSelected(): void {
+  private async batchCleanSelected(): Promise<void> {
     if (this.selectedIds.length === 0) {
       this.showToast('请先勾选设备');
       return;
@@ -880,6 +881,7 @@ struct Index {
     let cleanedCount: number = 0;
     let skippedRunning: number = 0;
     const filesDir: string = this.getSandboxFilesDir();
+    this.showToast('正在批量清理缓存...');
     for (let i: number = 0; i < this.selectedIds.length; i++) {
       const inst: DeviceInstance | undefined = this.getInstanceById(this.selectedIds[i]);
       if (!inst) continue;
@@ -887,7 +889,7 @@ struct Index {
         skippedRunning++;
         continue;
       }
-      const freed: number = native.cleanInstanceCache(filesDir, inst.dataSubdir);
+      const freed: number = await native.cleanInstanceCacheAsync(filesDir, inst.dataSubdir);
       if (freed >= 0) {
         totalFreed += freed;
         cleanedCount++;
@@ -1046,15 +1048,24 @@ struct Index {
   @Builder
   private createSheetBuilder() {
     CreateInstanceSheet({
+      filesDir: this.getSandboxFilesDir(),
+      androidDir: this.androidDir,
       compactLayout: this.bp === 'sm',
       onConfirm: (opts: CreateInstanceOptions) => {
         this.showCreateSheet = false;
         const created: DeviceInstance[] = instanceManager.createInstances(this.getSandboxFilesDir(), opts);
         this.reloadInstances(true);
-        this.showToast(`已成功创建 ${created.length} 台新设备`);
+        if (opts.baseImageId === 'aosp14_play') {
+          this.showToast(`已创建 ${created.length} 台设备（官方 Play 镜像底座启动适配中，当前暂用 Redroid 14 运行）`);
+        } else {
+          this.showToast(`已成功创建 ${created.length} 台新设备`);
+        }
       },
       onCancel: () => {
         this.showCreateSheet = false;
+      },
+      onToast: (msg: string) => {
+        this.showToast(msg);
       }
     })
   }
@@ -1064,10 +1075,12 @@ struct Index {
     DeviceSettingsSheet({
       instance: this.editingInstance,
       filesDir: this.getSandboxFilesDir(),
+      backupDir: this.globalSettings.backupDir,
       isInstanceRunning: this.editingInstance ? this.isInstanceRunning(this.editingInstance) : false,
       compactLayout: this.winWidthVp < 680,
       onSave: (updated: DeviceInstance) => {
         const prevDiskGb: number = this.editingInstance ? this.editingInstance.diskLimitGb : updated.diskLimitGb;
+        const prevGmsMode: string = this.editingInstance ? this.editingInstance.gmsMode : 'none';
         this.showDeviceSettingsSheet = false;
         instanceManager.updateInstance(this.getSandboxFilesDir(), updated);
         this.reloadInstances(true);
@@ -1081,12 +1094,71 @@ struct Index {
         }
         if (runningNow && updated.diskLimitGb !== prevDiskGb) {
           this.showToast(`已保存存储容量（${updated.diskLimitGb} GB），重启设备后无损生效`);
+        } else if (prevGmsMode !== 'full' && updated.gmsMode === 'full') {
+          this.showToast('已启用完整 GMS：启动设备后可在「设置 → 其他」使用一键官方认证向导或导入备份 ID');
+        } else if (prevGmsMode !== 'microg' && updated.gmsMode === 'microg') {
+          this.showToast('已切换为轻量 microG（重启设备生效）');
         } else {
           this.showToast(`已保存「${updated.name}」设置`);
         }
       },
       onCancel: () => {
         this.showDeviceSettingsSheet = false;
+      },
+      onToast: (msg: string) => {
+        this.showToast(msg);
+      },
+      onOpenGmsRegister: () => {
+        this.showDeviceSettingsSheet = false;
+        setTimeout(() => {
+          this.showGmsRegisterSheet = true;
+        }, 220);
+      },
+      onResetGmsCache: () => {
+        this.refreshGmsPlayCacheAndRestart(this.editingInstance, false);
+      }
+    })
+  }
+
+  private async refreshGmsPlayCacheAndRestart(inst: DeviceInstance | undefined, restartAfter: boolean): Promise<void> {
+    if (!this.running) {
+      this.showToast('容器未运行，请先启动设备');
+      return;
+    }
+    this.showToast('正在清理 Google Play 商店与服务缓存（保留 GSF ID）...');
+    try {
+      const res: string = await native.resetGmsPlayCacheAsync();
+      if (res !== 'OK') {
+        this.showToast(`刷新失败：${res}`);
+        return;
+      }
+      this.showGmsRegisterSheet = false;
+      if (restartAfter && inst) {
+        this.showToast('已刷新 Play 服务缓存，正在重启 Android 设备以生效...');
+        this.running = false;
+        this.wmAgentReady = false;
+        await native.stopContainerAsync();
+        this.startDeviceInstance(inst, 'full');
+      } else {
+        this.showToast('已清理 Play 服务旧认证缓存，请重启设备后重新打开 Play 商店');
+      }
+    } catch (err) {
+      this.showToast(`刷新异常：${String(err)}`);
+    }
+  }
+
+  @Builder
+  private gmsRegisterSheetBuilder() {
+    GmsRegisterSheet({
+      instance: this.editingInstance,
+      filesDir: this.getSandboxFilesDir(),
+      isInstanceRunning: this.editingInstance ? this.isInstanceRunning(this.editingInstance) : false,
+      compactLayout: this.winWidthVp < 760,
+      onClose: () => {
+        this.showGmsRegisterSheet = false;
+      },
+      onRefreshAndRestart: async (): Promise<void> => {
+        await this.refreshGmsPlayCacheAndRestart(this.editingInstance, true);
       },
       onToast: (msg: string) => {
         this.showToast(msg);
@@ -2615,12 +2687,12 @@ struct Index {
       .layoutWeight(1)
       .bindSheet($$this.showCreateSheet, this.createSheetBuilder(), {
         preferType: this.computeSheetType(),
-        width: this.computeSheetWidth(620),
-        height: this.bp === 'sm' ? SheetSize.LARGE : 590,
+        width: this.computeSheetWidth(680),
+        height: this.bp === 'sm' ? SheetSize.LARGE : 650,
         blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
         dragBar: this.bp === 'sm',
         showClose: true,
-        title: { title: '新建 Android 设备', subtitle: '支持批量创建，每台设备拥有独立隔离数据分区' },
+        title: { title: '新建 Android 设备', subtitle: '选择系统镜像与 Google 组件，每台设备拥有独立隔离数据分区' },
         shadow: ShadowStyle.OUTER_DEFAULT_LG
       })
 
@@ -2713,6 +2785,15 @@ struct Index {
     .backgroundColor($r('sys.color.background_secondary'))
     .onAreaChange((_oldVal: Area, newVal: Area) => {
       this.updateBreakpoint(Number(newVal.width));
+    })
+    .bindSheet($$this.showGmsRegisterSheet, this.gmsRegisterSheetBuilder(), {
+      preferType: this.computeSheetType(),
+      width: this.computeSheetWidth(900),
+      height: this.bp === 'sm' ? SheetSize.LARGE : 680,
+      blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+      dragBar: false,
+      showClose: false,
+      shadow: ShadowStyle.OUTER_DEFAULT_LG
     })
   }
 }

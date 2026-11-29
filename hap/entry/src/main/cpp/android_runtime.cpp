@@ -12,7 +12,9 @@
 #include "ohos_bridge/usb_bridge.h"
 #include "net_proto.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -30,7 +32,9 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
+#include <unordered_set>
 
 #undef LOG_TAG
 #define LOG_TAG "SvboxRuntime"
@@ -544,6 +548,9 @@ struct OwnerRec {
     uint32_t flags;
 };
 static_assert(sizeof(OwnerHdr) == 64 && sizeof(OwnerRec) == 32, "ELFOWN1 layout");
+constexpr uint32_t kOwnerUsed = 1u;
+constexpr uint32_t kOwnerIds = 2u;
+constexpr uint32_t kOwnerMode = 4u;
 constexpr uint32_t kOwnerDead = 8u;
 constexpr uint32_t kOwnerSymlink = 16u;
 
@@ -796,6 +803,240 @@ int ForgetOwnerDbTree(const std::string& ownerDbPath, const std::vector<std::str
     }
     munmap(mem, static_cast<size_t>(dbSt.st_size));
     return cleared;
+}
+
+bool LookupOwnerDbUidGid(const std::string& ownerDbPath,
+                         const std::string& hostPath,
+                         uint32_t& outUid,
+                         uint32_t& outGid) {
+    struct stat st = {};
+    if (lstat(hostPath.c_str(), &st) != 0) return false;
+    int fd = open(ownerDbPath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    struct stat dbSt = {};
+    if (fstat(fd, &dbSt) != 0 || dbSt.st_size < static_cast<off_t>(sizeof(OwnerHdr))) {
+        close(fd);
+        return false;
+    }
+    void* mem = mmap(nullptr, static_cast<size_t>(dbSt.st_size), PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mem == MAP_FAILED) return false;
+
+    bool found = false;
+    const auto* h = static_cast<const OwnerHdr*>(mem);
+    if (std::memcmp(h->magic, "ELFOWN1\0", 8) == 0 && h->capacity > 0 &&
+        (h->capacity & (h->capacity - 1u)) == 0 &&
+        static_cast<uint64_t>(dbSt.st_size) >= sizeof(OwnerHdr) + static_cast<uint64_t>(h->capacity) * sizeof(OwnerRec)) {
+        const auto* recs = reinterpret_cast<const OwnerRec*>(h + 1);
+        const uint32_t mask = h->capacity - 1u;
+        const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+        const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+        uint32_t at = static_cast<uint32_t>(OwnerHash(dev, ino)) & mask;
+        for (uint32_t n = 0; n <= mask; ++n, at = (at + 1u) & mask) {
+            uint32_t fl = recs[at].flags;
+            if (fl == 0) break;
+            if (fl & kOwnerDead) continue;
+            if (recs[at].dev == dev && recs[at].ino == ino) {
+                if (fl & kOwnerIds) {
+                    outUid = recs[at].uid;
+                    outGid = recs[at].gid;
+                    found = true;
+                }
+                break;
+            }
+        }
+    }
+    munmap(mem, static_cast<size_t>(dbSt.st_size));
+    return found;
+}
+
+int SetOwnerDbTreeUidGid(const std::string& ownerDbPath,
+                         const std::vector<std::string>& roots,
+                         uint32_t uid,
+                         uint32_t gid) {
+    struct EntryMeta {
+        uint64_t dev;
+        uint64_t ino;
+        bool isDir;
+    };
+    std::vector<EntryMeta> items;
+    std::vector<std::string> stack;
+    for (const auto& r : roots) {
+        if (!r.empty()) stack.push_back(r);
+    }
+    while (!stack.empty()) {
+        std::string cur = std::move(stack.back());
+        stack.pop_back();
+        struct stat st = {};
+        if (lstat(cur.c_str(), &st) != 0) continue;
+        const bool isDir = S_ISDIR(st.st_mode);
+        chmod(cur.c_str(), isDir ? 0770 : 0660);
+        items.push_back({ static_cast<uint64_t>(st.st_dev), static_cast<uint64_t>(st.st_ino), isDir });
+        if (isDir) {
+            DIR* d = opendir(cur.c_str());
+            if (!d) continue;
+            while (struct dirent* e = readdir(d)) {
+                if (std::strcmp(e->d_name, ".") == 0 || std::strcmp(e->d_name, "..") == 0) continue;
+                stack.push_back(cur + "/" + e->d_name);
+            }
+            closedir(d);
+        }
+    }
+    if (items.empty()) return 0;
+
+    EnsureOwnerDb(ownerDbPath);
+    int fd = open(ownerDbPath.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat dbSt = {};
+    if (fstat(fd, &dbSt) != 0 || dbSt.st_size < static_cast<off_t>(sizeof(OwnerHdr))) {
+        close(fd);
+        return 0;
+    }
+    void* mem = mmap(nullptr, static_cast<size_t>(dbSt.st_size), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mem == MAP_FAILED) return 0;
+
+    auto* h = static_cast<OwnerHdr*>(mem);
+    int updated = 0;
+    if (std::memcmp(h->magic, "ELFOWN1\0", 8) == 0 && h->capacity > 0 &&
+        (h->capacity & (h->capacity - 1u)) == 0 &&
+        static_cast<uint64_t>(dbSt.st_size) >= sizeof(OwnerHdr) + static_cast<uint64_t>(h->capacity) * sizeof(OwnerRec)) {
+        for (unsigned long spins = 0;; ++spins) {
+            uint32_t expected = 0;
+            if (__atomic_compare_exchange_n(&h->lock, &expected, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                break;
+            if (spins > 200000) {
+                __atomic_store_n(&h->lock, 1u, __ATOMIC_SEQ_CST);
+                break;
+            }
+            sched_yield();
+        }
+        uint32_t curVer = __atomic_load_n(&h->version, __ATOMIC_RELAXED);
+        __atomic_store_n(&h->version, curVer | 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+        auto* recs = reinterpret_cast<OwnerRec*>(h + 1);
+        const uint32_t mask = h->capacity - 1u;
+        const uint32_t maxCount = (h->capacity / 8u) * 7u;
+        for (const auto& item : items) {
+            uint32_t at = static_cast<uint32_t>(OwnerHash(item.dev, item.ino)) & mask;
+            uint32_t firstDead = UINT32_MAX;
+            bool done = false;
+            for (uint32_t n = 0; n <= mask; ++n, at = (at + 1u) & mask) {
+                uint32_t fl = recs[at].flags;
+                if (fl == 0) {
+                    if (firstDead != UINT32_MAX) {
+                        recs[firstDead].dev = item.dev;
+                        recs[firstDead].ino = item.ino;
+                        recs[firstDead].uid = uid;
+                        recs[firstDead].gid = gid;
+                        recs[firstDead].mode = item.isDir ? 0770u : 0660u;
+                        recs[firstDead].flags = kOwnerUsed | kOwnerIds | kOwnerMode;
+                        ++updated;
+                    } else if (h->count < maxCount) {
+                        recs[at].dev = item.dev;
+                        recs[at].ino = item.ino;
+                        recs[at].uid = uid;
+                        recs[at].gid = gid;
+                        recs[at].mode = item.isDir ? 0770u : 0660u;
+                        recs[at].flags = kOwnerUsed | kOwnerIds | kOwnerMode;
+                        ++h->count;
+                        ++updated;
+                    }
+                    done = true;
+                    break;
+                }
+                if (fl & kOwnerDead) {
+                    if (firstDead == UINT32_MAX) firstDead = at;
+                    continue;
+                }
+                if (recs[at].dev == item.dev && recs[at].ino == item.ino) {
+                    recs[at].uid = uid;
+                    recs[at].gid = gid;
+                    recs[at].mode = item.isDir ? 0770u : 0660u;
+                    recs[at].flags = (fl & ~kOwnerDead) | kOwnerUsed | kOwnerIds | kOwnerMode;
+                    ++updated;
+                    done = true;
+                    break;
+                }
+            }
+            (void)done;
+        }
+
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&h->version, (curVer | 1u) + 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&h->lock, 0u, __ATOMIC_RELEASE);
+    }
+    munmap(mem, static_cast<size_t>(dbSt.st_size));
+    return updated;
+}
+
+void ChmodTreeOpen(const std::string& root, mode_t dirMode, mode_t fileMode) {
+    struct stat st = {};
+    if (lstat(root.c_str(), &st) != 0) return;
+    if (S_ISDIR(st.st_mode)) {
+        chmod(root.c_str(), dirMode);
+        DIR* d = opendir(root.c_str());
+        if (!d) return;
+        while (struct dirent* e = readdir(d)) {
+            if (std::strcmp(e->d_name, ".") == 0 || std::strcmp(e->d_name, "..") == 0) continue;
+            ChmodTreeOpen(root + "/" + e->d_name, dirMode, fileMode);
+        }
+        closedir(d);
+    } else if (S_ISREG(st.st_mode)) {
+        chmod(root.c_str(), fileMode);
+    }
+}
+
+int RunTarLocal(const std::vector<std::string>& args) {
+    const char* tarBin = (access("/usr/bin/tar", X_OK) == 0) ? "/usr/bin/tar"
+                       : (access("/bin/tar", X_OK) == 0 ? "/bin/tar" : "/system/bin/tar");
+    pid_t pid = fork();
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        std::vector<char*> cargs;
+        cargs.push_back(const_cast<char*>(tarBin));
+        for (const auto& a : args) cargs.push_back(const_cast<char*>(a.c_str()));
+        cargs.push_back(nullptr);
+        int devNull = open("/dev/null", O_RDWR);
+        if (devNull >= 0) {
+            dup2(devNull, 0);
+            dup2(devNull, 1);
+            dup2(devNull, 2);
+            if (devNull > 2) close(devNull);
+        }
+        execv(tarBin, cargs.data());
+        _exit(127);
+    }
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+bool CopyRegularFile(const std::string& src, const std::string& dst);
+
+bool CopyTreeOverwrite(const std::string& src, const std::string& dst) {
+    struct stat st = {};
+    if (lstat(src.c_str(), &st) != 0) return false;
+    if (S_ISDIR(st.st_mode)) {
+        MkdirP(dst);
+        DIR* d = opendir(src.c_str());
+        if (!d) return false;
+        bool ok = true;
+        while (struct dirent* e = readdir(d)) {
+            if (std::strcmp(e->d_name, ".") == 0 || std::strcmp(e->d_name, "..") == 0) continue;
+            if (!CopyTreeOverwrite(src + "/" + e->d_name, dst + "/" + e->d_name)) ok = false;
+        }
+        closedir(d);
+        return ok;
+    }
+    if (S_ISREG(st.st_mode)) {
+        auto slash = dst.find_last_of('/');
+        if (slash != std::string::npos) MkdirP(dst.substr(0, slash));
+        unlink(dst.c_str());
+        return CopyRegularFile(src, dst);
+    }
+    return true;
 }
 
 int MakeListenUnix(const std::string& path, int sockType = SOCK_STREAM, mode_t mode = 0666) {
@@ -1344,6 +1585,7 @@ void AndroidRuntime::OnDisplaySurfaceDestroyed(int32_t displaySlot, OHNativeWind
 
 void AndroidRuntime::SetDisplayVisible(int32_t displaySlot, bool visible) {
     const bool show = visible && !paused_.load();
+    bool stateChanged = true;
     if (displaySlot >= 0 && displaySlot < 16) {
         const uint32_t bit = 1u << static_cast<uint32_t>(displaySlot);
         uint32_t prev = visibleDisplayMask_.load();
@@ -1351,6 +1593,7 @@ void AndroidRuntime::SetDisplayVisible(int32_t displaySlot, bool visible) {
         while (!visibleDisplayMask_.compare_exchange_weak(prev, next)) {
             next = visible ? (prev | bit) : (prev & ~bit);
         }
+        stateChanged = (((prev & bit) != 0) != visible);
         if (visible) {
             hideSeq_.fetch_add(1);
         } else {
@@ -1371,6 +1614,11 @@ void AndroidRuntime::SetDisplayVisible(int32_t displaySlot, bool visible) {
                 }).detach();
             }
         }
+    }
+    // Avoid synchronous svbox_gfx_repaint() on the ArkUI thread when the display is
+    // already visible (e.g. clicking focus back from a side-by-side desktop window).
+    if (!stateChanged && show) {
+        return;
     }
     if (displaySlot == 0) {
         if (UseGfxstream()) {
@@ -1424,11 +1672,14 @@ void AndroidRuntime::OnWindowActiveChanged(int32_t displaySlot, bool active) {
         const bool wasHidden = (displaySlot == 0)
                                    ? wasHiddenOrBg_.exchange(false, std::memory_order_acq_rel)
                                    : false;
-        const int64_t inactiveSince = (displaySlot == 0)
-                                          ? inactiveSinceMs_.exchange(0, std::memory_order_acq_rel)
-                                          : 0;
-        const bool longInactive = (inactiveSince > 0 && (nowMs - inactiveSince) >= 1500);
-        if (displaySlot == 0 && (wasHidden || longInactive)) {
+        if (displaySlot == 0) {
+            inactiveSinceMs_.store(0, std::memory_order_release);
+        }
+        // Only trigger the SurfaceFlinger refresh-rate pulse when actually returning from
+        // hidden/background state (or when SchedQos detects /key-background -> /top-app
+        // cgroup recovery below), NOT on ordinary side-by-side desktop focus clicks
+        // (which disrupted Chromium WebView / MinuteMaid 2FA Choreographer cadence).
+        if (displaySlot == 0 && wasHidden) {
             pendingRefreshPulse_.store(true, std::memory_order_release);
         }
 
@@ -1831,12 +2082,14 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
     int32_t niceVal = 0x7fffffff;
     std::string schedPol;
     std::string syscallMode;
+    std::string gmsMode;
     {
         std::lock_guard<std::mutex> lk(mu_);
         cpuset = activeCpuset_;
         niceVal = activeNice_;
         schedPol = activeSched_;
         syscallMode = activeSyscallMode_;
+        gmsMode = gmsMode_;
     }
     uint32_t memMb = memLimitMb_.load();
     uint32_t diskMb = diskLimitMb_.load();
@@ -1848,7 +2101,10 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         "--root", rootUpper_,
         "--lower", injectLayer_,
     };
-    if (enableGms_.load() && !gmsLayerDir_.empty()) {
+    if (gmsMode == "microg" && !microgLayerDir_.empty()) {
+        args.push_back("--lower");
+        args.push_back(microgLayerDir_);
+    } else if (enableGms_.load() && gmsMode != "microg" && !gmsLayerDir_.empty()) {
         args.push_back("--lower");
         args.push_back(gmsLayerDir_);
     }
@@ -2161,8 +2417,372 @@ pid_t AndroidRuntime::Spawn(const std::vector<std::string>& argv,
     if (pid > 0) {
         std::lock_guard<std::mutex> lk(procMu_);
         pids_.push_back(pid);
+        RecordSpawnedPgidLocked(pid);
     }
     return pid;
+}
+
+void AndroidRuntime::RecordSpawnedPgidLocked(pid_t pid) {
+    if (pid <= 1 || pgidFilePath_.empty()) return;
+    int fd = open(pgidFilePath_.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    char line[64];
+    int n = snprintf(line, sizeof(line), "%d %d\n",
+                     static_cast<int>(pid), static_cast<int>(getpid()));
+    if (n > 0) {
+        (void)write(fd, line, static_cast<size_t>(n));
+    }
+    close(fd);
+}
+
+void AndroidRuntime::StartOrphanReaper(const std::string& pgidFile) {
+    StopOrphanReaper(true);
+    if (pgidFile.empty() || pgidFile.size() >= 500) return;
+
+    {
+        std::lock_guard<std::mutex> lk(procMu_);
+        pgidFilePath_ = pgidFile;
+    }
+
+    int initFd = open(pgidFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (initFd >= 0) {
+        char hdr[64];
+        int n = snprintf(hdr, sizeof(hdr), "# owner=%d\n", static_cast<int>(getpid()));
+        if (n > 0) (void)write(initFd, hdr, static_cast<size_t>(n));
+        close(initFd);
+    }
+
+    int pfd[2] = { -1, -1 };
+    if (pipe2(pfd, O_CLOEXEC) != 0) {
+        if (pipe(pfd) != 0) return;
+        fcntl(pfd[0], F_SETFD, FD_CLOEXEC);
+        fcntl(pfd[1], F_SETFD, FD_CLOEXEC);
+    }
+
+    char pathBuf[512] = {};
+    std::memcpy(pathBuf, pgidFile.c_str(), pgidFile.size());
+    pathBuf[pgidFile.size()] = '\0';
+    const pid_t parentPid = getpid();
+    long maxFd = sysconf(_SC_OPEN_MAX);
+    if (maxFd < 64 || maxFd > 4096) maxFd = 4096;
+
+    pid_t rpid = fork();
+    if (rpid == 0) {
+        // Strictly async-signal-safe reaper child: waits on pipe EOF when parent HAP
+        // exits, crashes (SIGSEGV/SIGABRT), or is killed (SIGKILL/killAllProcesses),
+        // then SIGKILLs every recorded container process group (including grandchildren).
+        setsid();
+        close(pfd[1]);
+        int rfd = pfd[0];
+        if (rfd != 3) {
+            if (dup2(rfd, 3) >= 0) {
+                close(rfd);
+                rfd = 3;
+            }
+        }
+        int dn = open("/dev/null", O_RDWR);
+        if (dn >= 0) {
+            dup2(dn, 0);
+            dup2(dn, 1);
+            dup2(dn, 2);
+            if (dn > 2 && dn != rfd) close(dn);
+        }
+        for (int fd = 3; fd < static_cast<int>(maxFd); ++fd) {
+            if (fd != rfd) close(fd);
+        }
+
+        char cmd = 0;
+        ssize_t r = 0;
+        for (;;) {
+            r = read(rfd, &cmd, 1);
+            if (r < 0 && errno == EINTR) continue;
+            break;
+        }
+        close(rfd);
+
+        if (r > 0 && cmd == 'Q') {
+            unlink(pathBuf);
+            _exit(0);
+        }
+
+        const pid_t myPid = getpid();
+        auto sweepPgidFile = [&]() {
+            int f = open(pathBuf, O_RDONLY);
+            if (f < 0) return;
+            char buf[16384];
+            ssize_t total = 0;
+            while (total < static_cast<ssize_t>(sizeof(buf) - 1)) {
+                ssize_t got = read(f, buf + total, sizeof(buf) - 1 - static_cast<size_t>(total));
+                if (got < 0 && errno == EINTR) continue;
+                if (got <= 0) break;
+                total += got;
+            }
+            close(f);
+            buf[total] = '\0';
+
+            ssize_t pos = 0;
+            while (pos < total) {
+                while (pos < total && (buf[pos] == ' ' || buf[pos] == '\t' || buf[pos] == '\r' || buf[pos] == '\n')) {
+                    ++pos;
+                }
+                if (pos >= total) break;
+                if (buf[pos] == '#') {
+                    while (pos < total && buf[pos] != '\n') ++pos;
+                    continue;
+                }
+                long pgidVal = 0;
+                while (pos < total && buf[pos] >= '0' && buf[pos] <= '9') {
+                    pgidVal = pgidVal * 10 + (buf[pos] - '0');
+                    ++pos;
+                }
+                while (pos < total && (buf[pos] == ' ' || buf[pos] == '\t')) ++pos;
+                long ownerVal = 0;
+                while (pos < total && buf[pos] >= '0' && buf[pos] <= '9') {
+                    ownerVal = ownerVal * 10 + (buf[pos] - '0');
+                    ++pos;
+                }
+                while (pos < total && buf[pos] != '\n') ++pos;
+
+                pid_t pgid = static_cast<pid_t>(pgidVal);
+                if (pgid > 1 && pgid != parentPid && pgid != myPid &&
+                    (ownerVal == 0 || static_cast<pid_t>(ownerVal) == parentPid)) {
+                    kill(-pgid, SIGCONT);
+                    kill(pgid, SIGCONT);
+                    kill(-pgid, SIGKILL);
+                    kill(pgid, SIGKILL);
+                }
+            }
+        };
+
+        sweepPgidFile();
+        struct timespec ts = { 0, 120 * 1000 * 1000 };
+        nanosleep(&ts, nullptr);
+        sweepPgidFile();
+        unlink(pathBuf);
+        _exit(0);
+    }
+
+    close(pfd[0]);
+    if (rpid > 0) {
+        reaperWriteFd_ = pfd[1];
+        reaperPid_ = rpid;
+        OH_LOG_INFO(LOG_APP, "OrphanReaper started (pid=%d, pgidFile=%{public}s)",
+                    static_cast<int>(rpid), pgidFile.c_str());
+    } else {
+        close(pfd[1]);
+    }
+}
+
+void AndroidRuntime::StopOrphanReaper(bool cleanShutdown) {
+    if (reaperWriteFd_ >= 0) {
+        if (cleanShutdown) {
+            char q = 'Q';
+            (void)write(reaperWriteFd_, &q, 1);
+        }
+        close(reaperWriteFd_);
+        reaperWriteFd_ = -1;
+    }
+    if (reaperPid_ > 0) {
+        int st = 0;
+        for (int waited = 0; waited < 200; waited += 20) {
+            pid_t wr = waitpid(reaperPid_, &st, WNOHANG);
+            if (wr == reaperPid_ || wr < 0) break;
+            usleep(20000);
+        }
+        reaperPid_ = -1;
+    }
+    if (cleanShutdown) {
+        std::lock_guard<std::mutex> lk(procMu_);
+        if (!pgidFilePath_.empty()) {
+            unlink(pgidFilePath_.c_str());
+        }
+    }
+}
+
+int32_t AndroidRuntime::ReapOrphans(const std::string& sandboxFilesDir) {
+    if (running_.load()) return 0;
+
+    std::string filesDir = sandboxFilesDir;
+    if (filesDir.empty()) {
+        filesDir = sandboxFiles_.empty() ? "/data/storage/el2/base/haps/entry/files" : sandboxFiles_;
+    }
+    const std::string pgidFile = filesDir + "/active_container_pgids.txt";
+    const pid_t myPid = getpid();
+    const pid_t myPgrp = getpgrp();
+    const uid_t myUid = getuid();
+    int32_t reaped = 0;
+
+    // Layer 1: Reap any process groups persisted in active_container_pgids.txt
+    if (FileExists(pgidFile)) {
+        std::ifstream in(pgidFile);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream iss(line);
+            long pgidVal = 0;
+            long ownerVal = 0;
+            if (!(iss >> pgidVal)) continue;
+            (void)(iss >> ownerVal);
+            pid_t pgid = static_cast<pid_t>(pgidVal);
+            if (pgid <= 1 || pgid == myPid || pgid == myPgrp || pgid == reaperPid_) continue;
+            if (kill(-pgid, 0) == 0 || kill(pgid, 0) == 0) {
+                kill(-pgid, SIGCONT);
+                kill(pgid, SIGCONT);
+                kill(-pgid, SIGKILL);
+                kill(pgid, SIGKILL);
+                reaped++;
+            }
+        }
+        unlink(pgidFile.c_str());
+    }
+
+    // Layer 2: Belt-and-suspenders scan of /proc for any stray container processes
+    // owned by our exact UID (never touches our own HAP process or reaper).
+    DIR* procDir = opendir("/proc");
+    if (procDir) {
+        static const char* kContainerTags[] = {
+            "svbox-binderd",
+            "svbox-propd",
+            "svbox-audio-service",
+            "svbox-cameraserver",
+            "svbox-sensors-service",
+            "/bin/svbox",
+            "app_process64",
+            "surfaceflinger",
+            "servicemanager",
+            "hwservicemanager",
+            "vndservicemanager",
+            "bootanimation",
+            "system_server",
+            "zygote64",
+            "webview_zygote",
+            "keystore2",
+            "netd",
+            "logd",
+            "adbd",
+        };
+        while (struct dirent* de = readdir(procDir)) {
+            if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
+            pid_t pid = static_cast<pid_t>(atoi(de->d_name));
+            if (pid <= 1 || pid == myPid || pid == reaperPid_) continue;
+
+            // Verify UID matches our own app UID
+            std::string statusPath = std::string("/proc/") + de->d_name + "/status";
+            std::ifstream stIn(statusPath);
+            if (!stIn) continue;
+            bool uidMatch = false;
+            std::string sl;
+            while (std::getline(stIn, sl)) {
+                if (sl.rfind("Uid:", 0) == 0) {
+                    long ruid = -1;
+                    std::istringstream iss(sl.substr(4));
+                    if (iss >> ruid && static_cast<uid_t>(ruid) == myUid) {
+                        uidMatch = true;
+                    }
+                    break;
+                }
+            }
+            if (!uidMatch) continue;
+
+            std::string cmdPath = std::string("/proc/") + de->d_name + "/cmdline";
+            int cfd = open(cmdPath.c_str(), O_RDONLY);
+            if (cfd < 0) continue;
+            char cbuf[512] = {};
+            ssize_t cn = read(cfd, cbuf, sizeof(cbuf) - 1);
+            close(cfd);
+            if (cn <= 0) continue;
+            for (ssize_t i = 0; i < cn; ++i) {
+                if (cbuf[i] == '\0') cbuf[i] = ' ';
+            }
+            std::string cmd(cbuf, static_cast<size_t>(cn));
+            if (cmd.find("org.svbox.android") != std::string::npos) continue;
+
+            bool isContainer = false;
+            for (const char* tag : kContainerTags) {
+                if (cmd.find(tag) != std::string::npos) {
+                    isContainer = true;
+                    break;
+                }
+            }
+            if (!isContainer) continue;
+
+            pid_t pg = getpgid(pid);
+            if (pg > 1 && pg != myPgrp && pg != myPid && pg != reaperPid_) {
+                kill(-pg, SIGCONT);
+                kill(-pg, SIGKILL);
+            }
+            kill(pid, SIGCONT);
+            kill(pid, SIGKILL);
+            reaped++;
+        }
+        closedir(procDir);
+    }
+
+    if (reaped > 0) {
+        usleep(80000);
+        OH_LOG_WARN(LOG_APP, "ReapOrphans: terminated %d leftover container process(es)", reaped);
+    }
+    return reaped;
+}
+
+void AndroidRuntime::FastKillForExit() {
+    running_.store(false);
+    paused_.store(false);
+    wmAgentReady_.store(false);
+    bootanimPid_.store(-1);
+    zygotePid_.store(-1);
+    visibleDisplayMask_.store(0);
+    GfxstreamBridge::Instance().SetVisible(false);
+
+    const pid_t myPid = getpid();
+    const pid_t myPgrp = getpgrp();
+    std::string pgidFileCopy;
+
+    {
+        std::unique_lock<std::mutex> lk(procMu_, std::try_to_lock);
+        if (lk.owns_lock()) {
+            pgidFileCopy = pgidFilePath_;
+            for (auto it = pids_.rbegin(); it != pids_.rend(); ++it) {
+                if (*it > 1 && *it != myPid && *it != myPgrp) {
+                    kill(-(*it), SIGCONT);
+                    kill(*it, SIGCONT);
+                    kill(-(*it), SIGKILL);
+                    kill(*it, SIGKILL);
+                }
+            }
+            pids_.clear();
+        }
+    }
+
+    if (pgidFileCopy.empty()) {
+        std::string fdir = sandboxFiles_.empty() ? "/data/storage/el2/base/haps/entry/files" : sandboxFiles_;
+        pgidFileCopy = fdir + "/active_container_pgids.txt";
+    }
+    if (FileExists(pgidFileCopy)) {
+        std::ifstream in(pgidFileCopy);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty() || line[0] == '#') continue;
+            std::istringstream iss(line);
+            long pgidVal = 0;
+            if (!(iss >> pgidVal)) continue;
+            pid_t pgid = static_cast<pid_t>(pgidVal);
+            if (pgid > 1 && pgid != myPid && pgid != myPgrp && pgid != reaperPid_) {
+                kill(-pgid, SIGCONT);
+                kill(pgid, SIGCONT);
+                kill(-pgid, SIGKILL);
+                kill(pgid, SIGKILL);
+            }
+        }
+    }
+
+    // Trigger the orphan reaper's delayed follow-up sweep (without 'Q') so any child
+    // forked mid-teardown is also guaranteed to be SIGKILLed 120ms later.
+    if (reaperWriteFd_ >= 0) {
+        close(reaperWriteFd_);
+        reaperWriteFd_ = -1;
+    }
+    OH_LOG_WARN(LOG_APP, "FastKillForExit completed (<5ms emergency container teardown)");
 }
 
 bool AndroidRuntime::SleepCancelableMs(int totalMs) const {
@@ -2181,7 +2801,8 @@ void AndroidRuntime::SetInstanceConfig(const std::string& instanceId,
                                        const std::string& brand,
                                        const std::string& model,
                                        int32_t adbPort,
-                                       bool enableGms) {
+                                       bool enableGms,
+                                       const std::string& gmsMode) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!instanceId.empty()) {
         activeInstanceId_ = instanceId;
@@ -2195,10 +2816,20 @@ void AndroidRuntime::SetInstanceConfig(const std::string& instanceId,
     customDpi_.store(customDpi >= 120 && customDpi <= 640 ? customDpi : 0);
     enableAudio_.store(enableAudio);
     enableRoot_.store(enableRoot);
-    enableGms_.store(enableGms);
+    std::string resolvedGms = gmsMode;
+    if (resolvedGms != "none" && resolvedGms != "microg" && resolvedGms != "full") {
+        resolvedGms = enableGms ? "full" : "none";
+    }
+    gmsMode_ = resolvedGms;
+    enableGms_.store(resolvedGms != "none");
     deviceBrand_ = brand;
     deviceModel_ = model;
     adbPort_.store((adbPort >= 1024 && adbPort <= 65535) ? adbPort : 5555);
+}
+
+std::string AndroidRuntime::GmsMode() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return gmsMode_;
 }
 
 bool AndroidRuntime::IsGmsAvailable() const {
@@ -2211,6 +2842,18 @@ bool AndroidRuntime::IsGmsAvailable() const {
     }
     std::string base = androidDir_.empty() ? "/storage/Users/currentUser/Workspace/svbox-Android" : androidDir_;
     return FileExists(base + "/gms_layer14/system/priv-app/GmsCore/GmsCore.apk");
+}
+
+bool AndroidRuntime::IsMicrogAvailable() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (!microgLayerDir_.empty() && FileExists(microgLayerDir_ + "/system/priv-app/GmsCore/GmsCore.apk")) {
+        return true;
+    }
+    if (!sandboxFiles_.empty() && FileExists(sandboxFiles_ + "/microg_layer14/system/priv-app/GmsCore/GmsCore.apk")) {
+        return true;
+    }
+    std::string base = androidDir_.empty() ? "/storage/Users/currentUser/Workspace/svbox-Android" : androidDir_;
+    return FileExists(base + "/microg_layer14/system/priv-app/GmsCore/GmsCore.apk");
 }
 
 std::string AndroidRuntime::ActiveInstanceId() const {
@@ -2234,6 +2877,7 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
                                   const std::string& mode,
                                   int32_t width,
                                   int32_t height) {
+    std::lock_guard<std::mutex> stopLk(stopMu_);
     if (running_.load()) {
         return "Container already running";
     }
@@ -2327,6 +2971,12 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     } else if (FileExists(androidDir + "/gms_layer14/system/priv-app/GmsCore/GmsCore.apk")) {
         gmsLayerDir_ = androidDir + "/gms_layer14";
     }
+    microgLayerDir_.clear();
+    if (FileExists(sandboxFiles + "/microg_layer14/system/priv-app/GmsCore/GmsCore.apk")) {
+        microgLayerDir_ = sandboxFiles + "/microg_layer14";
+    } else if (FileExists(androidDir + "/microg_layer14/system/priv-app/GmsCore/GmsCore.apk")) {
+        microgLayerDir_ = androidDir + "/microg_layer14";
+    }
     displayW_.store(width);
     displayH_.store(height);
 
@@ -2343,7 +2993,13 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
         chosenGpu = activeGpuMode_;
     }
 
+    // Reap any leftover orphan container processes from an abnormal previous exit
+    // and arm the kernel pipe-EOF orphan reaper BEFORE spawning anything.
+    ReapOrphans(sandboxFiles);
+    StartOrphanReaper(sandboxFiles + "/active_container_pgids.txt");
+
     paused_.store(false);
+    zygotePid_.store(-1);
     running_.store(true);
     SetStatus("Booting Android 14 (" + mode + " · " + chosenGpu + " · " +
               std::to_string(width) + "x" + std::to_string(height) + "@" +
@@ -2901,19 +3557,27 @@ void AndroidRuntime::LmkdLoop(std::string sockPath) {
         }
         int r = poll(pfds.data(), static_cast<nfds_t>(pfds.size()), 100);
         if (r <= 0) continue;
-        if (pfds[0].revents & POLLIN) {
-            int c = accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
-            if (c >= 0) clients.push_back(c);
-        }
-        for (size_t i = clients.size(); i > 0; --i) {
-            if (pfds[i].revents & (POLLIN | POLLHUP | POLLERR)) {
+        const size_t polledClients = clients.size();
+        for (size_t i = polledClients; i > 0; --i) {
+            const short rev = pfds[i].revents;
+            if (rev & (POLLHUP | POLLERR | POLLNVAL)) {
+                close(clients[i - 1]);
+                clients.erase(clients.begin() + static_cast<ptrdiff_t>(i - 1));
+                continue;
+            }
+            if (rev & POLLIN) {
                 char sink[256];
+                errno = 0;
                 ssize_t n = recv(clients[i - 1], sink, sizeof(sink), MSG_DONTWAIT);
-                if (n <= 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     close(clients[i - 1]);
                     clients.erase(clients.begin() + static_cast<ptrdiff_t>(i - 1));
                 }
             }
+        }
+        if (pfds[0].revents & POLLIN) {
+            int c = accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
+            if (c >= 0) clients.push_back(c);
         }
     }
     for (int c : clients) close(c);
@@ -3308,7 +3972,10 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             "ro.boot.redroid_height=" + std::to_string(height) + "\n"
             "ro.boot.redroid_fps=" + std::to_string(targetHz) + "\n";
     }
-    const bool gmsActive = enableGms_.load() && !gmsLayerDir_.empty();
+    const std::string curGmsMode = GmsMode();
+    const bool gmsActive = (curGmsMode == "microg")
+        ? !microgLayerDir_.empty()
+        : (enableGms_.load() && !gmsLayerDir_.empty());
     std::string gmsProps;
     if (gmsActive) {
         gmsProps =
@@ -4140,7 +4807,8 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             "-Xzygote", "/system/bin",
             "--zygote", "--start-system-server", "--socket-name=zygote"
         });
-        runSvbox("zygote64", zygCmd, true, { zfd, ufd });
+        pid_t zygPid = runSvbox("zygote64", zygCmd, true, { zfd, ufd });
+        zygotePid_.store(zygPid);
         SetStatus("Booting Full Android 14 (" + std::to_string(width) + "x" + std::to_string(height) +
                   "@" + std::to_string(targetHz) + "Hz · Zygote64 -> system_server -> Launcher3)...");
 
@@ -4165,15 +4833,31 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             }
         }
         const std::string wmSockCopy = ipcDir + "/wm_agent.sock";
-        const bool gmsActive = enableGms_ && !gmsLayerDir_.empty();
+        const std::string postGmsMode = GmsMode();
+        const bool gmsActive = (postGmsMode == "microg")
+            ? !microgLayerDir_.empty()
+            : (enableGms_.load() && !gmsLayerDir_.empty());
         const uint32_t memTierPost = memLimitMb_.load();
         const int maxCachedProcs = (memTierPost <= 2048) ? 8
                                  : (memTierPost <= 4096) ? 12
                                  : (memTierPost <= 6144) ? 16 : 24;
-        std::thread([this, targetHz, allowRoot, hasWmAgent, gmsActive, maxCachedProcs, wmSockCopy, logDir]() {
+        std::thread([this, zygPid, targetHz, allowRoot, hasWmAgent, gmsActive, maxCachedProcs, wmSockCopy, logDir]() {
+            auto checkZygoteDead = [&]() -> bool {
+                if (zygPid <= 0 || !running_.load()) return false;
+                int zst = 0;
+                pid_t wr = waitpid(zygPid, &zst, WNOHANG);
+                if (wr == zygPid || (kill(zygPid, 0) != 0 && errno == ESRCH)) {
+                    OH_LOG_ERROR(LOG_APP, "Zygote64 (pid=%d) exited unexpectedly during boot (status=0x%x)",
+                                 static_cast<int>(zygPid), zst);
+                    SetStatus("Zygote64 启动异常退出，请点击重启设备");
+                    return true;
+                }
+                return false;
+            };
             // Wait ~8s for system_server + PackageManager + DisplayManager to come online, then start wm_agent
             for (int i = 0; i < 16 && running_.load(); ++i) {
                 if (!SleepCancelableMs(500)) return;
+                if (i >= 2 && checkZygoteDead()) return;
             }
             if (!running_.load()) return;
 
@@ -4241,12 +4925,18 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 Spawn(wmArgv, false, logDir + "/wm_agent.log");
 
                 for (int i = 0; i < 80 && running_.load(); ++i) {
+                    if ((i % 4) == 0 && checkZygoteDead()) return;
                     if (FileExists(wmSockCopy)) {
                         std::string resp = WmRpc("PING", 2000);
                         if (resp.find("\"ok\":true") != std::string::npos) {
                             wmAgentReady_.store(true);
                             OH_LOG_INFO(LOG_APP, "SvboxWmAgent online (%s)", wmSockCopy.c_str());
-                            wmEventThread_ = std::thread(&AndroidRuntime::WmEventLoop, this, wmSockCopy);
+                            {
+                                std::lock_guard<std::mutex> wlk(wmEventThreadMu_);
+                                if (running_.load() && !wmEventThread_.joinable()) {
+                                    wmEventThread_ = std::thread(&AndroidRuntime::WmEventLoop, this, wmSockCopy);
+                                }
+                            }
                             // Ensure WSA-style SvboxHostIme is enabled & active once IMMS is ready
                             {
                                 std::vector<std::string> imeArgv = BaseSvboxArgs();
@@ -4294,7 +4984,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
 }
 
 void AndroidRuntime::FlushGuestStateBeforeStop() {
-    if (!running_.load()) return;
+    if (!running_.load() || !wmAgentReady_.load()) return;
     const std::string binderSock = runBase_ + "/sockets/binder.sock";
     if (svboxPath_.empty() || runBase_.empty() || !FileExists(binderSock)) return;
 
@@ -4311,7 +5001,7 @@ void AndroidRuntime::FlushGuestStateBeforeStop() {
 
     // Flush Android AppOps (which otherwise delays writing /data/system/appops.xml by 10s,
     // losing "Allow installing unknown apps" / OP_REQUEST_INSTALL_PACKAGES across reboots)
-    // and sync dirty buffers to host storage within a strict 1.5s budget.
+    // and sync dirty buffers to host storage within a strict 800ms budget.
     std::vector<std::string> argv = BaseSvboxArgs();
     argv.push_back("--");
     argv.push_back("system/bin/sh");
@@ -4339,7 +5029,7 @@ void AndroidRuntime::FlushGuestStateBeforeStop() {
 
     int st = 0;
     bool done = false;
-    for (int waitedMs = 0; waitedMs < 1500; waitedMs += 25) {
+    for (int waitedMs = 0; waitedMs < 800; waitedMs += 25) {
         pid_t r = waitpid(pid, &st, WNOHANG);
         if (r == pid || r < 0) {
             done = true;
@@ -4355,11 +5045,15 @@ void AndroidRuntime::FlushGuestStateBeforeStop() {
 }
 
 std::string AndroidRuntime::Stop() {
+    std::lock_guard<std::mutex> stopLk(stopMu_);
+    // Immediately stop host DisplayVk posting (lock-free) before guest teardown.
+    GfxstreamBridge::Instance().SetVisible(false);
     FlushGuestStateBeforeStop();
     running_.store(false);
     paused_.store(false);
     wmAgentReady_.store(false);
     bootanimPid_.store(-1);
+    zygotePid_.store(-1);
     visibleDisplayMask_.store(0);
     hideSeq_.fetch_add(1);
     display0Rotation_.store(0);
@@ -4441,8 +5135,15 @@ std::string AndroidRuntime::Stop() {
     // Reap any straggler spawned by bootThread_/swcodecThread_ right as Stop() raced with startup.
     killAndReapPids();
 
-    if (wmEventThread_.joinable()) {
-        wmEventThread_.join();
+    {
+        std::thread wmJoin;
+        {
+            std::lock_guard<std::mutex> wlk(wmEventThreadMu_);
+            wmJoin = std::move(wmEventThread_);
+        }
+        if (wmJoin.joinable()) {
+            wmJoin.join();
+        }
     }
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -4467,6 +5168,7 @@ std::string AndroidRuntime::Stop() {
     }
 
     GfxstreamBridge::Instance().Stop();
+    StopOrphanReaper(true);
     SetStatus("Stopped");
     return "Stopped";
 }
@@ -4500,62 +5202,502 @@ std::string AndroidRuntime::InstallApkSync(const std::string& guestApkPath) {
     if (!FileExists(hostApkPath)) {
         return "ERROR: 找不到已暂存的 APK 文件";
     }
+    chmod((dataBase_ + "/data/local").c_str(), 0755);
+    chmod((dataBase_ + "/data/local/tmp").c_str(), 0771);
     chmod(hostApkPath.c_str(), 0644);
+    ForgetOwnerDbTree(dataBase_ + "/owner.db", { hostApkPath });
 
-    std::vector<std::string> argv = BaseSvboxArgs();
-    argv.push_back("--");
-    argv.push_back("system/bin/pm");
-    argv.push_back("install");
-    argv.push_back("-r");
-    argv.push_back(guestApkPath);
-
-    int pipefd[2] = { -1, -1 };
-    if (pipe(pipefd) != 0) {
-        unlink(hostApkPath.c_str());
-        return "ERROR: pipe failed";
-    }
-    pid_t pid = fork();
-    if (pid == 0) {
-        setpgid(0, 0);
-        close(pipefd[0]);
-        dup2(pipefd[1], STDOUT_FILENO);
-        dup2(pipefd[1], STDERR_FILENO);
-        close(pipefd[1]);
-        int devnull = open("/dev/null", O_RDONLY);
-        if (devnull >= 0) {
-            dup2(devnull, STDIN_FILENO);
-            if (devnull > STDERR_FILENO) close(devnull);
+    auto runInstall = [&](bool bypassLowSdk) -> std::string {
+        std::vector<std::string> argv = BaseSvboxArgs();
+        argv.push_back("--");
+        // /system/bin/pm is a #!/system/bin/sh wrapper (`cmd package "$@"`);
+        // svbox's initial loader expects an ELF binary, so invoke system/bin/cmd directly.
+        argv.push_back("system/bin/cmd");
+        argv.push_back("package");
+        argv.push_back("install");
+        argv.push_back("-r");
+        if (bypassLowSdk) {
+            argv.push_back("--bypass-low-target-sdk-block");
         }
-        std::vector<char*> cargv;
-        cargv.reserve(argv.size() + 1);
-        for (auto& s : argv) cargv.push_back(s.data());
-        cargv.push_back(nullptr);
-        execv(cargv[0], cargv.data());
-        _exit(127);
-    }
-    close(pipefd[1]);
-    std::string output;
-    if (pid > 0) {
-        char buf[512];
-        ssize_t n = 0;
-        while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
-            if (output.size() < 4096) {
-                output.append(buf, static_cast<size_t>(n));
-            }
+        argv.push_back(guestApkPath);
+
+        const std::string logDir = androidDir_ + "/hap_logs";
+        MkdirP(logDir);
+        const std::string logPath = logDir + "/apk_install.log";
+        pid_t pid = Spawn(argv, false, logPath);
+        if (pid <= 0) {
+            return "";
         }
         int st = 0;
         waitpid(pid, &st, 0);
+        {
+            std::lock_guard<std::mutex> lk(procMu_);
+            for (auto it = pids_.begin(); it != pids_.end(); ++it) {
+                if (*it == pid) {
+                    pids_.erase(it);
+                    break;
+                }
+            }
+        }
+        std::string out;
+        int fd = open(logPath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[512];
+            ssize_t n = 0;
+            while ((n = read(fd, buf, sizeof(buf))) > 0 && out.size() < 4096) {
+                size_t rem = 4096 - out.size();
+                size_t take = static_cast<size_t>(n) < rem ? static_cast<size_t>(n) : rem;
+                out.append(buf, take);
+            }
+            close(fd);
+        }
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) {
+            out.pop_back();
+        }
+        return out;
+    };
+
+    std::string output = runInstall(false);
+    if (output.find("INSTALL_FAILED_DEPRECATED_SDK_VERSION") != std::string::npos) {
+        output = runInstall(true);
     }
-    close(pipefd[0]);
     unlink(hostApkPath.c_str());
 
-    while (!output.empty() && (output.back() == '\n' || output.back() == '\r' || output.back() == ' ')) {
-        output.pop_back();
-    }
     if (output.find("Success") != std::string::npos) {
         return "OK";
     }
+    if (output.find("Can't find service: package") != std::string::npos) {
+        return "ERROR: Android 系统仍在启动中，请等待桌面就绪后再安装";
+    }
+    if (output.find("INSTALL_FAILED_NO_MATCHING_ABIS") != std::string::npos) {
+        return "ERROR: 该 APK 不含 64 位 arm64-v8a 原生库（仅含 32 位 armeabi-v7a 或 x86），当前设备为纯 64 位 ARM64，请下载 arm64-v8a / 64 位版本安装包 (INSTALL_FAILED_NO_MATCHING_ABIS)";
+    }
+    if (output.find("INSTALL_FAILED_VERSION_DOWNGRADE") != std::string::npos) {
+        return "ERROR: 设备中已存在更高版本的同名应用，请先卸载旧版后再安装 (INSTALL_FAILED_VERSION_DOWNGRADE)";
+    }
+    if (output.find("INSTALL_FAILED_UPDATE_INCOMPATIBLE") != std::string::npos) {
+        return "ERROR: 与已安装同名应用的签名不一致，请先卸载现有版本后再安装 (INSTALL_FAILED_UPDATE_INCOMPATIBLE)";
+    }
+    if (output.find("INSTALL_FAILED_INSUFFICIENT_STORAGE") != std::string::npos) {
+        return "ERROR: 虚拟设备存储空间不足，请在「设备设置 → 磁盘」扩容或清理缓存 (INSTALL_FAILED_INSUFFICIENT_STORAGE)";
+    }
+    if (output.find("INSTALL_PARSE_FAILED_") != std::string::npos ||
+        output.find("INSTALL_FAILED_INVALID_APK") != std::string::npos) {
+        return "ERROR: APK 安装包解析失败或文件不完整，请重新下载完整 APK (" + output + ")";
+    }
+    if (output.find("INSTALL_FAILED_OLDER_SDK") != std::string::npos ||
+        output.find("INSTALL_FAILED_NEWER_SDK") != std::string::npos) {
+        return "ERROR: 该 APK 要求的 Android 版本与当前 Android 14 不兼容 (" + output + ")";
+    }
     return output.empty() ? "ERROR: pm install 返回空结果" : ("ERROR: " + output);
+}
+
+std::string AndroidRuntime::GetGsfAndroidId(const std::string& filesDir, const std::string& dataSubdir) const {
+    std::string base;
+    if (!filesDir.empty() && !dataSubdir.empty() &&
+        dataSubdir[0] != '/' &&
+        dataSubdir.find("..") == std::string::npos) {
+        base = filesDir + "/" + dataSubdir;
+    } else {
+        std::lock_guard<std::mutex> lk(mu_);
+        base = dataBase_;
+    }
+    if (base.empty()) return "";
+
+    auto scanSqliteFile = [](const std::string& path) -> std::string {
+        int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return "";
+        struct stat st = {};
+        if (fstat(fd, &st) != 0 || st.st_size <= 16 || st.st_size > 8 * 1024 * 1024) {
+            close(fd);
+            return "";
+        }
+        std::string data(static_cast<size_t>(st.st_size), '\0');
+        size_t off = 0;
+        while (off < data.size()) {
+            ssize_t n = read(fd, data.data() + off, data.size() - off);
+            if (n <= 0) break;
+            off += static_cast<size_t>(n);
+        }
+        close(fd);
+        data.resize(off);
+
+        static constexpr const char kNeedle[] = "android_id";
+        static constexpr size_t kNeedleLen = 10;
+        size_t searchEnd = data.size();
+        while (searchEnd > kNeedleLen + 2) {
+            size_t idx = data.rfind(kNeedle, searchEnd - 1);
+            if (idx == std::string::npos || idx < 2) break;
+            searchEnd = idx;
+            const uint8_t st0 = static_cast<uint8_t>(data[idx - 2]);
+            const uint8_t st1 = static_cast<uint8_t>(data[idx - 1]);
+            // SQLite3 record: TEXT(10) has serial_type 0x21 (33); TEXT(vlen) has 2*vlen + 13
+            if (st0 == 0x21 && st1 >= 13 && (((st1 - 13) & 1) == 0)) {
+                const size_t vlen = static_cast<size_t>((st1 - 13) / 2);
+                if (vlen >= 10 && vlen <= 22 && idx + kNeedleLen + vlen <= data.size()) {
+                    bool allDigits = true;
+                    for (size_t i = 0; i < vlen; ++i) {
+                        char c = data[idx + kNeedleLen + i];
+                        if (c < '0' || c > '9') {
+                            allDigits = false;
+                            break;
+                        }
+                    }
+                    if (allDigits) {
+                        return data.substr(idx + kNeedleLen, vlen);
+                    }
+                }
+            }
+        }
+        return "";
+    };
+
+    const std::string dbDir = base + "/data/data/com.google.android.gsf/databases";
+    std::string id = scanSqliteFile(dbDir + "/gservices.db-wal");
+    if (!id.empty()) return id;
+    return scanSqliteFile(dbDir + "/gservices.db");
+}
+
+std::string AndroidRuntime::ResetGmsPlayCacheSync() {
+    if (!running_.load()) return "ERROR: 容器未运行，请先启动设备";
+    const std::string logDir = androidDir_ + "/hap_logs";
+    MkdirP(logDir);
+    const std::string logPath = logDir + "/gms_reset.log";
+
+    auto clearPkg = [&](const char* pkg) -> std::string {
+        std::vector<std::string> argv = BaseSvboxArgs();
+        argv.push_back("--");
+        argv.push_back("system/bin/cmd");
+        argv.push_back("package");
+        argv.push_back("clear");
+        argv.push_back(pkg);
+        pid_t pid = Spawn(argv, false, logPath);
+        if (pid <= 0) return "ERROR: spawn failed";
+        int st = 0;
+        waitpid(pid, &st, 0);
+        {
+            std::lock_guard<std::mutex> lk(procMu_);
+            for (auto it = pids_.begin(); it != pids_.end(); ++it) {
+                if (*it == pid) {
+                    pids_.erase(it);
+                    break;
+                }
+            }
+        }
+        std::string out;
+        int fd = open(logPath.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            char buf[256];
+            ssize_t n = 0;
+            while ((n = read(fd, buf, sizeof(buf))) > 0 && out.size() < 1024) {
+                out.append(buf, static_cast<size_t>(n));
+            }
+            close(fd);
+        }
+        while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) {
+            out.pop_back();
+        }
+        return out;
+    };
+
+    // Clear Play Store & Play Services storage only; never touch com.google.android.gsf
+    // so the registered GSF Android ID in gservices.db stays intact.
+    std::string r1 = clearPkg("com.android.vending");
+    std::string r2 = clearPkg("com.google.android.gms");
+    if (r1.find("Success") != std::string::npos || r2.find("Success") != std::string::npos) {
+        return "OK";
+    }
+    return "ERROR: " + (r2.empty() ? r1 : r2);
+}
+
+std::string AndroidRuntime::ExportGsfIdentitySync(const std::string& filesDir,
+                                                  const std::string& dataSubdir,
+                                                  const std::string& outTarPath) const {
+    if (filesDir.empty() || dataSubdir.empty() || outTarPath.empty() ||
+        dataSubdir[0] == '/' || dataSubdir.find("..") != std::string::npos) {
+        return "ERR:参数无效";
+    }
+    const std::string base = filesDir + "/" + dataSubdir;
+    const std::string gsfId = GetGsfAndroidId(filesDir, dataSubdir);
+    if (gsfId.empty()) {
+        return "ERR:当前设备尚未生成 GSF 设备 ID，请先开启 GMS 并启动设备联网约 1 分钟";
+    }
+
+    std::vector<std::string> relPaths;
+    auto addIfExists = [&](const std::string& rel) {
+        struct stat st = {};
+        if (lstat((base + "/" + rel).c_str(), &st) == 0) {
+            relPaths.push_back(rel);
+        }
+    };
+    addIfExists("data/data/com.google.android.gsf/databases");
+    addIfExists("data/data/com.google.android.gsf/files");
+    addIfExists("data/data/com.google.android.gsf/shared_prefs");
+    addIfExists("data/data/com.google.android.gms/shared_prefs/Checkin.xml");
+    addIfExists("data/data/com.google.android.gms/shared_prefs/CheckinService.xml");
+    addIfExists("data/data/com.google.android.gms/shared_prefs/checkin_prefs.xml");
+
+    const std::string gmsFilesRel = "data/data/com.google.android.gms/files";
+    DIR* gd = opendir((base + "/" + gmsFilesRel).c_str());
+    if (gd) {
+        while (struct dirent* e = readdir(gd)) {
+            if (e->d_name[0] == '.') continue;
+            std::string fn(e->d_name);
+            std::string lower = fn;
+            for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (lower.find("checkin") != std::string::npos || lower.find("token") != std::string::npos) {
+                relPaths.push_back(gmsFilesRel + "/" + fn);
+            }
+        }
+        closedir(gd);
+    }
+
+    if (relPaths.empty()) {
+        return "ERR:未找到可备份的 GSF 身份文件";
+    }
+    auto slash = outTarPath.find_last_of('/');
+    if (slash != std::string::npos) {
+        MkdirP(outTarPath.substr(0, slash));
+    }
+    unlink(outTarPath.c_str());
+
+    std::vector<std::string> tarArgs = { "-czf", outTarPath, "-C", base };
+    for (const auto& rp : relPaths) {
+        tarArgs.push_back(rp);
+    }
+    int rc = RunTarLocal(tarArgs);
+    struct stat outSt = {};
+    if (rc != 0 || stat(outTarPath.c_str(), &outSt) != 0 || outSt.st_size <= 0) {
+        unlink(outTarPath.c_str());
+        return "ERR:打包认证 ID 失败 (tar=" + std::to_string(rc) + ")";
+    }
+    return "OK:" + gsfId + ":" + outTarPath;
+}
+
+std::string AndroidRuntime::ImportGsfIdentitySync(const std::string& filesDir,
+                                                  const std::string& dataSubdir,
+                                                  const std::string& inTarPath) const {
+    if (filesDir.empty() || dataSubdir.empty() || inTarPath.empty() ||
+        dataSubdir[0] == '/' || dataSubdir.find("..") != std::string::npos) {
+        return "ERR:参数无效";
+    }
+    if (running_.load() && DataSubdir() == dataSubdir) {
+        return "ERR:请先停止当前设备，再导入已认证的 GSF ID";
+    }
+    struct stat inSt = {};
+    if (stat(inTarPath.c_str(), &inSt) != 0 || !S_ISREG(inSt.st_mode) || inSt.st_size <= 0) {
+        return "ERR:找不到有效的认证 ID 备份文件";
+    }
+
+    const std::string base = filesDir + "/" + dataSubdir;
+    MkdirP(base + "/data/data");
+    const std::string stageSubdir = dataSubdir + "/.gsf_import_stage";
+    const std::string stageDir = base + "/.gsf_import_stage";
+    RemoveDirRecursive(stageDir);
+    MkdirP(stageDir);
+
+    bool isGz = (inTarPath.size() >= 3 &&
+                 inTarPath.compare(inTarPath.size() - 3, 3, ".gz") == 0);
+    int rc = RunTarLocal({ isGz ? "-xzf" : "-xf", inTarPath, "-C", stageDir });
+    if (rc != 0 && isGz) {
+        // Fallback if archive was plain tar with .gz suffix or vice versa
+        rc = RunTarLocal({ "-xf", inTarPath, "-C", stageDir });
+    }
+    if (rc != 0) {
+        RemoveDirRecursive(stageDir);
+        return "ERR:解压备份文件失败，请确认文件未损坏 (tar=" + std::to_string(rc) + ")";
+    }
+
+    const std::string stagedId = GetGsfAndroidId(filesDir, stageSubdir);
+    if (stagedId.empty()) {
+        RemoveDirRecursive(stageDir);
+        return "ERR:备份包中未检测到有效的 GSF Android ID（gservices.db）";
+    }
+
+    const std::string ownerDb = base + "/owner.db";
+    const std::string gsfDst = base + "/data/data/com.google.android.gsf";
+    const std::string gmsDst = base + "/data/data/com.google.android.gms";
+    uint32_t gsfUid = 0, gsfGid = 0, gmsUid = 0, gmsGid = 0;
+    const bool hasGsfOwner = LookupOwnerDbUidGid(ownerDb, gsfDst, gsfUid, gsfGid);
+    const bool hasGmsOwner = LookupOwnerDbUidGid(ownerDb, gmsDst, gmsUid, gmsGid);
+
+    // Clear old SQLite WAL/SHM/DB files so stale WAL never corrupts restored gservices.db
+    const std::string gsfDbDst = gsfDst + "/databases";
+    const char* oldDbFiles[] = {
+        "/gservices.db", "/gservices.db-wal", "/gservices.db-shm", "/gservices.db-journal"
+    };
+    for (const char* f : oldDbFiles) {
+        unlink((gsfDbDst + f).c_str());
+    }
+
+    const std::string stagedGsf = stageDir + "/data/data/com.google.android.gsf";
+    const std::string stagedGms = stageDir + "/data/data/com.google.android.gms";
+    if (!CopyTreeOverwrite(stagedGsf, gsfDst)) {
+        RemoveDirRecursive(stageDir);
+        return "ERR:写入 GSF 身份文件失败";
+    }
+    struct stat gmsSt = {};
+    const bool restoredGms = (stat(stagedGms.c_str(), &gmsSt) == 0 && S_ISDIR(gmsSt.st_mode));
+    if (restoredGms) {
+        CopyTreeOverwrite(stagedGms, gmsDst);
+    }
+
+    // Remove stale Play Protect uncertified caches so GMS re-evaluates with restored identity
+    unlink((gmsDst + "/files/gmscompliance/shared/cache.pb").c_str());
+    unlink((base + "/data/data/com.android.vending/cache/gmscompliance.pb").c_str());
+
+    if (hasGsfOwner) {
+        SetOwnerDbTreeUidGid(ownerDb, { gsfDst + "/databases", gsfDst + "/files", gsfDst + "/shared_prefs" }, gsfUid, gsfGid);
+    } else {
+        ForgetOwnerDbTree(ownerDb, { gsfDst });
+        ChmodTreeOpen(gsfDst, 0777, 0666);
+    }
+    if (restoredGms) {
+        if (hasGmsOwner) {
+            SetOwnerDbTreeUidGid(ownerDb, { gmsDst + "/shared_prefs", gmsDst + "/files" }, gmsUid, gmsGid);
+        } else {
+            ForgetOwnerDbTree(ownerDb, { gmsDst + "/shared_prefs", gmsDst + "/files" });
+            ChmodTreeOpen(gmsDst + "/shared_prefs", 0777, 0666);
+            ChmodTreeOpen(gmsDst + "/files", 0777, 0666);
+        }
+    }
+
+    RemoveDirRecursive(stageDir);
+    const std::string finalId = GetGsfAndroidId(filesDir, dataSubdir);
+    if (finalId.empty()) {
+        return "ERR:导入后校验 GSF ID 失败";
+    }
+    return "OK:" + finalId;
+}
+
+std::string AndroidRuntime::AssembleGmsLayerSync(const std::string& stagingDir,
+                                                 const std::string& outDir) const {
+    if (stagingDir.empty() || outDir.empty() ||
+        stagingDir.find("..") != std::string::npos ||
+        outDir.find("..") != std::string::npos) {
+        return "ERR:参数无效";
+    }
+    static const std::unordered_set<std::string> kKeepApps = {
+        "priv-app/GmsCore",
+        "priv-app/Phonesky",
+        "priv-app/GoogleServicesFramework",
+        "priv-app/GooglePartnerSetup",
+        "priv-app/GoogleFeedback",
+        "app/GoogleContactsSyncAdapter",
+        "app/GoogleCalendarSyncAdapter",
+    };
+    static const std::unordered_set<std::string> kKeepOverlays = {
+        "GmsOverlay.apk",
+        "GmsSettingsOverlay.apk",
+        "GmsSettingsProviderOverlay.apk",
+    };
+
+    auto mapDestRel = [&](const std::string& rel) -> std::string {
+        std::string sub;
+        if (rel.rfind("system/product/", 0) == 0) {
+            sub = rel.substr(15);
+        } else if (rel.rfind("system/system_ext/", 0) == 0) {
+            sub = rel.substr(18);
+        } else if (rel.rfind("system/", 0) == 0) {
+            sub = rel.substr(7);
+        } else {
+            return "";
+        }
+        std::vector<std::string> parts;
+        size_t start = 0;
+        while (start < sub.size()) {
+            size_t pos = sub.find('/', start);
+            if (pos == std::string::npos) {
+                parts.push_back(sub.substr(start));
+                break;
+            }
+            parts.push_back(sub.substr(start, pos - start));
+            start = pos + 1;
+        }
+        if (parts.empty()) return "";
+        if (parts.size() >= 2 && (parts[0] == "priv-app" || parts[0] == "app")) {
+            std::string appKey = parts[0] + "/" + parts[1];
+            return kKeepApps.count(appKey) ? ("system/" + sub) : "";
+        }
+        if (parts.size() >= 2 && parts[0] == "overlay") {
+            return kKeepOverlays.count(parts.back()) ? ("system/" + sub) : "";
+        }
+        if (parts[0] == "etc" && parts.size() >= 3) {
+            if (parts[1] == "permissions" || parts[1] == "default-permissions" ||
+                parts[1] == "sysconfig" || parts[1] == "security") {
+                return "system/" + sub;
+            }
+            return "";
+        }
+        if (parts[0] == "framework" || parts[0] == "lib64") {
+            return "system/" + sub;
+        }
+        return "";
+    };
+
+    auto replaceAll = [](std::string& s, const std::string& from, const std::string& to) {
+        size_t pos = 0;
+        while ((pos = s.find(from, pos)) != std::string::npos) {
+            s.replace(pos, from.size(), to);
+            pos += to.size();
+        }
+    };
+
+    RemoveDirRecursive(outDir);
+    MkdirP(outDir);
+
+    int copiedFiles = 0;
+    uint64_t totalBytes = 0;
+    std::vector<std::string> stack = { "" };
+    while (!stack.empty()) {
+        std::string curRel = std::move(stack.back());
+        stack.pop_back();
+        std::string curFull = curRel.empty() ? stagingDir : (stagingDir + "/" + curRel);
+        DIR* d = opendir(curFull.c_str());
+        if (!d) continue;
+        while (struct dirent* e = readdir(d)) {
+            if (std::strcmp(e->d_name, ".") == 0 || std::strcmp(e->d_name, "..") == 0) continue;
+            std::string childRel = curRel.empty() ? std::string(e->d_name) : (curRel + "/" + e->d_name);
+            std::string childFull = stagingDir + "/" + childRel;
+            struct stat st = {};
+            if (lstat(childFull.c_str(), &st) != 0) continue;
+            if (S_ISDIR(st.st_mode)) {
+                stack.push_back(childRel);
+            } else if (S_ISREG(st.st_mode)) {
+                std::string mapped = mapDestRel(childRel);
+                if (mapped.empty()) continue;
+                std::string dstFull = outDir + "/" + mapped;
+                auto slash = dstFull.find_last_of('/');
+                if (slash != std::string::npos) MkdirP(dstFull.substr(0, slash));
+                bool isXml = (mapped.size() >= 4 && mapped.compare(mapped.size() - 4, 4, ".xml") == 0);
+                if (isXml) {
+                    std::ifstream ifs(childFull, std::ios::binary);
+                    std::ostringstream oss;
+                    oss << ifs.rdbuf();
+                    std::string txt = oss.str();
+                    replaceAll(txt, "/product/framework/", "/system/framework/");
+                    replaceAll(txt, "/system_ext/framework/", "/system/framework/");
+                    WriteFile(dstFull, txt);
+                    totalBytes += txt.size();
+                } else {
+                    if (!CopyRegularFile(childFull, dstFull)) continue;
+                    totalBytes += static_cast<uint64_t>(st.st_size);
+                }
+                chmod(dstFull.c_str(), 0644);
+                ++copiedFiles;
+            }
+        }
+        closedir(d);
+    }
+
+    RemoveDirRecursive(stagingDir);
+    if (copiedFiles == 0 || !FileExists(outDir + "/system/priv-app/GmsCore/GmsCore.apk")) {
+        RemoveDirRecursive(outDir);
+        return "ERR:解压内容中未找到 GmsCore.apk，请确认压缩包完整";
+    }
+    WriteFile(outDir + "/.gms_ready",
+              "files=" + std::to_string(copiedFiles) + "\nbytes=" + std::to_string(totalBytes) + "\n");
+    return "OK:" + std::to_string(copiedFiles);
 }
 
 bool AndroidRuntime::DumpProcs(const std::string& outPath) {

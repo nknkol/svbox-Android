@@ -9,6 +9,7 @@
 
 #include <ace/xcomponent/native_interface_xcomponent.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -23,6 +24,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 #undef LOG_TAG
@@ -199,7 +201,98 @@ void DispatchMouseEventCB(OH_NativeXComponent* component, void* window) {
 
 void DispatchHoverEventCB(OH_NativeXComponent*, bool) {}
 
+static std::atomic<bool> g_xcCtrlLeftDown{false};
+static std::atomic<bool> g_xcCtrlRightDown{false};
+static std::atomic<bool> g_xcSwallowVUp{false};
+static std::mutex g_ctrlVMu;
+static std::unordered_map<int32_t, napi_threadsafe_function> g_ctrlVHandlers;
+
+static void CallCtrlVJs(napi_env env, napi_value jsCb, void*, void* data) {
+    if (!env || !jsCb) return;
+    int32_t slot = static_cast<int32_t>(reinterpret_cast<intptr_t>(data));
+    napi_value arg = nullptr;
+    napi_create_int32(env, slot, &arg);
+    napi_value undef = nullptr;
+    napi_get_undefined(env, &undef);
+    napi_call_function(env, undef, jsCb, 1, &arg, nullptr);
+}
+
+static bool TriggerCtrlVHandler(int32_t slot) {
+    std::lock_guard<std::mutex> lk(g_ctrlVMu);
+    auto it = g_ctrlVHandlers.find(slot);
+    if (it == g_ctrlVHandlers.end() || !it->second) {
+        return false;
+    }
+    napi_status st = napi_call_threadsafe_function(
+        it->second,
+        reinterpret_cast<void*>(static_cast<intptr_t>(slot)),
+        napi_tsfn_nonblocking);
+    return st == napi_ok;
+}
+
+napi_value SetCtrlVHandlerNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    bool ok = false;
+    if (argc >= 2) {
+        int32_t slot = GetInt32Arg(env, args[0], 0);
+        napi_valuetype vt = napi_undefined;
+        napi_typeof(env, args[1], &vt);
+        if (vt == napi_function) {
+            napi_value resName = nullptr;
+            napi_create_string_utf8(env, "svbox_ctrl_v", NAPI_AUTO_LENGTH, &resName);
+            napi_threadsafe_function tsfn = nullptr;
+            if (napi_create_threadsafe_function(
+                    env, args[1], nullptr, resName, 0, 1,
+                    nullptr, nullptr, nullptr, CallCtrlVJs, &tsfn) == napi_ok && tsfn) {
+                napi_threadsafe_function old = nullptr;
+                {
+                    std::lock_guard<std::mutex> lk(g_ctrlVMu);
+                    auto it = g_ctrlVHandlers.find(slot);
+                    if (it != g_ctrlVHandlers.end()) {
+                        old = it->second;
+                    }
+                    g_ctrlVHandlers[slot] = tsfn;
+                }
+                if (old) {
+                    napi_release_threadsafe_function(old, napi_tsfn_release);
+                }
+                ok = true;
+            }
+        }
+    }
+    napi_value out = nullptr;
+    napi_get_boolean(env, ok, &out);
+    return out;
+}
+
+napi_value ClearCtrlVHandlerNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t slot = argc > 0 ? GetInt32Arg(env, args[0], 0) : 0;
+    napi_threadsafe_function old = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_ctrlVMu);
+        auto it = g_ctrlVHandlers.find(slot);
+        if (it != g_ctrlVHandlers.end()) {
+            old = it->second;
+            g_ctrlVHandlers.erase(it);
+        }
+    }
+    if (old) {
+        napi_release_threadsafe_function(old, napi_tsfn_release);
+    }
+    napi_value out = nullptr;
+    napi_get_boolean(env, true, &out);
+    return out;
+}
+
 void OnBlurEventCB(OH_NativeXComponent*, void*) {
+    g_xcCtrlLeftDown.store(false);
+    g_xcCtrlRightDown.store(false);
+    g_xcSwallowVUp.store(false);
     InputBridge::Instance().ReleaseAllKeys();
 }
 
@@ -215,16 +308,32 @@ bool DispatchKeyEventCB(OH_NativeXComponent* component, void*) {
     OH_NativeXComponent_GetKeyEventCode(kev, &code);
     if (act == OH_NATIVEXCOMPONENT_KEY_ACTION_DOWN || act == OH_NATIVEXCOMPONENT_KEY_ACTION_UP) {
         bool down = (act == OH_NATIVEXCOMPONENT_KEY_ACTION_DOWN);
+        int32_t kcode = static_cast<int32_t>(code);
+        if (kcode == 2072 /* KEYCODE_CTRL_LEFT */) {
+            g_xcCtrlLeftDown.store(down);
+        } else if (kcode == 2073 /* KEYCODE_CTRL_RIGHT */) {
+            g_xcCtrlRightDown.store(down);
+        } else if (kcode == 2038 /* KEYCODE_V */) {
+            if (down && (g_xcCtrlLeftDown.load() || g_xcCtrlRightDown.load())) {
+                if (TriggerCtrlVHandler(slot)) {
+                    g_xcSwallowVUp.store(true);
+                    OH_LOG_INFO(LOG_APP, "DispatchKeyEventCB intercepted Ctrl+V slot=%{public}d", slot);
+                    return true;
+                }
+            } else if (!down && g_xcSwallowVUp.exchange(false)) {
+                return true;
+            }
+        }
         bool imeActive = InputBridge::Instance().IsHostImeActive(slot);
         // Never fire game touch keymaps while typing in an Android text field.
         if (!imeActive) {
-            if (InputBridge::Instance().HandleKeymapKey(slot, static_cast<int32_t>(code), down)) {
+            if (InputBridge::Instance().HandleKeymapKey(slot, kcode, down)) {
                 return true;
             }
         }
         // HarmonyOS Stage 3 (post-IME): any key reaching here was NOT consumed by the host IME
         // (e.g. physical digits 0-9, passwords, numbers, OTP, English direct keys, symbols).
-        InputBridge::Instance().InjectOhosKey(static_cast<int32_t>(code), down);
+        InputBridge::Instance().InjectOhosKey(kcode, down);
         return true;
     }
     return false;
@@ -281,6 +390,55 @@ napi_value StopContainerNapi(napi_env env, napi_callback_info) {
     std::string res = AndroidRuntime::Instance().Stop();
     napi_value out = nullptr;
     napi_create_string_utf8(env, res.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+struct StopAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string result;
+};
+
+napi_value StopContainerAsyncNapi(napi_env env, napi_callback_info) {
+    auto* ctx = new StopAsyncCtx();
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "stopContainerAsync", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<StopAsyncCtx*>(data);
+            c->result = AndroidRuntime::Instance().Stop();
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<StopAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value FastKillContainerNapi(napi_env env, napi_callback_info) {
+    AndroidRuntime::Instance().FastKillForExit();
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value ReapOrphansNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    int32_t count = AndroidRuntime::Instance().ReapOrphans(filesDir);
+    napi_value out = nullptr;
+    napi_create_int32(env, count, &out);
     return out;
 }
 
@@ -882,8 +1040,8 @@ int RunTarCmd(const std::vector<std::string>& args) {
 }
 
 napi_value SetInstanceConfigNapi(napi_env env, napi_callback_info info) {
-    size_t argc = 9;
-    napi_value args[9] = {};
+    size_t argc = 10;
+    napi_value args[10] = {};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     std::string id = argc > 0 ? GetStringArg(env, args[0]) : "inst_0";
     std::string subdir = argc > 1 ? GetStringArg(env, args[1]) : "userdata14";
@@ -894,7 +1052,8 @@ napi_value SetInstanceConfigNapi(napi_env env, napi_callback_info info) {
     std::string model = argc > 6 ? GetStringArg(env, args[6]) : "";
     int32_t adbPort = argc > 7 ? GetInt32Arg(env, args[7], 5555) : 5555;
     bool enableGms = argc > 8 ? GetBoolArg(env, args[8], false) : false;
-    AndroidRuntime::Instance().SetInstanceConfig(id, subdir, dpi, audio, root, brand, model, adbPort, enableGms);
+    std::string gmsMode = argc > 9 ? GetStringArg(env, args[9]) : "";
+    AndroidRuntime::Instance().SetInstanceConfig(id, subdir, dpi, audio, root, brand, model, adbPort, enableGms, gmsMode);
     napi_value out = nullptr;
     napi_get_boolean(env, true, &out);
     return out;
@@ -921,6 +1080,106 @@ napi_value GetInstanceDiskMbNapi(napi_env env, napi_callback_info info) {
     napi_value out = nullptr;
     napi_create_double(env, mb, &out);
     return out;
+}
+
+struct DiskMbAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string targetPath;
+    bool isClean = false;
+    std::string subdir;
+    double resultMb = 0.0;
+};
+
+napi_value GetInstanceDiskMbAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string baseDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string subdir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    auto* ctx = new DiskMbAsyncCtx();
+    if (!baseDir.empty() && IsSafeSubdir(subdir)) {
+        ctx->targetPath = baseDir + "/" + subdir;
+    }
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_disk_mb_async", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DiskMbAsyncCtx*>(data);
+            if (!c->targetPath.empty()) {
+                uint64_t bytes = SumDirBytes(c->targetPath);
+                c->resultMb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+            }
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DiskMbAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_double(env, c->resultMb, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value CleanInstanceCacheAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string baseDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string subdir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    auto* ctx = new DiskMbAsyncCtx();
+    ctx->isClean = true;
+    ctx->subdir = subdir;
+    if (!baseDir.empty() && IsSafeSubdir(subdir)) {
+        ctx->targetPath = baseDir + "/" + subdir;
+    }
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_clean_cache_async", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DiskMbAsyncCtx*>(data);
+            if (c->targetPath.empty()) return;
+            auto& rt = AndroidRuntime::Instance();
+            if (rt.IsRunning() && rt.DataSubdir() == c->subdir) {
+                c->resultMb = -1.0;
+                return;
+            }
+            uint64_t freed = 0;
+            freed += RemoveTreeBytes(c->targetPath + "/data/tombstones", true);
+            freed += RemoveTreeBytes(c->targetPath + "/data/anr", true);
+            freed += RemoveTreeBytes(c->targetPath + "/data/system/dropbox", true);
+            DIR* d = opendir((c->targetPath + "/data/data").c_str());
+            if (d) {
+                while (struct dirent* e = readdir(d)) {
+                    if (e->d_name[0] == '.') continue;
+                    std::string pkgDir = c->targetPath + "/data/data/" + e->d_name;
+                    freed += RemoveTreeBytes(pkgDir + "/cache", true);
+                    freed += RemoveTreeBytes(pkgDir + "/code_cache", true);
+                }
+                closedir(d);
+            }
+            c->resultMb = static_cast<double>(freed) / (1024.0 * 1024.0);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DiskMbAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_double(env, c->resultMb, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
 }
 
 napi_value CleanInstanceCacheNapi(napi_env env, napi_callback_info info) {
@@ -1212,7 +1471,9 @@ napi_value GetStatusNapi(napi_env env, napi_callback_info info) {
     setBool("connected", useGfx ? gfx.IsConnected() : hwc.IsConnected());
     setBool("wmAgentReady", rt.IsWmAgentReady());
     setBool("gmsAvailable", rt.IsGmsAvailable());
+    setBool("microgAvailable", rt.IsMicrogAvailable());
     setBool("gmsEnabled", rt.IsGmsEnabled());
+    setStr("gmsMode", rt.GmsMode());
     setBool("vsyncActive", useGfx ? gfx.IsActive() : hwc.UsingNativeVsync());
     setBool("inputReady", inp.HasTouchClient() || inp.HasKbdClient());
     setBool("gamepadReady", inp.HasGamepadClient());
@@ -1347,6 +1608,288 @@ napi_value SetDisplay0RotationNapi(napi_env env, napi_callback_info info) {
     return out;
 }
 
+napi_value GetGsfAndroidIdNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string dataSubdir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    std::string gsfId = AndroidRuntime::Instance().GetGsfAndroidId(filesDir, dataSubdir);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, gsfId.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+struct ResetGmsAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string result;
+};
+
+napi_value ResetGmsPlayCacheAsyncNapi(napi_env env, napi_callback_info /*info*/) {
+    napi_value promise = nullptr;
+    auto* ctx = new ResetGmsAsyncCtx();
+    if (napi_create_promise(env, &ctx->deferred, &promise) != napi_ok) {
+        delete ctx;
+        return nullptr;
+    }
+    napi_value workName = nullptr;
+    napi_create_string_utf8(env, "ResetGmsPlayCacheAsync", NAPI_AUTO_LENGTH, &workName);
+    napi_create_async_work(
+        env, nullptr, workName,
+        [](napi_env /*env*/, void* data) {
+            auto* c = static_cast<ResetGmsAsyncCtx*>(data);
+            c->result = AndroidRuntime::Instance().ResetGmsPlayCacheSync();
+        },
+        [](napi_env env, napi_status /*status*/, void* data) {
+            auto* c = static_cast<ResetGmsAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+struct GsfIdAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    bool isImport = false;
+    std::string filesDir;
+    std::string dataSubdir;
+    std::string tarPath;
+    std::string result;
+};
+
+napi_value ExportGsfIdentityAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new GsfIdAsyncCtx();
+    ctx->isImport = false;
+    ctx->filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->dataSubdir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    ctx->tarPath = argc > 2 ? GetStringArg(env, args[2]) : "";
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_export_gsf", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<GsfIdAsyncCtx*>(data);
+            c->result = AndroidRuntime::Instance().ExportGsfIdentitySync(c->filesDir, c->dataSubdir, c->tarPath);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<GsfIdAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value ImportGsfIdentityAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new GsfIdAsyncCtx();
+    ctx->isImport = true;
+    ctx->filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->dataSubdir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    ctx->tarPath = argc > 2 ? GetStringArg(env, args[2]) : "";
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_import_gsf", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<GsfIdAsyncCtx*>(data);
+            c->result = AndroidRuntime::Instance().ImportGsfIdentitySync(c->filesDir, c->dataSubdir, c->tarPath);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<GsfIdAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value ListGsfBackupFilesNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string dir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::vector<std::string> files;
+    if (!dir.empty()) {
+        DIR* d = opendir(dir.c_str());
+        if (d) {
+            while (struct dirent* e = readdir(d)) {
+                if (e->d_name[0] == '.') continue;
+                std::string fn(e->d_name);
+                if (fn.rfind("gsf_id_", 0) == 0 && fn.find(".tar") != std::string::npos) {
+                    files.push_back(fn);
+                }
+            }
+            closedir(d);
+            std::sort(files.begin(), files.end(), std::greater<std::string>());
+        }
+    }
+    napi_value arr = nullptr;
+    napi_create_array_with_length(env, files.size(), &arr);
+    for (size_t i = 0; i < files.size(); ++i) {
+        napi_value s = nullptr;
+        napi_create_string_utf8(env, files[i].c_str(), NAPI_AUTO_LENGTH, &s);
+        napi_set_element(env, arr, static_cast<uint32_t>(i), s);
+    }
+    return arr;
+}
+
+napi_value GetPathSizeMbAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DiskMbAsyncCtx();
+    ctx->targetPath = argc > 0 ? GetStringArg(env, args[0]) : "";
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_path_size_mb", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DiskMbAsyncCtx*>(data);
+            if (!c->targetPath.empty() && c->targetPath.find("..") == std::string::npos) {
+                uint64_t bytes = SumDirBytes(c->targetPath);
+                c->resultMb = static_cast<double>(bytes) / (1024.0 * 1024.0);
+            }
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DiskMbAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_double(env, c->resultMb, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+struct DeletePathAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string targetPath;
+    bool ok = false;
+};
+
+static bool IsManagedDeletablePath(const std::string& p) {
+    if (p.empty() || p[0] != '/' || p.find("..") != std::string::npos) return false;
+    if (p.find("/rootfs14") != std::string::npos) return false;
+    if (p.find("/image_cache/") != std::string::npos) return true;
+    if (p.find("/images/") != std::string::npos) return true;
+    if (p.find("/gms_cache/") != std::string::npos) return true;
+    if (p.size() >= 12 && p.compare(p.size() - 12, 12, "/gms_layer14") == 0) return true;
+    if (p.size() >= 15 && p.compare(p.size() - 15, 15, "/microg_layer14") == 0) return true;
+    auto slash = p.find_last_of('/');
+    if (slash != std::string::npos) {
+        std::string fn = p.substr(slash + 1);
+        if (fn.rfind("gsf_id_", 0) == 0 && fn.find(".tar") != std::string::npos) return true;
+    }
+    return false;
+}
+
+napi_value DeleteManagedPathAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DeletePathAsyncCtx();
+    ctx->targetPath = argc > 0 ? GetStringArg(env, args[0]) : "";
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_delete_managed_path", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DeletePathAsyncCtx*>(data);
+            if (!IsManagedDeletablePath(c->targetPath)) {
+                c->ok = false;
+                return;
+            }
+            struct stat st = {};
+            if (lstat(c->targetPath.c_str(), &st) != 0) {
+                c->ok = true;
+                return;
+            }
+            RemoveTreeBytes(c->targetPath, false);
+            c->ok = (lstat(c->targetPath.c_str(), &st) != 0);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DeletePathAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_get_boolean(env, c->ok, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+struct AssembleGmsAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string stagingDir;
+    std::string outDir;
+    std::string result;
+};
+
+napi_value AssembleGmsLayerAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new AssembleGmsAsyncCtx();
+    ctx->stagingDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->outDir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_assemble_gms", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<AssembleGmsAsyncCtx*>(data);
+            c->result = AndroidRuntime::Instance().AssembleGmsLayerSync(c->stagingDir, c->outDir);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<AssembleGmsAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
 napi_value Init(napi_env env, napi_value exports) {
     SchedQos::StartCoreTopologyProbeAsync();
 
@@ -1354,18 +1897,29 @@ napi_value Init(napi_env env, napi_value exports) {
         { "startContainer", nullptr, StartContainerNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "attachHwcSocket", nullptr, AttachHwcSocketNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "stopContainer", nullptr, StopContainerNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "stopContainerAsync", nullptr, StopContainerAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "fastKillContainer", nullptr, FastKillContainerNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "reapOrphans", nullptr, ReapOrphansNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "sendNavKey", nullptr, SendNavKeyNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "sendScroll", nullptr, SendScrollNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setResourceConfig", nullptr, SetResourceConfigNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setInstanceConfig", nullptr, SetInstanceConfigNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getActiveInstanceId", nullptr, GetActiveInstanceIdNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getInstanceDiskMb", nullptr, GetInstanceDiskMbNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getInstanceDiskMbAsync", nullptr, GetInstanceDiskMbAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "cleanInstanceCache", nullptr, CleanInstanceCacheNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "cleanInstanceCacheAsync", nullptr, CleanInstanceCacheAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "cloneInstanceAsync", nullptr, CloneInstanceAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "deleteInstanceData", nullptr, DeleteInstanceDataNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "backupInstanceAsync", nullptr, BackupInstanceAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "restoreInstanceAsync", nullptr, RestoreInstanceAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "listBackupFiles", nullptr, ListBackupFilesNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "listGsfBackupFiles", nullptr, ListGsfBackupFilesNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "exportGsfIdentityAsync", nullptr, ExportGsfIdentityAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "importGsfIdentityAsync", nullptr, ImportGsfIdentityAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getPathSizeMbAsync", nullptr, GetPathSizeMbAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "deleteManagedPathAsync", nullptr, DeleteManagedPathAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "assembleGmsLayerAsync", nullptr, AssembleGmsLayerAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "ensureDir", nullptr, EnsureDirNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setGpuMode", nullptr, SetGpuModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setSyscallMode", nullptr, SetSyscallModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
@@ -1388,6 +1942,8 @@ napi_value Init(napi_env env, napi_value exports) {
         { "saveRawSnapshot", nullptr, SaveRawSnapshotNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "runGuestCmd", nullptr, RunGuestCmdNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "installLocalApkAsync", nullptr, InstallLocalApkAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getGsfAndroidId", nullptr, GetGsfAndroidIdNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "resetGmsPlayCacheAsync", nullptr, ResetGmsPlayCacheAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "dumpProcs", nullptr, DumpProcsNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "injectTap", nullptr, InjectTapNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "injectNormTouch", nullptr, InjectNormTouchNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
@@ -1398,6 +1954,8 @@ napi_value Init(napi_env env, napi_value exports) {
         { "setHostImeActive", nullptr, SetHostImeActiveNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setDisplay0Rotation", nullptr, SetDisplay0RotationNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "notifyWindowActive", nullptr, NotifyWindowActiveNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setCtrlVHandler", nullptr, SetCtrlVHandlerNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "clearCtrlVHandler", nullptr, ClearCtrlVHandlerNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getStatus", nullptr, GetStatusNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);

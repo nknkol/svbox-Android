@@ -4,7 +4,6 @@ import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import native from 'libentry.so';
 import { AndroidAppItem, AppWindowPref, appWindowPrefs, loadCachedAppList } from '../common/AppWindowPrefs';
 import { getDeviceFormFactor } from '../common/DeviceProfile';
-import { syncHostClipboardToAndroid } from '../common/InputBridgeHelper';
 import { hostImeManager } from '../common/HostImeController';
 import { DeviceInstance, instanceManager } from '../model/InstanceModel';
 import {
@@ -74,7 +73,6 @@ export default class AppWindowAbility extends UIAbility {
         hostImeManager.setWindowActive(this.displaySlot, true);
         if (native.isWmAgentReady()) {
           native.wmRpcAsync(`FOCUS_DISPLAY ${this.displaySlot}`);
-          syncHostClipboardToAndroid(false);
         }
       } catch (_e) {
       }
@@ -153,7 +151,6 @@ export default class AppWindowAbility extends UIAbility {
             hostImeManager.setWindowActive(this.displaySlot, true);
             if (native.isWmAgentReady()) {
               native.wmRpcAsync(`FOCUS_DISPLAY ${this.displaySlot}`);
-              syncHostClipboardToAndroid(false);
             }
           } catch (_e) {
           }
@@ -214,9 +211,9 @@ export default class AppWindowAbility extends UIAbility {
       try {
         if (native.isWmAgentReady()) {
           if (!pulledBack) {
-            native.wmRpc(`CLOSE_APP ${slot} ${pkg}`);
+            native.wmRpcAsync(`CLOSE_APP ${slot} ${pkg}`).catch(() => {});
           }
-          native.wmRpc(`DESTROY_DISPLAY ${slot}`);
+          native.wmRpcAsync(`DESTROY_DISPLAY ${slot}`).catch(() => {});
         }
         native.releaseDisplaySlot(slot);
       } catch (_e) {

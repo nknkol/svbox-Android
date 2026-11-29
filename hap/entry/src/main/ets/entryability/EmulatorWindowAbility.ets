@@ -4,8 +4,13 @@ import { KeyboardAvoidMode, window } from '@kit.ArkUI';
 import native from 'libentry.so';
 import { findPresetByKey, InstanceConfig, instanceConfigStore, ResolutionPresetItem } from '../common/AppWindowPrefs';
 import { getDeviceFormFactor } from '../common/DeviceProfile';
-import { applyImmersiveDecor, registerSlotWindow, unregisterSlotWindow, updateDecorButtonTheme } from '../common/WindowHelper';
-import { syncHostClipboardToAndroid } from '../common/InputBridgeHelper';
+import {
+  applyImmersiveDecor,
+  registerSlotWindow,
+  snapWindowToStageAspect,
+  unregisterSlotWindow,
+  updateDecorButtonTheme
+} from '../common/WindowHelper';
 import { hostImeManager } from '../common/HostImeController';
 
 const TAG: string = 'SvboxEmuWin';
@@ -40,27 +45,9 @@ export default class EmulatorWindowAbility extends UIAbility {
 
   private async lockEmulatorAspect(win: window.Window, dispW: number, dispH: number, resizeNow: boolean): Promise<void> {
     if (getDeviceFormFactor() === 'phone') return;
-    let barPx: number = 80;
-    try {
-      barPx = Math.round(win.getUIContext().vp2px(EMU_TOP_BAR_VP));
-    } catch (_e) {
-    }
     const isLand: boolean = dispW > dispH;
-    const targetW: number = isLand ? 1480 : 760;
-    const stageH: number = Math.round(targetW * (dispH / Math.max(1, dispW)));
-    const targetH: number = stageH + barPx;
-    const ratio: number = targetW / Math.max(1, targetH);
-    try {
-      // Lock traditional emulator window strictly to proportional scaling (needUpdateRect=false so resize sets exact size)
-      await win.setContentAspectRatio(ratio, false, false);
-    } catch (_e) {
-    }
-    if (resizeNow) {
-      try {
-        await win.resize(targetW, targetH);
-      } catch (_e) {
-      }
-    }
+    const targetW: number | undefined = resizeNow ? (isLand ? 1480 : 760) : undefined;
+    await snapWindowToStageAspect(win, dispW, dispH, EMU_TOP_BAR_VP, undefined, targetW);
   }
 
   onConfigurationUpdate(newConfig: Configuration): void {
@@ -92,7 +79,6 @@ export default class EmulatorWindowAbility extends UIAbility {
       hostImeManager.setWindowActive(0, true);
       if (native.isWmAgentReady()) {
         native.wmRpcAsync('FOCUS_DISPLAY 0');
-        syncHostClipboardToAndroid(false);
       }
     } catch (_e) {
     }
@@ -122,7 +108,14 @@ export default class EmulatorWindowAbility extends UIAbility {
       const isDarkInit: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
       applyImmersiveDecor(win, EMU_TOP_BAR_VP, isDarkInit);
 
-      this.localStorage.setOrCreate<number>('decorRightAvoidVp', 136);
+      const props: window.WindowProperties = win.getWindowProperties();
+      this.localStorage.setOrCreate<number>('winPxW', props.windowRect.width);
+      this.localStorage.setOrCreate<number>('winPxH', props.windowRect.height);
+      this.localStorage.setOrCreate<number>('decorRightAvoidVp', 124);
+      win.on('windowSizeChange', (sz: window.Size) => {
+        this.localStorage.setOrCreate<number>('winPxW', sz.width);
+        this.localStorage.setOrCreate<number>('winPxH', sz.height);
+      });
       win.on('windowEvent', (ev: window.WindowEventType) => {
         if (ev === window.WindowEventType.WINDOW_ACTIVE) {
           try {
@@ -130,7 +123,6 @@ export default class EmulatorWindowAbility extends UIAbility {
           } catch (_e) {
           }
           hostImeManager.setWindowActive(0, true);
-          syncHostClipboardToAndroid(false);
         } else if (ev === window.WindowEventType.WINDOW_INACTIVE) {
           try {
             native.notifyWindowActive(0, false);

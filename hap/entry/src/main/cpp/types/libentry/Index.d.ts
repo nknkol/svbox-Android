@@ -4,7 +4,9 @@ export interface RuntimeStatus {
   connected: boolean;
   wmAgentReady: boolean;
   gmsAvailable?: boolean;
+  microgAvailable?: boolean;
   gmsEnabled?: boolean;
+  gmsMode?: string;
   vsyncActive: boolean;
   inputReady: boolean;
   audioActive: boolean;
@@ -71,6 +73,9 @@ export const startContainer: (
 
 export const attachHwcSocket: (sockPath: string, width: number, height: number) => string;
 export const stopContainer: () => string;
+export const stopContainerAsync: () => Promise<string>;
+export const fastKillContainer: () => void;
+export const reapOrphans: (filesDir?: string) => number;
 export const sendNavKey: (key: string) => boolean;
 export const sendScroll: (x: number, y: number, deltaY: number) => boolean;
 export const sendDisplayScroll: (slot: number, x: number, y: number, deltaY: number) => boolean;
@@ -90,11 +95,14 @@ export const setInstanceConfig: (
   brand: string,
   model: string,
   adbPort: number,
-  enableGms?: boolean
+  enableGms?: boolean,
+  gmsMode?: string
 ) => boolean;
 export const getActiveInstanceId: () => string;
 export const getInstanceDiskMb: (filesDir: string, dataSubdir: string) => number;
+export const getInstanceDiskMbAsync: (filesDir: string, dataSubdir: string) => Promise<number>;
 export const cleanInstanceCache: (filesDir: string, dataSubdir: string) => number;
+export const cleanInstanceCacheAsync: (filesDir: string, dataSubdir: string) => Promise<number>;
 export const cloneInstanceAsync: (filesDir: string, srcSubdir: string, dstSubdir: string) => Promise<boolean>;
 export const deleteInstanceData: (filesDir: string, dataSubdir: string) => boolean;
 export const backupInstanceAsync: (
@@ -109,6 +117,12 @@ export const restoreInstanceAsync: (
   inTarPath: string
 ) => Promise<string>;
 export const listBackupFiles: (backupDir: string) => string[];
+export const listGsfBackupFiles: (backupDir: string) => string[];
+export const exportGsfIdentityAsync: (filesDir: string, dataSubdir: string, outTarPath: string) => Promise<string>;
+export const importGsfIdentityAsync: (filesDir: string, dataSubdir: string, inTarPath: string) => Promise<string>;
+export const getPathSizeMbAsync: (targetPath: string) => Promise<number>;
+export const deleteManagedPathAsync: (targetPath: string) => Promise<boolean>;
+export const assembleGmsLayerAsync: (stagingDir: string, outDir: string) => Promise<string>;
 export const ensureDir: (path: string) => boolean;
 export const setGpuMode: (gpuMode: string) => boolean;
 export const setSyscallMode: (syscallMode: string) => boolean;
@@ -121,6 +135,8 @@ export const setDisplayVisible: (slot: number, visible: boolean) => boolean;
 export const saveRawSnapshot: (path: string, width: number, height: number, pixels: ArrayBuffer) => boolean;
 export const runGuestCmd: (cmd: string, outPath: string) => boolean;
 export const installLocalApkAsync: (guestApkPath: string) => Promise<string>;
+export const getGsfAndroidId: (filesDir?: string, dataSubdir?: string) => string;
+export const resetGmsPlayCacheAsync: () => Promise<string>;
 export const dumpProcs: (outPath: string) => boolean;
 export const injectTap: (x: number, y: number) => boolean;
 export const injectNormTouch: (slot: number, fingerId: number, action: number, nx: number, ny: number) => boolean;
@@ -138,4 +154,6 @@ export const getImeState: () => ImeState;
 export const setHostImeActive: (slot: number, active: boolean) => boolean;
 export const setDisplay0Rotation: (rotation: number) => boolean;
 export const notifyWindowActive: (slot: number, active: boolean) => boolean;
+export const setCtrlVHandler: (slot: number, cb: (slot: number) => void) => boolean;
+export const clearCtrlVHandler: (slot: number) => boolean;
 export const getStatus: (includeTelemetry?: boolean) => RuntimeStatus;
