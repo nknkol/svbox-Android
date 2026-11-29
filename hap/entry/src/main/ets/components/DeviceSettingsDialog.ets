@@ -2,7 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { LengthUnit } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
-import native, { RuntimeStatus } from 'libentry.so';
+import native, { Arm32TranslatorInfo, RuntimeStatus } from 'libentry.so';
 import {
   computeDpiForSize,
   REFRESH_RATES,
@@ -18,15 +18,23 @@ import {
   Spacing
 } from '../common/DesignTokens';
 import {
+  TANGO_OTA_PRESETS,
+  tangoOtaFetcher,
+  TangoOtaPreset,
+  TangoOtaProgress
+} from '../common/TangoOtaFetcher';
+import {
   cloneInstanceRecord,
   cpuCoresToProfile,
   DEVICE_MODEL_PRESETS,
   DeviceInstance,
   DeviceModelPreset,
   DISK_SIZE_OPTIONS_GB,
+  formatArm32TranslatorModeLabel,
   formatDiskSize,
   formatGpuModeLabel,
   formatSyscallModeLabel,
+  normalizeArm32TranslatorMode,
   normalizeDiskLimitGb,
   normalizeGmsMode,
   normalizeSyscallMode,
@@ -68,6 +76,8 @@ struct SettingsOptionPill {
         .fontSize(FontSize.CAPTION)
         .fontWeight(this.active ? FontWeight.Medium : FontWeight.Normal)
         .fontColor(this.active ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .height(ControlSize.BTN_SM)
     .padding({ left: Spacing.MD, right: Spacing.MD })
@@ -118,13 +128,14 @@ struct SettingsToggleRow {
 struct SettingsDiagRow {
   @Prop label: string = '';
   @Prop textVal: string = '';
+  @Prop compact: boolean = false;
 
   build() {
-    Row({ space: Spacing.MD }) {
+    Row({ space: Spacing.SM }) {
       Text(this.label)
         .fontSize(FontSize.CAPTION)
         .fontColor($r('sys.color.font_secondary'))
-        .width(116)
+        .width(this.compact ? 90 : 116)
       Text(this.textVal)
         .fontSize(FontSize.CAPTION)
         .fontWeight(FontWeight.Medium)
@@ -143,14 +154,17 @@ export struct DeviceSettingsSheet {
   instance: DeviceInstance | undefined = undefined;
   filesDir: string = '';
   backupDir: string = '/storage/Users/currentUser/Download/svbox-backups';
-  isInstanceRunning: boolean = false;
-  compactLayout: boolean = false;
+  @Prop isInstanceRunning: boolean = false;
+  @Prop compactLayout: boolean = false;
+  @Prop embeddedTab: boolean = false;
   onSave: (updated: DeviceInstance) => void = (): void => {};
   onCancel: () => void = (): void => {};
   onToast: (msg: string) => void = (): void => {};
   onOpenGmsRegister: () => void = (): void => {};
   onResetGmsCache: () => void = (): void => {};
 
+  @State private containerWidthVp: number = 0;
+  @State private savedEpoch: number = 0;
   @State private activeTab: string = 'perf';
   @State private activeMainTabIndex: number = 0;
   @State private draftProfile: string = 'Balanced';
@@ -159,6 +173,7 @@ export struct DeviceSettingsSheet {
   @State private draftDiskLimitGb: number = 64;
   @State private draftGpuMode: string = 'vulkan';
   @State private draftSyscallMode: string = 'adaptive';
+  @State private draftArm32TranslatorMode: string = 'auto';
   @State private draftRefreshRate: number = 120;
   @State private draftRunMode: string = 'emulator';
   @State private draftDeviceType: string = 'phone';
@@ -188,6 +203,17 @@ export struct DeviceSettingsSheet {
   @State private cleaningDisk: boolean = false;
   @State private diagStatus: RuntimeStatus | undefined = undefined;
 
+  // 32-bit Translator Management State
+  @State private translatorInfo: Arm32TranslatorInfo | undefined = undefined;
+  @State private translatorBusy: boolean = false;
+  @State private otaPresetId: string = 'op16';
+  @State private otaFetching: boolean = false;
+  @State private otaProgressPct: number = 0;
+  @State private otaFetchedMb: number = 0;
+  @State private otaStatusText: string = '';
+
+  private savedBaseline: DeviceInstance | undefined = undefined;
+
   private readonly mainTabs: SettingsNavTab[] = [
     { key: 'perf', label: '性能', icon: $r('sys.symbol.bolt_fill') },
     { key: 'display', label: '显示', icon: $r('sys.symbol.display') },
@@ -201,32 +227,251 @@ export struct DeviceSettingsSheet {
 
   aboutToAppear(): void {
     if (this.instance) {
-      this.draftProfile = this.instance.profile;
-      this.draftCpuCores = this.instance.cpuCores;
-      this.draftMemMb = this.instance.memLimitMb;
-      this.draftDiskLimitGb = normalizeDiskLimitGb(this.instance.diskLimitGb);
-      this.draftGpuMode = this.instance.gpuMode;
-      this.draftSyscallMode = normalizeSyscallMode(this.instance.syscallMode);
-      this.draftRefreshRate = this.instance.refreshRate;
-      this.draftRunMode = this.instance.runMode;
-      this.draftDeviceType = this.instance.deviceType;
-      this.draftResKey = this.instance.resolutionKey;
-      this.draftWidth = this.instance.width;
-      this.draftHeight = this.instance.height;
-      this.draftDpi = this.instance.dpi;
-      this.draftEnableAudio = this.instance.enableAudio;
-      this.draftEnableRoot = this.instance.enableRoot;
-      this.draftGmsMode = normalizeGmsMode(this.instance.gmsMode, this.instance.enableGms);
+      const snap: DeviceInstance = cloneInstanceRecord(this.instance);
+      this.savedBaseline = snap;
+      this.draftProfile = snap.profile;
+      this.draftCpuCores = snap.cpuCores;
+      this.draftMemMb = snap.memLimitMb;
+      this.draftDiskLimitGb = normalizeDiskLimitGb(snap.diskLimitGb);
+      this.draftGpuMode = snap.gpuMode;
+      this.draftSyscallMode = normalizeSyscallMode(snap.syscallMode);
+      this.draftArm32TranslatorMode = normalizeArm32TranslatorMode(snap.arm32TranslatorMode);
+      this.draftRefreshRate = snap.refreshRate;
+      this.draftRunMode = snap.runMode;
+      this.draftDeviceType = snap.deviceType;
+      this.draftResKey = snap.resolutionKey;
+      this.draftWidth = snap.width;
+      this.draftHeight = snap.height;
+      this.draftDpi = snap.dpi;
+      this.draftEnableAudio = snap.enableAudio;
+      this.draftEnableRoot = snap.enableRoot;
+      this.draftGmsMode = normalizeGmsMode(snap.gmsMode, snap.enableGms);
       this.draftEnableGms = this.draftGmsMode !== 'none';
-      this.draftKeepAlive = this.instance.keepAlive;
-      this.draftPreventSleep = this.instance.preventSleep;
-      this.draftAutoGamepad = this.instance.autoGamepad;
-      this.draftCompactDisk = this.instance.compactDisk;
-      this.draftBrand = this.instance.deviceBrand;
-      this.draftModel = this.instance.deviceModel;
-      this.draftAdbPort = this.instance.adbPort;
+      this.draftKeepAlive = snap.keepAlive;
+      this.draftPreventSleep = snap.preventSleep;
+      this.draftAutoGamepad = snap.autoGamepad;
+      this.draftCompactDisk = snap.compactDisk;
+      this.draftBrand = snap.deviceBrand;
+      this.draftModel = snap.deviceModel;
+      this.draftAdbPort = snap.adbPort;
     }
     this.refreshLightState();
+    this.refreshTranslatorInfo();
+  }
+
+  aboutToDisappear(): void {
+    if (this.otaFetching) {
+      tangoOtaFetcher.cancel();
+    }
+  }
+
+  private isCompact(): boolean {
+    return this.compactLayout || (this.containerWidthVp > 0 && this.containerWidthVp < 640);
+  }
+
+  private hasUnsavedChanges(): boolean {
+    const _e: number = this.savedEpoch;
+    if (!this.savedBaseline || _e < 0) return false;
+    const b: DeviceInstance = this.savedBaseline;
+    return this.draftProfile !== b.profile ||
+      this.draftCpuCores !== b.cpuCores ||
+      this.draftMemMb !== b.memLimitMb ||
+      normalizeDiskLimitGb(this.draftDiskLimitGb) !== normalizeDiskLimitGb(b.diskLimitGb) ||
+      this.draftGpuMode !== b.gpuMode ||
+      normalizeSyscallMode(this.draftSyscallMode) !== normalizeSyscallMode(b.syscallMode) ||
+      normalizeArm32TranslatorMode(this.draftArm32TranslatorMode) !== normalizeArm32TranslatorMode(b.arm32TranslatorMode) ||
+      this.draftRefreshRate !== b.refreshRate ||
+      this.draftRunMode !== b.runMode ||
+      this.draftDeviceType !== b.deviceType ||
+      this.draftResKey !== b.resolutionKey ||
+      this.draftWidth !== b.width ||
+      this.draftHeight !== b.height ||
+      this.draftDpi !== b.dpi ||
+      this.draftEnableAudio !== b.enableAudio ||
+      this.draftEnableRoot !== b.enableRoot ||
+      this.draftGmsMode !== normalizeGmsMode(b.gmsMode, b.enableGms) ||
+      this.draftKeepAlive !== b.keepAlive ||
+      this.draftPreventSleep !== b.preventSleep ||
+      this.draftAutoGamepad !== b.autoGamepad ||
+      this.draftCompactDisk !== b.compactDisk ||
+      this.draftBrand.trim() !== b.deviceBrand.trim() ||
+      this.draftModel.trim() !== b.deviceModel.trim() ||
+      this.draftAdbPort !== b.adbPort;
+  }
+
+  private isModifiedFromDefault(): boolean {
+    return this.draftProfile !== 'Balanced' ||
+      this.draftCpuCores !== 4 ||
+      this.draftMemMb !== 4096 ||
+      this.draftDiskLimitGb !== 64 ||
+      this.draftGpuMode !== 'vulkan' ||
+      this.draftSyscallMode !== 'adaptive' ||
+      this.draftArm32TranslatorMode !== 'auto' ||
+      this.draftRefreshRate !== 120 ||
+      this.draftRunMode !== 'emulator' ||
+      this.draftDeviceType !== 'phone' ||
+      this.draftResKey !== '720x1280' ||
+      this.draftDpi !== 320 ||
+      this.draftEnableAudio !== true ||
+      this.draftEnableRoot !== true ||
+      this.draftGmsMode !== 'none' ||
+      this.draftKeepAlive !== true ||
+      this.draftPreventSleep !== false ||
+      this.draftAutoGamepad !== true ||
+      this.draftCompactDisk !== false ||
+      this.draftBrand.trim().length > 0 ||
+      this.draftModel.trim().length > 0 ||
+      this.draftAdbPort !== 5555;
+  }
+
+  private refreshTranslatorInfo(): void {
+    try {
+      this.translatorInfo = native.getArm32TranslatorInfo(this.filesDir);
+    } catch (_e) {
+    }
+  }
+
+  private getSelectedOtaPreset(): TangoOtaPreset {
+    for (let i: number = 0; i < TANGO_OTA_PRESETS.length; i++) {
+      if (TANGO_OTA_PRESETS[i].id === this.otaPresetId) {
+        return TANGO_OTA_PRESETS[i];
+      }
+    }
+    return TANGO_OTA_PRESETS[0];
+  }
+
+  private formatTranslatorBadge(): string {
+    if (this.draftArm32TranslatorMode === 'qemu') {
+      return '强制内置 QEMU';
+    }
+    if (this.translatorInfo && this.translatorInfo.installed) {
+      if (this.translatorInfo.kind === 'exagear') {
+        return 'ExaGear 已就绪';
+      }
+      const ver: string = this.translatorInfo.version.length > 0 ? ` ${this.translatorInfo.version}` : '';
+      return `Tango${ver} 已就绪`;
+    }
+    return '内置 QEMU';
+  }
+
+  private async startOtaFetch(): Promise<void> {
+    if (this.otaFetching || this.translatorBusy) return;
+    if (this.filesDir.length === 0) {
+      this.onToast('应用私有目录尚未就绪');
+      return;
+    }
+    const preset: TangoOtaPreset = this.getSelectedOtaPreset();
+    this.otaFetching = true;
+    this.otaProgressPct = 2;
+    this.otaFetchedMb = 0;
+    this.otaStatusText = `正在连接官方 OTA (${preset.model})...`;
+    try {
+      const res: string = await tangoOtaFetcher.fetchAndInstallFromOta(
+        preset,
+        this.filesDir,
+        (p: TangoOtaProgress) => {
+          this.otaProgressPct = p.percent;
+          this.otaFetchedMb = p.fetchedMb;
+          this.otaStatusText = p.detail;
+        }
+      );
+      if (res.startsWith('OK:')) {
+        this.refreshTranslatorInfo();
+        const parts: string[] = res.split(':');
+        const verStr: string = parts.length >= 3 && parts[2].length > 0 ? ` ${parts[2]}` : '';
+        this.onToast(`Tango${verStr} 在线获取并安装成功，重启 32/64 位设备后生效`);
+      } else if (res === 'CANCELLED') {
+        this.onToast('已取消官方 OTA 获取');
+      } else {
+        this.onToast(`在线获取失败：${res.replace('ERR:', '')}`);
+      }
+    } catch (e) {
+      this.otaStatusText = `获取异常：${String(e)}`;
+      this.onToast(`在线获取异常：${String(e)}`);
+    } finally {
+      this.otaFetching = false;
+    }
+  }
+
+  private async pickAndImportTranslator(): Promise<void> {
+    if (this.translatorBusy || this.otaFetching) return;
+    if (this.filesDir.length === 0) {
+      this.onToast('应用私有目录尚未就绪');
+      return;
+    }
+    try {
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+      const opts: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      const uris: string[] = await docPicker.select(opts);
+      if (!uris || uris.length === 0 || !uris[0]) {
+        return;
+      }
+      this.translatorBusy = true;
+      const srcUri: string = uris[0];
+      const transDir: string = `${this.filesDir}/translators`;
+      native.ensureDir(transDir);
+      const tmpPath: string = `${transDir}/.import_${Date.now()}.bin`;
+
+      const srcFile: fileIo.File = fileIo.openSync(srcUri, fileIo.OpenMode.READ_ONLY);
+      const dstFile: fileIo.File = fileIo.openSync(
+        tmpPath,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
+      );
+      const buf: ArrayBuffer = new ArrayBuffer(131072);
+      try {
+        let n: number = fileIo.readSync(srcFile.fd, buf);
+        while (n > 0) {
+          fileIo.writeSync(dstFile.fd, buf, { length: n });
+          n = fileIo.readSync(srcFile.fd, buf);
+        }
+      } finally {
+        try { fileIo.closeSync(dstFile); } catch (_e) {}
+        try { fileIo.closeSync(srcFile); } catch (_e) {}
+      }
+
+      let res: string = '';
+      try {
+        res = await native.installArm32TranslatorAsync(this.filesDir, tmpPath, 'auto');
+      } finally {
+        try { fileIo.unlinkSync(tmpPath); } catch (_e) {}
+      }
+
+      if (res.startsWith('OK:')) {
+        this.refreshTranslatorInfo();
+        const parts: string[] = res.split(':');
+        const kindLbl: string = parts.length >= 2 && parts[1] === 'exagear' ? 'ExaGear' : 'Tango';
+        const verLbl: string = parts.length >= 3 && parts[2].length > 0 ? ` ${parts[2]}` : '';
+        this.otaStatusText = `已从本地导入 ${kindLbl}${verLbl}`;
+        this.onToast(`已成功导入 ${kindLbl}${verLbl}，重启 32/64 位设备后生效`);
+      } else {
+        this.onToast(`导入失败：${res.replace('ERR:', '')}`);
+      }
+    } catch (e) {
+      this.onToast(`选择或导入文件失败：${String(e)}`);
+    } finally {
+      this.translatorBusy = false;
+    }
+  }
+
+  private async removeExternalTranslator(): Promise<void> {
+    if (this.translatorBusy || this.otaFetching) return;
+    this.translatorBusy = true;
+    try {
+      const res: string = await native.removeArm32TranslatorAsync(this.filesDir);
+      this.refreshTranslatorInfo();
+      if (res === 'OK') {
+        this.otaStatusText = '已清除外部翻译器，自动回退内置 QEMU';
+        this.onToast('已清除外部 32 位翻译器，重启设备后将使用内置 QEMU');
+      } else {
+        this.onToast(`清除失败：${res}`);
+      }
+    } catch (e) {
+      this.onToast(`清除异常：${String(e)}`);
+    } finally {
+      this.translatorBusy = false;
+    }
   }
 
   private switchTab(tabKey: string, idx: number): void {
@@ -459,6 +704,7 @@ export struct DeviceSettingsSheet {
       this.draftDiskLimitGb = 64;
       this.draftGpuMode = 'vulkan';
       this.draftSyscallMode = 'adaptive';
+      this.draftArm32TranslatorMode = 'auto';
       this.draftRefreshRate = 120;
       this.draftRunMode = 'emulator';
       this.draftDeviceType = 'phone';
@@ -473,11 +719,16 @@ export struct DeviceSettingsSheet {
       this.draftKeepAlive = true;
       this.draftPreventSleep = false;
       this.draftAutoGamepad = true;
+      this.draftCompactDisk = false;
       this.draftBrand = '';
       this.draftModel = '';
       this.draftAdbPort = 5555;
     });
-    this.onToast('已恢复默认配置，点击保存后生效');
+    if (this.hasUnsavedChanges()) {
+      this.onToast('已恢复默认配置，点击顶部「保存」后生效');
+    } else {
+      this.onToast('当前已是默认配置');
+    }
   }
 
   private handleSave(): void {
@@ -492,6 +743,7 @@ export struct DeviceSettingsSheet {
     next.diskLimitGb = normalizeDiskLimitGb(this.draftDiskLimitGb);
     next.gpuMode = this.draftGpuMode;
     next.syscallMode = normalizeSyscallMode(this.draftSyscallMode);
+    next.arm32TranslatorMode = normalizeArm32TranslatorMode(this.draftArm32TranslatorMode);
     next.refreshRate = this.draftRefreshRate;
     next.runMode = this.draftRunMode;
     next.deviceType = this.draftDeviceType;
@@ -510,6 +762,8 @@ export struct DeviceSettingsSheet {
     next.deviceBrand = this.draftBrand.trim();
     next.deviceModel = this.draftModel.trim();
     next.adbPort = this.draftAdbPort;
+    this.savedBaseline = cloneInstanceRecord(next);
+    this.savedEpoch += 1;
     this.onSave(next);
   }
 
@@ -587,40 +841,76 @@ export struct DeviceSettingsSheet {
           .fontWeight(FontWeight.Medium)
           .fontColor($r('sys.color.font_secondary'))
 
-        Row({ space: Spacing.MD }) {
-          Text('CPU 核数')
-            .fontSize(FontSize.BODY_MD)
-            .fontColor($r('sys.color.font_primary'))
-            .width(64)
-          Flex({
-            wrap: FlexWrap.Wrap,
-            space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
-          }) {
-            SettingsOptionPill({
-              label: '2 核',
-              active: this.draftCpuCores === 2,
-              onTap: () => { this.animateOption(() => { this.draftCpuCores = 2; }); }
-            })
-            SettingsOptionPill({
-              label: '4 核',
-              active: this.draftCpuCores === 4,
-              onTap: () => { this.animateOption(() => { this.draftCpuCores = 4; }); }
-            })
-            SettingsOptionPill({
-              label: '6 核',
-              active: this.draftCpuCores === 6,
-              onTap: () => { this.animateOption(() => { this.draftCpuCores = 6; }); }
-            })
-            SettingsOptionPill({
-              label: '8 核',
-              active: this.draftCpuCores === 8,
-              onTap: () => { this.animateOption(() => { this.draftCpuCores = 8; }); }
-            })
+        if (this.isCompact()) {
+          Column({ space: Spacing.SM }) {
+            Text('CPU 核数')
+              .fontSize(FontSize.BODY_MD)
+              .fontColor($r('sys.color.font_primary'))
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              SettingsOptionPill({
+                label: '2 核',
+                active: this.draftCpuCores === 2,
+                onTap: () => { this.animateOption(() => { this.draftCpuCores = 2; }); }
+              })
+              SettingsOptionPill({
+                label: '4 核',
+                active: this.draftCpuCores === 4,
+                onTap: () => { this.animateOption(() => { this.draftCpuCores = 4; }); }
+              })
+              SettingsOptionPill({
+                label: '6 核',
+                active: this.draftCpuCores === 6,
+                onTap: () => { this.animateOption(() => { this.draftCpuCores = 6; }); }
+              })
+              SettingsOptionPill({
+                label: '8 核',
+                active: this.draftCpuCores === 8,
+                onTap: () => { this.animateOption(() => { this.draftCpuCores = 8; }); }
+              })
+            }
+            .width('100%')
           }
-          .layoutWeight(1)
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        } else {
+          Row({ space: Spacing.MD }) {
+            Text('CPU 核数')
+              .fontSize(FontSize.BODY_MD)
+              .fontColor($r('sys.color.font_primary'))
+              .width(64)
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              SettingsOptionPill({
+                label: '2 核',
+                active: this.draftCpuCores === 2,
+                onTap: () => { this.animateOption(() => { this.draftCpuCores = 2; }); }
+              })
+              SettingsOptionPill({
+                label: '4 核',
+                active: this.draftCpuCores === 4,
+                onTap: () => { this.animateOption(() => { this.draftCpuCores = 4; }); }
+              })
+              SettingsOptionPill({
+                label: '6 核',
+                active: this.draftCpuCores === 6,
+                onTap: () => { this.animateOption(() => { this.draftCpuCores = 6; }); }
+              })
+              SettingsOptionPill({
+                label: '8 核',
+                active: this.draftCpuCores === 8,
+                onTap: () => { this.animateOption(() => { this.draftCpuCores = 8; }); }
+              })
+            }
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
         }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
 
         Text(
           this.diagStatus && this.diagStatus.topology.length > 0
@@ -630,43 +920,79 @@ export struct DeviceSettingsSheet {
           .fontSize(FontSize.MICRO)
           .fontColor($r('sys.color.font_tertiary'))
 
-        Row({ space: Spacing.MD }) {
-          Text('内存上限')
-            .fontSize(FontSize.BODY_MD)
-            .fontColor($r('sys.color.font_primary'))
-            .width(64)
-          Flex({
-            wrap: FlexWrap.Wrap,
-            space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
-          }) {
-            SettingsOptionPill({
-              label: '2 GB',
-              active: this.draftMemMb === 2048,
-              onTap: () => { this.animateOption(() => { this.draftMemMb = 2048; }); }
-            })
-            SettingsOptionPill({
-              label: '4 GB',
-              active: this.draftMemMb === 4096,
-              onTap: () => { this.animateOption(() => { this.draftMemMb = 4096; }); }
-            })
-            SettingsOptionPill({
-              label: '6 GB',
-              active: this.draftMemMb === 6144,
-              onTap: () => { this.animateOption(() => { this.draftMemMb = 6144; }); }
-            })
-            SettingsOptionPill({
-              label: '8 GB',
-              active: this.draftMemMb === 8192,
-              onTap: () => { this.animateOption(() => { this.draftMemMb = 8192; }); }
-            })
+        if (this.isCompact()) {
+          Column({ space: Spacing.SM }) {
+            Text('内存上限')
+              .fontSize(FontSize.BODY_MD)
+              .fontColor($r('sys.color.font_primary'))
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              SettingsOptionPill({
+                label: '2 GB',
+                active: this.draftMemMb === 2048,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 2048; }); }
+              })
+              SettingsOptionPill({
+                label: '4 GB',
+                active: this.draftMemMb === 4096,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 4096; }); }
+              })
+              SettingsOptionPill({
+                label: '6 GB',
+                active: this.draftMemMb === 6144,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 6144; }); }
+              })
+              SettingsOptionPill({
+                label: '8 GB',
+                active: this.draftMemMb === 8192,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 8192; }); }
+              })
+            }
+            .width('100%')
           }
-          .layoutWeight(1)
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        } else {
+          Row({ space: Spacing.MD }) {
+            Text('内存上限')
+              .fontSize(FontSize.BODY_MD)
+              .fontColor($r('sys.color.font_primary'))
+              .width(64)
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              SettingsOptionPill({
+                label: '2 GB',
+                active: this.draftMemMb === 2048,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 2048; }); }
+              })
+              SettingsOptionPill({
+                label: '4 GB',
+                active: this.draftMemMb === 4096,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 4096; }); }
+              })
+              SettingsOptionPill({
+                label: '6 GB',
+                active: this.draftMemMb === 6144,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 6144; }); }
+              })
+              SettingsOptionPill({
+                label: '8 GB',
+                active: this.draftMemMb === 8192,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 8192; }); }
+              })
+            }
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
         }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .padding(Spacing.LG)
+      .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
       .borderRadius(Radius.CARD)
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: 0.6, color: $r('sys.color.comp_divider') })
@@ -678,68 +1004,124 @@ export struct DeviceSettingsSheet {
           .fontWeight(FontWeight.Medium)
           .fontColor($r('sys.color.font_secondary'))
 
-        Row({ space: Spacing.MD }) {
-          Text('显卡渲染')
-            .fontSize(FontSize.BODY_MD)
-            .fontColor($r('sys.color.font_primary'))
-            .width(64)
-          Flex({
-            wrap: FlexWrap.Wrap,
-            space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
-          }) {
-            SettingsOptionPill({
-              label: 'Vulkan（推荐）',
-              active: this.draftGpuMode === 'vulkan',
-              onTap: () => { this.animateOption(() => { this.draftGpuMode = 'vulkan'; }); }
-            })
-            SettingsOptionPill({
-              label: 'OpenGL ES',
-              active: this.draftGpuMode === 'gles',
-              onTap: () => { this.animateOption(() => { this.draftGpuMode = 'gles'; }); }
-            })
-            SettingsOptionPill({
-              label: 'CPU 软渲',
-              active: this.draftGpuMode === 'swiftshader',
-              onTap: () => { this.animateOption(() => { this.draftGpuMode = 'swiftshader'; }); }
-            })
+        if (this.isCompact()) {
+          Column({ space: Spacing.SM }) {
+            Text('显卡渲染')
+              .fontSize(FontSize.BODY_MD)
+              .fontColor($r('sys.color.font_primary'))
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              SettingsOptionPill({
+                label: 'Vulkan（推荐）',
+                active: this.draftGpuMode === 'vulkan',
+                onTap: () => { this.animateOption(() => { this.draftGpuMode = 'vulkan'; }); }
+              })
+              SettingsOptionPill({
+                label: 'OpenGL ES',
+                active: this.draftGpuMode === 'gles',
+                onTap: () => { this.animateOption(() => { this.draftGpuMode = 'gles'; }); }
+              })
+              SettingsOptionPill({
+                label: 'CPU 软渲',
+                active: this.draftGpuMode === 'swiftshader',
+                onTap: () => { this.animateOption(() => { this.draftGpuMode = 'swiftshader'; }); }
+              })
+            }
+            .width('100%')
           }
-          .layoutWeight(1)
-        }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
 
-        Row({ space: Spacing.MD }) {
-          Text('屏幕帧率')
-            .fontSize(FontSize.BODY_MD)
-            .fontColor($r('sys.color.font_primary'))
-            .width(64)
-          Flex({
-            wrap: FlexWrap.Wrap,
-            space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
-          }) {
-            ForEach(
-              REFRESH_RATES,
-              (hz: number) => {
-                SettingsOptionPill({
-                  label: `${hz} Hz`,
-                  active: this.draftRefreshRate === hz,
-                  onTap: () => { this.animateOption(() => { this.draftRefreshRate = hz; }); }
-                })
-              },
-              (hz: number): string => String(hz)
-            )
+          Column({ space: Spacing.SM }) {
+            Text('屏幕帧率')
+              .fontSize(FontSize.BODY_MD)
+              .fontColor($r('sys.color.font_primary'))
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              ForEach(
+                REFRESH_RATES,
+                (hz: number) => {
+                  SettingsOptionPill({
+                    label: `${hz} Hz`,
+                    active: this.draftRefreshRate === hz,
+                    onTap: () => { this.animateOption(() => { this.draftRefreshRate = hz; }); }
+                  })
+                },
+                (hz: number): string => `c_hz_${hz}`
+              )
+            }
+            .width('100%')
           }
-          .layoutWeight(1)
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+        } else {
+          Row({ space: Spacing.MD }) {
+            Text('显卡渲染')
+              .fontSize(FontSize.BODY_MD)
+              .fontColor($r('sys.color.font_primary'))
+              .width(64)
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              SettingsOptionPill({
+                label: 'Vulkan（推荐）',
+                active: this.draftGpuMode === 'vulkan',
+                onTap: () => { this.animateOption(() => { this.draftGpuMode = 'vulkan'; }); }
+              })
+              SettingsOptionPill({
+                label: 'OpenGL ES',
+                active: this.draftGpuMode === 'gles',
+                onTap: () => { this.animateOption(() => { this.draftGpuMode = 'gles'; }); }
+              })
+              SettingsOptionPill({
+                label: 'CPU 软渲',
+                active: this.draftGpuMode === 'swiftshader',
+                onTap: () => { this.animateOption(() => { this.draftGpuMode = 'swiftshader'; }); }
+              })
+            }
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Row({ space: Spacing.MD }) {
+            Text('屏幕帧率')
+              .fontSize(FontSize.BODY_MD)
+              .fontColor($r('sys.color.font_primary'))
+              .width(64)
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              ForEach(
+                REFRESH_RATES,
+                (hz: number) => {
+                  SettingsOptionPill({
+                    label: `${hz} Hz`,
+                    active: this.draftRefreshRate === hz,
+                    onTap: () => { this.animateOption(() => { this.draftRefreshRate = hz; }); }
+                  })
+                },
+                (hz: number): string => String(hz)
+              )
+            }
+            .layoutWeight(1)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
         }
-        .width('100%')
-        .alignItems(VerticalAlign.Center)
 
         Text('Vulkan 模式采用宿主 Maleoon 硬件直通与异步提交管线，可流畅运行 120Hz 高帧率应用')
           .fontSize(FontSize.MICRO)
           .fontColor($r('sys.color.font_tertiary'))
       }
       .width('100%')
-      .padding(Spacing.LG)
+      .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
       .borderRadius(Radius.CARD)
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: 0.6, color: $r('sys.color.comp_divider') })
@@ -791,7 +1173,272 @@ export struct DeviceSettingsSheet {
           .fontColor($r('sys.color.font_tertiary'))
       }
       .width('100%')
-      .padding(Spacing.LG)
+      .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
+      .borderRadius(Radius.CARD)
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+      .alignItems(HorizontalAlign.Start)
+
+      // 32-bit ARM Binary Translator Management Panel (Status/Switch + Local Import + Official OTA Fetch)
+      Column({ space: Spacing.MD }) {
+        Row({ space: Spacing.SM }) {
+          Text('32 位翻译器（ARM32 加速）')
+            .fontSize(FontSize.BODY_MD)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.font_secondary'))
+            .layoutWeight(1)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+          Text(this.formatTranslatorBadge())
+            .fontSize(FontSize.MICRO)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(
+              this.draftArm32TranslatorMode === 'qemu'
+                ? $r('sys.color.font_secondary')
+                : (this.translatorInfo && this.translatorInfo.installed
+                  ? $r('sys.color.confirm')
+                  : $r('sys.color.font_emphasize'))
+            )
+            .padding({ left: Spacing.SM, right: Spacing.SM, top: 3, bottom: 3 })
+            .borderRadius(Radius.BADGE)
+            .backgroundColor(
+              this.draftArm32TranslatorMode === 'qemu'
+                ? $r('sys.color.comp_background_tertiary')
+                : (this.translatorInfo && this.translatorInfo.installed
+                  ? '#1F64BB5C'
+                  : $r('sys.color.comp_emphasize_tertiary'))
+            )
+            .flexShrink(0)
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+
+        // Current translator metadata summary box
+        Column({ space: Spacing.XS }) {
+          if (this.translatorInfo && this.translatorInfo.installed) {
+            Text(
+              `${this.translatorInfo.kind === 'exagear' ? 'ExaGear' : 'Tango'}` +
+              (this.translatorInfo.version.length > 0 ? ` ${this.translatorInfo.version}` : '') +
+              ` (${this.translatorInfo.name} · ${(this.translatorInfo.sizeBytes / (1024 * 1024)).toFixed(2)} MB)`
+            )
+              .fontSize(FontSize.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_primary'))
+            Text(
+              (this.translatorInfo.license.length > 0 ? `授权信息：${this.translatorInfo.license} · ` : '') +
+              (this.translatorInfo.sha256Short.length > 0 ? `SHA256: ${this.translatorInfo.sha256Short}` : '已通过 AArch64 ELF64 校验')
+            )
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_tertiary'))
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          } else {
+            Text('当前仅启用内置 QEMU (qemu-arm) 运行 32 位 ARM 应用')
+              .fontSize(FontSize.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_primary'))
+            Text('导入或一键获取外部高速二进制翻译器后，32 位游戏/应用帧率与冷启动速度可大幅提升')
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_tertiary'))
+          }
+
+          if (this.instance && this.instance.baseImageId !== 'redroid14_3264') {
+            Text('提示：当前设备为纯 64 位镜像；翻译器对所有 32/64 位设备（Redroid 14 32/64位）通用生效')
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_emphasize'))
+          }
+        }
+        .width('100%')
+        .padding(Spacing.MD)
+        .borderRadius(Radius.MD)
+        .backgroundColor($r('sys.color.background_secondary'))
+        .alignItems(HorizontalAlign.Start)
+
+        // 1. Engine Mode Selector
+        Column({ space: Spacing.SM }) {
+          Text('运行引擎策略')
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_secondary'))
+
+          Flex({
+            wrap: FlexWrap.Wrap,
+            space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+          }) {
+            SettingsOptionPill({
+              label: '自动（优先外部翻译器）',
+              active: this.draftArm32TranslatorMode === 'auto',
+              onTap: () => { this.animateOption(() => { this.draftArm32TranslatorMode = 'auto'; }); }
+            })
+            SettingsOptionPill({
+              label: '强制内置 QEMU',
+              active: this.draftArm32TranslatorMode === 'qemu',
+              onTap: () => { this.animateOption(() => { this.draftArm32TranslatorMode = 'qemu'; }); }
+            })
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+
+        // 2 & 3. Official OTA Online Fetch + Local Import + Clear
+        Column({ space: Spacing.SM }) {
+          Text('官方 OTA 机型源（流式 Range 提取，仅约 4 MB）')
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_secondary'))
+
+          Flex({
+            wrap: FlexWrap.Wrap,
+            space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+          }) {
+            ForEach(
+              TANGO_OTA_PRESETS,
+              (preset: TangoOtaPreset) => {
+                SettingsOptionPill({
+                  label: preset.label,
+                  active: this.otaPresetId === preset.id,
+                  onTap: () => {
+                    if (!this.otaFetching) {
+                      this.animateOption(() => { this.otaPresetId = preset.id; });
+                    }
+                  }
+                })
+              },
+              (preset: TangoOtaPreset): string => `ota_${preset.id}`
+            )
+          }
+          .width('100%')
+
+          if (this.otaFetching) {
+            Column({ space: Spacing.XS }) {
+              Row({ space: Spacing.SM }) {
+                Text(this.otaStatusText)
+                  .fontSize(FontSize.MICRO)
+                  .fontColor($r('sys.color.font_emphasize'))
+                  .layoutWeight(1)
+                  .maxLines(2)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                Text(`${this.otaFetchedMb.toFixed(2)} MB`)
+                  .fontSize(FontSize.MICRO)
+                  .fontColor($r('sys.color.font_secondary'))
+                  .flexShrink(0)
+              }
+              .width('100%')
+
+              Progress({ value: this.otaProgressPct, total: 100, type: ProgressType.Linear })
+                .width('100%')
+                .height(6)
+                .color($r('sys.color.brand'))
+            }
+            .width('100%')
+            .padding(Spacing.SM)
+            .borderRadius(Radius.SM)
+            .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+          } else if (this.otaStatusText.length > 0) {
+            Text(this.otaStatusText)
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_secondary'))
+              .width('100%')
+          }
+
+          Flex({
+            wrap: FlexWrap.Wrap,
+            space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+          }) {
+            if (this.otaFetching) {
+              Button('取消获取', { type: ButtonType.Capsule })
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.LG, right: Spacing.LG })
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.warning'))
+                .backgroundColor('#1AE84026')
+                .onClick(() => {
+                  tangoOtaFetcher.cancel();
+                })
+            } else {
+              Button({ type: ButtonType.Capsule }) {
+                Row({ space: Spacing.XS + 2 }) {
+                  SymbolGlyph($r('sys.symbol.cloud_and_arrow_down'))
+                    .fontSize(IconSize.SM)
+                    .fontColor([$r('sys.color.icon_on_primary')])
+                  Text(this.translatorInfo && this.translatorInfo.installed ? '重新从官方 OTA 获取' : '一键官方 OTA 获取（约 4 MB）')
+                    .fontSize(FontSize.CAPTION)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('sys.color.font_on_primary'))
+                    .maxLines(1)
+                }
+              }
+              .height(ControlSize.BTN_SM)
+              .padding({ left: Spacing.MD, right: Spacing.MD })
+              .backgroundColor($r('sys.color.brand'))
+              .enabled(!this.translatorBusy)
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+              .onClick(() => {
+                this.startOtaFetch();
+              })
+            }
+
+            Button({ type: ButtonType.Capsule }) {
+              Row({ space: Spacing.XS + 2 }) {
+                SymbolGlyph($r('sys.symbol.folder'))
+                  .fontSize(IconSize.SM)
+                  .fontColor([$r('sys.color.icon_primary')])
+                Text(this.translatorBusy ? '处理中...' : '从本地文件导入')
+                  .fontSize(FontSize.CAPTION)
+                  .fontColor($r('sys.color.font_primary'))
+                  .maxLines(1)
+              }
+            }
+            .height(ControlSize.BTN_SM)
+            .padding({ left: Spacing.MD, right: Spacing.MD })
+            .backgroundColor($r('sys.color.comp_background_tertiary'))
+            .enabled(!this.translatorBusy && !this.otaFetching)
+            .opacity(!this.translatorBusy && !this.otaFetching ? 1.0 : 0.45)
+            .hoverEffect(HoverEffect.Highlight)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+            .onClick(() => {
+              this.pickAndImportTranslator();
+            })
+
+            if (this.translatorInfo && this.translatorInfo.installed) {
+              Button({ type: ButtonType.Capsule }) {
+                Row({ space: Spacing.XS }) {
+                  SymbolGlyph($r('sys.symbol.trash'))
+                    .fontSize(IconSize.XS)
+                    .fontColor([$r('sys.color.warning')])
+                  Text('清除恢复 QEMU')
+                    .fontSize(FontSize.CAPTION)
+                    .fontColor($r('sys.color.warning'))
+                    .maxLines(1)
+                }
+              }
+              .height(ControlSize.BTN_SM)
+              .padding({ left: Spacing.MD, right: Spacing.MD })
+              .backgroundColor('#1AE84026')
+              .enabled(!this.translatorBusy && !this.otaFetching)
+              .opacity(!this.translatorBusy && !this.otaFetching ? 1.0 : 0.45)
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+              .onClick(() => {
+                this.removeExternalTranslator();
+              })
+            }
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        Text('支持直接导入 tango_translator / ubt_a32a64 裸二进制或包含翻译器的 ZIP 压缩包。本应用不内置闭源翻译器，清除或获取失败时自动回退内置 QEMU（重启设备生效）。')
+          .fontSize(FontSize.MICRO)
+          .fontColor($r('sys.color.font_tertiary'))
+          .lineHeight(17)
+      }
+      .width('100%')
+      .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
       .borderRadius(Radius.CARD)
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: 0.6, color: $r('sys.color.comp_divider') })
@@ -808,7 +1455,10 @@ export struct DeviceSettingsSheet {
           .fontSize(FontSize.BODY_MD)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('sys.color.font_secondary'))
-        Row({ space: Spacing.SM }) {
+        Flex({
+          wrap: FlexWrap.Wrap,
+          space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+        }) {
           SettingsOptionPill({
             label: '传统模拟器窗口',
             active: this.draftRunMode === 'emulator',
@@ -820,6 +1470,7 @@ export struct DeviceSettingsSheet {
             onTap: () => { this.animateOption(() => { this.draftRunMode = 'multiwindow'; }); }
           })
         }
+        .width('100%')
         Text(
           this.draftRunMode === 'emulator'
             ? '启动后直接打开独立完整 Android 桌面模拟器窗口，并支持随时将前台应用拆出'
@@ -879,7 +1530,10 @@ export struct DeviceSettingsSheet {
           .fontSize(FontSize.BODY_MD)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('sys.color.font_secondary'))
-        Row({ space: Spacing.SM }) {
+        Flex({
+          wrap: FlexWrap.Wrap,
+          space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+        }) {
           SettingsOptionPill({
             label: '240 DPI',
             active: this.draftDpi === 240,
@@ -901,6 +1555,7 @@ export struct DeviceSettingsSheet {
             onTap: () => { this.animateOption(() => { this.draftDpi = 420; }); }
           })
         }
+        .width('100%')
         Text(`当前画布：${this.draftWidth} × ${this.draftHeight} · ${this.draftDpi} DPI`)
           .fontSize(FontSize.MICRO)
           .fontColor($r('sys.color.font_tertiary'))
@@ -965,33 +1620,59 @@ export struct DeviceSettingsSheet {
   private diskTabBody() {
     Column({ space: Spacing.MD }) {
       Column({ space: Spacing.MD }) {
-        Row({ space: Spacing.MD }) {
+        if (this.isCompact()) {
           Column({ space: Spacing.XS }) {
-            Text('磁盘空间占用')
-              .fontSize(FontSize.BODY_LG)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('sys.color.font_primary'))
-            Text(`隔离目录：${this.instance ? this.instance.dataSubdir : 'userdata14'}`)
+            Row({ space: Spacing.SM }) {
+              Text('磁盘空间占用')
+                .fontSize(FontSize.BODY_LG)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_primary'))
+                .layoutWeight(1)
+              Text(this.loadingDisk && !this.diskMeasured
+                ? `计算中... / ${this.draftDiskLimitGb} GB`
+                : `${formatDiskSize(this.diskUsageMb)} / ${this.draftDiskLimitGb} GB`)
+                .fontSize(FontSize.TITLE_SM)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('sys.color.font_emphasize'))
+                .flexShrink(0)
+            }
+            .width('100%')
+            Text(`隔离目录：${this.instance ? this.instance.dataSubdir : 'userdata14'} · 可用上限约 ${Math.max(1, this.draftDiskLimitGb - 2)} GB`)
               .fontSize(FontSize.MICRO)
               .fontColor($r('sys.color.font_tertiary'))
           }
+          .width('100%')
           .alignItems(HorizontalAlign.Start)
-          .layoutWeight(1)
+        } else {
+          Row({ space: Spacing.MD }) {
+            Column({ space: Spacing.XS }) {
+              Text('磁盘空间占用')
+                .fontSize(FontSize.BODY_LG)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_primary'))
+              Text(`隔离目录：${this.instance ? this.instance.dataSubdir : 'userdata14'}`)
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_tertiary'))
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
 
-          Column({ space: 2 }) {
-            Text(this.loadingDisk && !this.diskMeasured
-              ? `计算中... / ${this.draftDiskLimitGb} GB`
-              : `${formatDiskSize(this.diskUsageMb)} / ${this.draftDiskLimitGb} GB`)
-              .fontSize(FontSize.TITLE_MD)
-              .fontWeight(FontWeight.Bold)
-              .fontColor($r('sys.color.font_emphasize'))
-            Text(`虚拟可用上限约 ${Math.max(1, this.draftDiskLimitGb - 2)} GB`)
-              .fontSize(FontSize.MICRO)
-              .fontColor($r('sys.color.font_tertiary'))
+            Column({ space: 2 }) {
+              Text(this.loadingDisk && !this.diskMeasured
+                ? `计算中... / ${this.draftDiskLimitGb} GB`
+                : `${formatDiskSize(this.diskUsageMb)} / ${this.draftDiskLimitGb} GB`)
+                .fontSize(FontSize.TITLE_MD)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('sys.color.font_emphasize'))
+              Text(`虚拟可用上限约 ${Math.max(1, this.draftDiskLimitGb - 2)} GB`)
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_tertiary'))
+            }
+            .alignItems(HorizontalAlign.End)
+            .flexShrink(0)
           }
-          .alignItems(HorizontalAlign.End)
+          .width('100%')
         }
-        .width('100%')
 
         Divider().color($r('sys.color.comp_divider')).opacity(0.35)
 
@@ -1021,6 +1702,7 @@ export struct DeviceSettingsSheet {
                   .fontSize(FontSize.CAPTION)
                   .fontWeight(this.draftDiskLimitGb === gb ? FontWeight.Medium : FontWeight.Normal)
                   .fontColor(this.draftDiskLimitGb === gb ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+                  .maxLines(1)
               }
               .height(ControlSize.BTN_SM)
               .padding({ left: Spacing.MD, right: Spacing.MD })
@@ -1073,10 +1755,11 @@ export struct DeviceSettingsSheet {
 
           Button(this.cleaningDisk ? '清理中...' : '立即清理', { type: ButtonType.Capsule })
             .height(ControlSize.BTN_SM)
-            .padding({ left: Spacing.LG, right: Spacing.LG })
+            .padding({ left: Spacing.MD, right: Spacing.MD })
             .fontSize(FontSize.CAPTION)
             .fontColor($r('sys.color.font_on_primary'))
             .backgroundColor($r('sys.color.brand'))
+            .flexShrink(0)
             .enabled(!this.cleaningDisk && !this.isInstanceRunning)
             .opacity(this.isInstanceRunning ? 0.45 : 1.0)
             .hoverEffect(HoverEffect.Highlight)
@@ -1180,13 +1863,16 @@ export struct DeviceSettingsSheet {
           Text('宿主机共享网络（NAT + 内置 DNS 代理 223.5.5.5 / 8.8.8.8）')
             .fontSize(FontSize.BODY_MD)
             .fontColor($r('sys.color.font_primary'))
+            .layoutWeight(1)
         }
+        .width('100%')
+        .alignItems(VerticalAlign.Top)
         Text('自动复用鸿蒙 PC 的 WLAN / 有线网络与代理配置，无需额外虚拟网卡驱动')
           .fontSize(FontSize.MICRO)
           .fontColor($r('sys.color.font_tertiary'))
       }
       .width('100%')
-      .padding(Spacing.LG)
+      .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
       .borderRadius(Radius.CARD)
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: 0.6, color: $r('sys.color.comp_divider') })
@@ -1197,7 +1883,10 @@ export struct DeviceSettingsSheet {
           .fontSize(FontSize.BODY_MD)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('sys.color.font_secondary'))
-        Row({ space: Spacing.SM }) {
+        Flex({
+          wrap: FlexWrap.Wrap,
+          space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+        }) {
           SettingsOptionPill({
             label: '5555（默认）',
             active: this.draftAdbPort === 5555,
@@ -1219,6 +1908,7 @@ export struct DeviceSettingsSheet {
             onTap: () => { this.animateOption(() => { this.draftAdbPort = 16384; }); }
           })
         }
+        .width('100%')
         Text(`连接命令：adb connect 127.0.0.1:${this.draftAdbPort}`)
           .fontSize(FontSize.CAPTION)
           .fontColor($r('sys.color.font_emphasize'))
@@ -1332,25 +2022,45 @@ export struct DeviceSettingsSheet {
       ForEach(
         SHORTCUT_ITEMS,
         (row: ShortcutRow) => {
-          Row({ space: Spacing.MD }) {
-            Text(row.action)
-              .fontSize(FontSize.BODY_MD)
-              .fontColor($r('sys.color.font_primary'))
-              .layoutWeight(1)
-            Text(row.keys)
-              .fontSize(FontSize.CAPTION)
-              .fontColor($r('sys.color.font_emphasize'))
-              .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.XS, bottom: Spacing.XS })
-              .borderRadius(Radius.SM)
-              .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+          if (this.isCompact()) {
+            Column({ space: Spacing.XS }) {
+              Text(row.action)
+                .fontSize(FontSize.BODY_MD)
+                .fontColor($r('sys.color.font_primary'))
+              Text(row.keys)
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_emphasize'))
+                .padding({ left: Spacing.SM, right: Spacing.SM, top: 3, bottom: 3 })
+                .borderRadius(Radius.SM)
+                .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
+            .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.SM + 2, bottom: Spacing.SM + 2 })
+            .borderRadius(Radius.MD)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+          } else {
+            Row({ space: Spacing.MD }) {
+              Text(row.action)
+                .fontSize(FontSize.BODY_MD)
+                .fontColor($r('sys.color.font_primary'))
+                .layoutWeight(1)
+              Text(row.keys)
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_emphasize'))
+                .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.XS, bottom: Spacing.XS })
+                .borderRadius(Radius.SM)
+                .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+            }
+            .width('100%')
+            .padding({ left: Spacing.LG, right: Spacing.LG, top: Spacing.MD, bottom: Spacing.MD })
+            .borderRadius(Radius.MD)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .border({ width: 0.6, color: $r('sys.color.comp_divider') })
           }
-          .width('100%')
-          .padding({ left: Spacing.LG, right: Spacing.LG, top: Spacing.MD, bottom: Spacing.MD })
-          .borderRadius(Radius.MD)
-          .backgroundColor($r('sys.color.comp_background_primary'))
-          .border({ width: 0.6, color: $r('sys.color.comp_divider') })
         },
-        (row: ShortcutRow): string => row.action
+        (row: ShortcutRow): string => `${row.action}_${this.isCompact() ? 'c' : 'w'}`
       )
     }
     .width('100%')
@@ -1682,7 +2392,13 @@ export struct DeviceSettingsSheet {
         })
         SettingsDiagRow({
           label: '系统调用模式',
-          textVal: this.diagStatus ? `${formatSyscallModeLabel(this.diagStatus.syscallMode)} (${this.diagStatus.syscallMode})` : '自适应'
+          textVal: this.diagStatus ? `${formatSyscallModeLabel(this.diagStatus.syscallMode)} (${this.diagStatus.syscallMode})` : '自适应',
+          compact: this.isCompact()
+        })
+        SettingsDiagRow({
+          label: '32 位翻译器',
+          textVal: `${this.formatTranslatorBadge()} · ${formatArm32TranslatorModeLabel(this.draftArm32TranslatorMode)}`,
+          compact: this.isCompact()
         })
         Divider().color($r('sys.color.comp_divider')).opacity(0.3)
         SettingsDiagRow({
@@ -1761,10 +2477,88 @@ export struct DeviceSettingsSheet {
 
   build() {
     Column({ space: 0 }) {
+      // Custom Top Header Bar with dynamic Reset / Save buttons (no bottom footer bar)
+      Row({ space: Spacing.SM }) {
+        Column({ space: 2 }) {
+          Text('设备设置')
+            .fontSize(this.isCompact() ? FontSize.TITLE_MD : FontSize.TITLE_LG)
+            .fontWeight(FontWeight.Bold)
+            .fontColor($r('sys.color.font_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(this.instance ? `${this.instance.name} (#${this.instance.index})` : '')
+            .fontSize(FontSize.MICRO)
+            .fontColor($r('sys.color.font_tertiary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        Row({ space: Spacing.SM }) {
+          if (this.hasUnsavedChanges() || this.isModifiedFromDefault()) {
+            Button(this.containerWidthVp > 0 && this.containerWidthVp < 380 ? '默认' : '恢复默认', { type: ButtonType.Capsule })
+              .height(ControlSize.BTN_SM)
+              .padding({ left: Spacing.MD, right: Spacing.MD })
+              .fontSize(FontSize.CAPTION)
+              .fontColor($r('sys.color.font_secondary'))
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+              .transition(Motion.pillPopTransition())
+              .onClick(() => {
+                this.resetToDefaults();
+              })
+          }
+
+          if (this.hasUnsavedChanges()) {
+            Button('保存', { type: ButtonType.Capsule })
+              .height(ControlSize.BTN_SM)
+              .padding({ left: Spacing.LG, right: Spacing.LG })
+              .fontSize(FontSize.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_on_primary'))
+              .backgroundColor($r('sys.color.brand'))
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+              .transition(Motion.pillPopTransition())
+              .onClick(() => {
+                this.handleSave();
+              })
+          }
+
+          if (!this.embeddedTab) {
+            Button({ type: ButtonType.Circle }) {
+              SymbolGlyph($r('sys.symbol.xmark'))
+                .fontSize(IconSize.SM)
+                .fontColor([$r('sys.color.icon_primary')])
+            }
+            .width(ControlSize.BTN_SM)
+            .height(ControlSize.BTN_SM)
+            .backgroundColor($r('sys.color.comp_background_tertiary'))
+            .hoverEffect(HoverEffect.Highlight)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+            .onClick(() => {
+              this.onCancel();
+            })
+          }
+        }
+        .alignItems(VerticalAlign.Center)
+        .flexShrink(0)
+      }
+      .width('100%')
+      .padding({
+        left: this.isCompact() ? Spacing.LG : Spacing.XXL,
+        right: this.isCompact() ? Spacing.LG : Spacing.XXL,
+        top: this.embeddedTab ? Spacing.MD : Spacing.LG,
+        bottom: Spacing.MD
+      })
+      .alignItems(VerticalAlign.Center)
+
       Divider().color($r('sys.color.comp_divider')).opacity(0.35)
 
-      if (this.compactLayout) {
-        // Mobile / Narrow Foldable Layout: Top Horizontally Scrollable Pill Bar + Top-Aligned Content
+      if (this.isCompact()) {
+        // Mobile / Narrow Foldable Layout: Top Horizontally Scrollable Pill Bar + Full-Width Content
         Scroll() {
           Row({ space: Spacing.SM }) {
             ForEach(
@@ -1787,6 +2581,7 @@ export struct DeviceSettingsSheet {
                           ? $r('sys.color.font_on_primary')
                           : $r('sys.color.font_primary')
                       )
+                      .maxLines(1)
                   }
                 }
                 .height(ControlSize.BTN_SM)
@@ -1819,6 +2614,7 @@ export struct DeviceSettingsSheet {
                       ? $r('sys.color.font_on_primary')
                       : $r('sys.color.font_primary')
                   )
+                  .maxLines(1)
               }
             }
             .height(ControlSize.BTN_SM)
@@ -1831,7 +2627,7 @@ export struct DeviceSettingsSheet {
             .animation({ duration: Motion.DUR_MICRO, curve: Motion.STD_CURVE })
             .onClick(() => { this.switchTab('diag', -1); })
           }
-          .padding({ left: Spacing.XXL, right: Spacing.XXL, top: Spacing.MD, bottom: Spacing.MD })
+          .padding({ left: Spacing.LG, right: Spacing.LG, top: Spacing.SM + 2, bottom: Spacing.SM + 2 })
         }
         .width('100%')
         .scrollable(ScrollDirection.Horizontal)
@@ -1844,7 +2640,7 @@ export struct DeviceSettingsSheet {
             this.tabBodyRouter()
           }
           .width('100%')
-          .padding({ left: Spacing.XXL, right: Spacing.XXL, top: Spacing.LG, bottom: Spacing.LG })
+          .padding({ left: Spacing.LG, right: Spacing.LG, top: Spacing.MD, bottom: Spacing.XL })
         }
         .width('100%')
         .layoutWeight(1)
@@ -1953,7 +2749,7 @@ export struct DeviceSettingsSheet {
               this.tabBodyRouter()
             }
             .width('100%')
-            .padding({ left: Spacing.XL, right: Spacing.XXL, top: Spacing.LG, bottom: Spacing.LG })
+            .padding({ left: Spacing.XL, right: Spacing.XXL, top: Spacing.LG, bottom: Spacing.XL })
           }
           .layoutWeight(1)
           .height('100%')
@@ -1965,54 +2761,14 @@ export struct DeviceSettingsSheet {
         .width('100%')
         .layoutWeight(1)
       }
-
-      Divider().color($r('sys.color.comp_divider')).opacity(0.35)
-
-      // Sheet Footer Bar (strictly 24vp left/right aligned with header and content cards)
-      Row({ space: Spacing.MD }) {
-        Button('恢复默认', { type: ButtonType.Capsule })
-          .height(ControlSize.BTN_MD)
-          .padding({ left: Spacing.MD, right: Spacing.MD })
-          .fontSize(FontSize.BODY_MD)
-          .fontColor($r('sys.color.font_secondary'))
-          .backgroundColor(Color.Transparent)
-          .hoverEffect(HoverEffect.Highlight)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .onClick(() => {
-            this.resetToDefaults();
-          })
-
-        Blank()
-
-        Button('取消', { type: ButtonType.Capsule })
-          .height(ControlSize.BTN_MD)
-          .padding({ left: Spacing.XL, right: Spacing.XL })
-          .fontSize(FontSize.BODY_MD)
-          .fontColor($r('sys.color.font_primary'))
-          .backgroundColor($r('sys.color.comp_background_tertiary'))
-          .hoverEffect(HoverEffect.Highlight)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .onClick(() => {
-            this.onCancel();
-          })
-
-        Button('保存设置', { type: ButtonType.Capsule })
-          .height(ControlSize.BTN_MD)
-          .padding({ left: Spacing.XXL, right: Spacing.XXL })
-          .fontSize(FontSize.BODY_MD)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('sys.color.font_on_primary'))
-          .backgroundColor($r('sys.color.brand'))
-          .hoverEffect(HoverEffect.Highlight)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-          .onClick(() => {
-            this.handleSave();
-          })
-      }
-      .width('100%')
-      .padding({ left: Spacing.XXL, right: Spacing.XXL, top: Spacing.MD, bottom: Spacing.LG })
     }
     .width('100%')
     .height('100%')
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      const w: number = Number(newVal.width);
+      if (w > 0) {
+        this.containerWidthVp = w;
+      }
+    })
   }
 }

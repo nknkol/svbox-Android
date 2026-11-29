@@ -74,6 +74,7 @@ export interface DeviceInstance {
   refreshRate: number;     // 60 | 90 | 120
   gpuMode: string;         // 'vulkan' | 'gles' | 'swiftshader'
   syscallMode: string;     // 'adaptive' | 'pure_seccomp' | 'hybrid'
+  arm32TranslatorMode: string; // 'auto' | 'qemu'
   profile: string;         // 'Performance' | 'Balanced' | 'Eco'
   cpuCores: number;        // 2 | 4 | 6 | 8
   memLimitMb: number;      // 2048 | 4096 | 6144 | 8192
@@ -154,6 +155,7 @@ export function cloneInstanceRecord(src: DeviceInstance): DeviceInstance {
     refreshRate: src.refreshRate,
     gpuMode: src.gpuMode,
     syscallMode: normalizeSyscallMode(src.syscallMode),
+    arm32TranslatorMode: normalizeArm32TranslatorMode(src.arm32TranslatorMode),
     profile: src.profile,
     cpuCores: src.cpuCores,
     memLimitMb: src.memLimitMb,
@@ -207,6 +209,17 @@ export function formatSyscallModeLabel(mode: string): string {
   return '自适应';
 }
 
+export function normalizeArm32TranslatorMode(mode: string | undefined): string {
+  if (mode === 'qemu' || mode === 'auto') {
+    return mode;
+  }
+  return 'auto';
+}
+
+export function formatArm32TranslatorModeLabel(mode: string): string {
+  return mode === 'qemu' ? '强制内置 QEMU' : '自动（优先外部翻译器）';
+}
+
 export function formatDiskSize(mb: number): string {
   if (mb <= 0.05) return '未初始化';
   if (mb >= 1024) {
@@ -243,6 +256,7 @@ class InstanceManagerStore {
       refreshRate: legacy.refreshRate === 120 ? 120 : (legacy.refreshRate === 90 ? 90 : 60),
       gpuMode: legacy.gpuMode,
       syscallMode: 'adaptive',
+      arm32TranslatorMode: 'auto',
       profile: legacy.profile,
       cpuCores: profileToCpuCores(legacy.profile),
       memLimitMb: 4096,
@@ -405,6 +419,7 @@ class InstanceManagerStore {
         refreshRate: opts.refreshRate,
         gpuMode: opts.gpuMode,
         syscallMode: 'adaptive',
+        arm32TranslatorMode: 'auto',
         profile: profile,
         cpuCores: cpuCores,
         memLimitMb: memMb,

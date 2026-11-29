@@ -246,6 +246,7 @@ struct AppWindowPage {
           );
           native.setGpuMode(primary.gpuMode);
           native.setSyscallMode(primary.syscallMode || 'adaptive');
+          native.setArm32TranslatorMode(primary.arm32TranslatorMode || 'auto');
           native.setRefreshRate(primary.refreshRate);
           native.startContainer(tempDir, this.svboxPath, this.androidDir, 'full', primary.width, primary.height);
         } else {
