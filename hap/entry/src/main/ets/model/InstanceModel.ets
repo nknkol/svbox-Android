@@ -33,10 +33,16 @@ export function normalizeDiskLimitGb(gb: number | undefined): number {
 }
 
 export function normalizeBaseImageId(id: string | undefined): string {
-  if (id === 'aosp14_play' || id === 'redroid14') {
+  if (id === 'aosp14_play' || id === 'redroid14_3264' || id === 'redroid14') {
     return id;
   }
   return 'redroid14';
+}
+
+export function formatBaseImageLabel(id: string): string {
+  if (id === 'redroid14_3264') return 'Redroid 14 (32/64位)';
+  if (id === 'aosp14_play') return 'Android 14 官方 Play (64位)';
+  return 'Redroid 14 (纯64位)';
 }
 
 export function normalizeGmsMode(mode: string | undefined, legacyEnableGms?: boolean): string {

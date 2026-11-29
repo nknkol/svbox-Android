@@ -512,6 +512,11 @@ int main(int argc, char **argv)
     set_property("ro.hardware", "arm64");
     set_property("ro.debuggable", "1");
     set_property("ro.secure", "0");
+    set_property("ro.zygote", "zygote64");
+    set_property("ro.product.cpu.abi", "arm64-v8a");
+    set_property("ro.product.cpu.abilist", "arm64-v8a");
+    set_property("ro.product.cpu.abilist64", "arm64-v8a");
+    set_property("ro.product.cpu.abilist32", "");
 
     /* Load partition build.prop files first, then saved user persist.* props,
      * then the final override.prop so container invariants remain enforced. */
@@ -525,11 +530,6 @@ int main(int argc, char **argv)
 
     /* Essential container overrides for Android on svbox */
     set_property("ro.property_service.version", "2");
-    set_property("ro.zygote", "zygote64");
-    set_property("ro.product.cpu.abi", "arm64-v8a");
-    set_property("ro.product.cpu.abilist", "arm64-v8a");
-    set_property("ro.product.cpu.abilist64", "arm64-v8a");
-    set_property("ro.product.cpu.abilist32", "");
     set_property("ro.dalvik.vm.native.bridge", "0");
     set_property("ro.crypto.state", "unsupported");
     set_property("sys.boot_completed", "0");

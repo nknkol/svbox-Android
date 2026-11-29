@@ -1040,8 +1040,8 @@ int RunTarCmd(const std::vector<std::string>& args) {
 }
 
 napi_value SetInstanceConfigNapi(napi_env env, napi_callback_info info) {
-    size_t argc = 10;
-    napi_value args[10] = {};
+    size_t argc = 11;
+    napi_value args[11] = {};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     std::string id = argc > 0 ? GetStringArg(env, args[0]) : "inst_0";
     std::string subdir = argc > 1 ? GetStringArg(env, args[1]) : "userdata14";
@@ -1053,7 +1053,9 @@ napi_value SetInstanceConfigNapi(napi_env env, napi_callback_info info) {
     int32_t adbPort = argc > 7 ? GetInt32Arg(env, args[7], 5555) : 5555;
     bool enableGms = argc > 8 ? GetBoolArg(env, args[8], false) : false;
     std::string gmsMode = argc > 9 ? GetStringArg(env, args[9]) : "";
-    AndroidRuntime::Instance().SetInstanceConfig(id, subdir, dpi, audio, root, brand, model, adbPort, enableGms, gmsMode);
+    std::string baseImageId = argc > 10 ? GetStringArg(env, args[10]) : "";
+    AndroidRuntime::Instance().SetInstanceConfig(
+        id, subdir, dpi, audio, root, brand, model, adbPort, enableGms, gmsMode, baseImageId);
     napi_value out = nullptr;
     napi_get_boolean(env, true, &out);
     return out;
@@ -1890,6 +1892,57 @@ napi_value AssembleGmsLayerAsyncNapi(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+struct ExtractArchiveAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string archivePath;
+    std::string outDir;
+    bool isTarGz = false;
+    std::string result;
+};
+
+static napi_value ExtractArchiveAsyncCommon(napi_env env, napi_callback_info info, bool isTarGz) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new ExtractArchiveAsyncCtx();
+    ctx->archivePath = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->outDir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    ctx->isTarGz = isTarGz;
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, isTarGz ? "svbox_extract_targz" : "svbox_extract_zip64",
+                            NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<ExtractArchiveAsyncCtx*>(data);
+            c->result = c->isTarGz
+                ? AndroidRuntime::Instance().ExtractTarGzSync(c->archivePath, c->outDir)
+                : AndroidRuntime::Instance().ExtractZip64Sync(c->archivePath, c->outDir);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<ExtractArchiveAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value ExtractZip64AsyncNapi(napi_env env, napi_callback_info info) {
+    return ExtractArchiveAsyncCommon(env, info, false);
+}
+
+napi_value ExtractTarGzAsyncNapi(napi_env env, napi_callback_info info) {
+    return ExtractArchiveAsyncCommon(env, info, true);
+}
+
 napi_value Init(napi_env env, napi_value exports) {
     SchedQos::StartCoreTopologyProbeAsync();
 
@@ -1920,6 +1973,8 @@ napi_value Init(napi_env env, napi_value exports) {
         { "getPathSizeMbAsync", nullptr, GetPathSizeMbAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "deleteManagedPathAsync", nullptr, DeleteManagedPathAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "assembleGmsLayerAsync", nullptr, AssembleGmsLayerAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "extractZip64Async", nullptr, ExtractZip64AsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "extractTarGzAsync", nullptr, ExtractTarGzAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "ensureDir", nullptr, EnsureDirNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setGpuMode", nullptr, SetGpuModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setSyscallMode", nullptr, SetSyscallModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },

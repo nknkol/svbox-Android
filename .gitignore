@@ -1,10 +1,12 @@
 # Android rootfs & images (downloaded externally, never committed)
 rootfs/
 rootfs14/
+rootfs14_3264/
 gms_cache/
 gms_layer14/
 *.tar
 *.tar.gz
+*.part
 *.img
 
 # Compiled host daemons & screenshots
@@ -42,7 +44,9 @@ gpu/third_party/
 gpu/ndk_sysroot/
 gpu/build_host/
 gpu/build_guest/
+gpu/build_guest32/
 gpu/out/
+third_party_build/
 
 # Step 7 Layer 2 ohos_bridge CLI build outputs
 ohos_bridge/build/

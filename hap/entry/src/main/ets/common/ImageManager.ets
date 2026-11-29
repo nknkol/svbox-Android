@@ -1,5 +1,4 @@
 import { http } from '@kit.NetworkKit';
-import { zlib } from '@kit.BasicServicesKit';
 import { fileIo } from '@kit.CoreFileKit';
 import native from 'libentry.so';
 
@@ -8,10 +7,11 @@ export interface ImageItemStatus {
   installed: boolean;
   installedPath: string;
   installedMb: number;
+  canDeleteInstalled: boolean;
   hasArchive: boolean;
   archivePath: string;
   archiveMb: number;
-  builtIn: boolean;
+  supports32Bit: boolean;
 }
 
 export interface ImageDownloadProgress {
@@ -29,6 +29,45 @@ interface MicrogApkEntry {
   destRel: string;
   estBytes: number;
 }
+
+interface DockerTokenResp {
+  token?: string;
+  access_token?: string;
+}
+
+interface DockerPlatform {
+  architecture?: string;
+  os?: string;
+}
+
+interface DockerManifestEntry {
+  digest?: string;
+  platform?: DockerPlatform;
+}
+
+interface DockerLayerEntry {
+  digest?: string;
+  size?: number;
+  mediaType?: string;
+}
+
+interface DockerManifestResp {
+  manifests?: DockerManifestEntry[];
+  layers?: DockerLayerEntry[];
+}
+
+interface ErrLike {
+  code?: number;
+  message?: string;
+}
+
+export const REDROID14_64_REPO: string = 'redroid/redroid';
+export const REDROID14_64_TAG: string = '14.0.0_64only-latest';
+export const REDROID14_64_EST_BYTES: number = 674548000;
+
+export const REDROID14_3264_REPO: string = 'redroid/redroid';
+export const REDROID14_3264_TAG: string = '14.0.0-latest';
+export const REDROID14_3264_EST_BYTES: number = 800419000;
 
 export const AOSP14_PLAY_URL: string =
   'https://dl.google.com/android/repository/sys-img/google_apis_playstore/arm64-v8a-34_r14.zip';
@@ -92,6 +131,37 @@ function pathExistsSync(p: string): boolean {
   } catch (_e) {
     return false;
   }
+}
+
+function fileSizeSync(p: string): number {
+  if (p.length === 0) return 0;
+  try {
+    const st: fileIo.Stat = fileIo.statSync(p);
+    return st.size;
+  } catch (_e) {
+    return 0;
+  }
+}
+
+function formatErrorMsg(e: Object | string | undefined): string {
+  if (e === undefined) return '未知错误';
+  if (typeof e === 'string') return e;
+  if (e instanceof Error) {
+    return e.message && e.message.length > 0 ? e.message : String(e);
+  }
+  const errObj: ErrLike = e as ErrLike;
+  if (errObj.message && errObj.message.length > 0) {
+    return errObj.code !== undefined ? `[${errObj.code}] ${errObj.message}` : errObj.message;
+  }
+  if (errObj.code !== undefined) {
+    return `错误码 ${errObj.code}`;
+  }
+  try {
+    const js: string = JSON.stringify(e);
+    if (js && js !== '{}') return js;
+  } catch (_j) {
+  }
+  return String(e);
 }
 
 function copyFileSync(srcPath: string, dstPath: string): void {
@@ -159,17 +229,70 @@ class ImageManagerService {
 
   public async probeItemStatus(itemId: string, filesDir: string, androidDir: string): Promise<ImageItemStatus> {
     if (itemId === 'redroid14') {
-      const rootfsPath: string = `${androidDir}/rootfs14`;
-      const ready: boolean = pathExistsSync(`${rootfsPath}/system/build.prop`);
+      const managedDir: string = `${filesDir}/images/redroid14`;
+      const managedRootfs: string = `${managedDir}/rootfs`;
+      const legacySandbox: string = `${filesDir}/rootfs14`;
+      const legacyRepo: string = `${androidDir}/rootfs14`;
+      const archivePath: string = `${filesDir}/image_cache/redroid14_64only_layer0.tar.gz`;
+      let installedPath: string = '';
+      let canDelete: boolean = false;
+      if (pathExistsSync(`${managedRootfs}/system/build.prop`)) {
+        installedPath = managedDir;
+        canDelete = true;
+      } else if (pathExistsSync(`${legacySandbox}/system/build.prop`)) {
+        installedPath = legacySandbox;
+        canDelete = false;
+      } else if (pathExistsSync(`${legacyRepo}/system/build.prop`)) {
+        installedPath = legacyRepo;
+        canDelete = false;
+      }
+      const hasArchive: boolean = pathExistsSync(archivePath);
+      const installedMb: number = installedPath.length > 0
+        ? await native.getPathSizeMbAsync(installedPath)
+        : 0;
+      const archiveMb: number = hasArchive ? await native.getPathSizeMbAsync(archivePath) : 0;
       return {
         id: 'redroid14',
-        installed: ready,
-        installedPath: rootfsPath,
-        installedMb: 0,
-        hasArchive: false,
-        archivePath: '',
-        archiveMb: 0,
-        builtIn: true,
+        installed: installedPath.length > 0,
+        installedPath: installedPath,
+        installedMb: installedMb,
+        canDeleteInstalled: canDelete,
+        hasArchive: hasArchive,
+        archivePath: archivePath,
+        archiveMb: archiveMb,
+        supports32Bit: false,
+      };
+    }
+
+    if (itemId === 'redroid14_3264') {
+      const managedDir: string = `${filesDir}/images/redroid14_3264`;
+      const managedRootfs: string = `${managedDir}/rootfs`;
+      const legacyRepo: string = `${androidDir}/rootfs14_3264`;
+      const archivePath: string = `${filesDir}/image_cache/redroid14_3264_layer0.tar.gz`;
+      let installedPath: string = '';
+      let canDelete: boolean = false;
+      if (pathExistsSync(`${managedRootfs}/system/build.prop`)) {
+        installedPath = managedDir;
+        canDelete = true;
+      } else if (pathExistsSync(`${legacyRepo}/system/build.prop`)) {
+        installedPath = legacyRepo;
+        canDelete = false;
+      }
+      const hasArchive: boolean = pathExistsSync(archivePath);
+      const installedMb: number = installedPath.length > 0
+        ? await native.getPathSizeMbAsync(installedPath)
+        : 0;
+      const archiveMb: number = hasArchive ? await native.getPathSizeMbAsync(archivePath) : 0;
+      return {
+        id: 'redroid14_3264',
+        installed: installedPath.length > 0,
+        installedPath: installedPath,
+        installedMb: installedMb,
+        canDeleteInstalled: canDelete,
+        hasArchive: hasArchive,
+        archivePath: archivePath,
+        archiveMb: archiveMb,
+        supports32Bit: true,
       };
     }
 
@@ -178,6 +301,7 @@ class ImageManagerService {
       const archivePath: string = `${filesDir}/image_cache/aosp14_play_arm64-v8a-34_r14.zip`;
       const installed: boolean =
         pathExistsSync(`${unpackDir}/arm64-v8a/system.img`) ||
+        pathExistsSync(`${unpackDir}/rootfs/system/build.prop`) ||
         pathExistsSync(`${unpackDir}/.ready`);
       const hasArchive: boolean = pathExistsSync(archivePath);
       const installedMb: number = installed ? await native.getPathSizeMbAsync(unpackDir) : 0;
@@ -187,10 +311,11 @@ class ImageManagerService {
         installed: installed,
         installedPath: unpackDir,
         installedMb: installedMb,
+        canDeleteInstalled: installed,
         hasArchive: hasArchive,
         archivePath: archivePath,
         archiveMb: archiveMb,
-        builtIn: false,
+        supports32Bit: false,
       };
     }
 
@@ -198,10 +323,13 @@ class ImageManagerService {
       const sandboxLayer: string = `${filesDir}/gms_layer14`;
       const repoLayer: string = `${androidDir}/gms_layer14`;
       let installedPath: string = '';
+      let canDelete: boolean = false;
       if (pathExistsSync(`${sandboxLayer}/system/priv-app/GmsCore/GmsCore.apk`)) {
         installedPath = sandboxLayer;
+        canDelete = true;
       } else if (pathExistsSync(`${repoLayer}/system/priv-app/GmsCore/GmsCore.apk`)) {
         installedPath = repoLayer;
+        canDelete = true;
       }
       const sandboxZip: string = `${filesDir}/image_cache/MindTheGapps-14.0.0-arm64.zip`;
       const repoZip: string = `${androidDir}/gms_cache/MindTheGapps-14.0.0-arm64.zip`;
@@ -222,10 +350,11 @@ class ImageManagerService {
         installed: installedPath.length > 0,
         installedPath: installedPath,
         installedMb: installedMb,
+        canDeleteInstalled: canDelete,
         hasArchive: archivePath.length > 0,
         archivePath: archivePath,
         archiveMb: archiveMb,
-        builtIn: false,
+        supports32Bit: false,
       };
     }
 
@@ -249,15 +378,16 @@ class ImageManagerService {
       installed: installedPath.length > 0,
       installedPath: installedPath,
       installedMb: installedMb,
+      canDeleteInstalled: installedPath.length > 0,
       hasArchive: hasArchive,
       archivePath: cacheDir,
       archiveMb: archiveMb,
-      builtIn: false,
+      supports32Bit: false,
     };
   }
 
   public async probeAll(filesDir: string, androidDir: string): Promise<ImageItemStatus[]> {
-    const ids: string[] = ['redroid14', 'aosp14_play', 'gms_full', 'gms_microg'];
+    const ids: string[] = ['redroid14', 'redroid14_3264', 'aosp14_play', 'gms_full', 'gms_microg'];
     const out: ImageItemStatus[] = [];
     for (let i: number = 0; i < ids.length; i++) {
       const st: ImageItemStatus = await this.probeItemStatus(ids[i], filesDir, androidDir);
@@ -266,11 +396,40 @@ class ImageManagerService {
     return out;
   }
 
+  private async httpGetJsonText(url: string, headers: Record<string, string>): Promise<string> {
+    const req: http.HttpRequest = http.createHttp();
+    this.activeReq = req;
+    try {
+      const resp: http.HttpResponse = await req.request(url, {
+        method: http.RequestMethod.GET,
+        header: headers,
+        expectDataType: http.HttpDataType.STRING,
+        usingCache: false,
+        usingProxy: true,
+        connectTimeout: 30000,
+        readTimeout: 30000,
+      });
+      if (this.cancelRequested) {
+        throw new Error('CANCELLED');
+      }
+      if (resp.responseCode < 200 || resp.responseCode >= 300) {
+        throw new Error(`服务器返回 HTTP ${resp.responseCode}`);
+      }
+      return typeof resp.result === 'string' ? resp.result : String(resp.result);
+    } finally {
+      try { req.destroy(); } catch (_e) {}
+      if (this.activeReq === req) {
+        this.activeReq = undefined;
+      }
+    }
+  }
+
   private async downloadFileStreaming(
     url: string,
     destPath: string,
     estBytes: number,
-    onChunkProgress: (receivedBytes: number, totalBytes: number) => void
+    onChunkProgress: (receivedBytes: number, totalBytes: number) => void,
+    headers?: Record<string, string>
   ): Promise<void> {
     const slashIdx: number = destPath.lastIndexOf('/');
     if (slashIdx > 0) {
@@ -307,7 +466,7 @@ class ImageManagerService {
           onChunkProgress(received, total > received ? total : received);
         }
       } catch (e) {
-        writeErr = `写入磁盘失败：${String(e)}`;
+        writeErr = `写入磁盘失败：${formatErrorMsg(e)}`;
       }
     });
 
@@ -326,13 +485,17 @@ class ImageManagerService {
 
     let httpCode: number = 0;
     try {
-      httpCode = await req.requestInStream(url, {
+      const reqOpts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
         usingCache: false,
         usingProxy: true,
         connectTimeout: 30000,
         readTimeout: 0,
-      });
+      };
+      if (headers) {
+        reqOpts.header = headers;
+      }
+      httpCode = await req.requestInStream(url, reqOpts);
     } finally {
       try { req.off('dataReceive'); } catch (_e) {}
       try { req.off('dataReceiveProgress'); } catch (_e) {}
@@ -369,6 +532,155 @@ class ImageManagerService {
     fileIo.renameSync(partPath, destPath);
   }
 
+  private async downloadRedroidOciImage(
+    itemId: string,
+    repo: string,
+    tag: string,
+    estBytes: number,
+    archiveName: string,
+    label: string,
+    filesDir: string,
+    keepArchive: boolean,
+    onProgress: (p: ImageDownloadProgress) => void
+  ): Promise<string> {
+    const archivePath: string = `${filesDir}/image_cache/${archiveName}`;
+    const outDir: string = `${filesDir}/images/${itemId}`;
+    const rootfsDir: string = `${outDir}/rootfs`;
+    let totalBytes: number = estBytes;
+
+    if (!pathExistsSync(archivePath) || fileSizeSync(archivePath) < 10 * 1024 * 1024) {
+      onProgress({
+        itemId: itemId,
+        phase: 'downloading',
+        percent: 0,
+        receivedMb: 0,
+        totalMb: estBytes / (1024 * 1024),
+        detail: `正在获取 Docker Hub 镜像清单 (${repo}:${tag})...`,
+      });
+      const tokUrl: string =
+        `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repo}:pull`;
+      const tokJson: string = await this.httpGetJsonText(tokUrl, {});
+      const tokParsed: DockerTokenResp = JSON.parse(tokJson) as DockerTokenResp;
+      const token: string = tokParsed.token ?? tokParsed.access_token ?? '';
+      if (token.length === 0) {
+        return 'ERR:获取 Docker Hub 认证令牌失败';
+      }
+
+      const indexUrl: string = `https://registry-1.docker.io/v2/${repo}/manifests/${tag}`;
+      const indexJson: string = await this.httpGetJsonText(indexUrl, {
+        'Authorization': `Bearer ${token}`,
+        'Accept': 'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json',
+      });
+      const indexParsed: DockerManifestResp = JSON.parse(indexJson) as DockerManifestResp;
+      let layers: DockerLayerEntry[] = indexParsed.layers ?? [];
+
+      if (layers.length === 0 && indexParsed.manifests && indexParsed.manifests.length > 0) {
+        let arm64Digest: string = '';
+        for (let i: number = 0; i < indexParsed.manifests.length; i++) {
+          const m: DockerManifestEntry = indexParsed.manifests[i];
+          if (m.platform && m.platform.architecture === 'arm64' && m.digest) {
+            arm64Digest = m.digest;
+            break;
+          }
+        }
+        if (arm64Digest.length === 0) {
+          return 'ERR:镜像清单中未找到 ARM64 版本';
+        }
+        const mUrl: string = `https://registry-1.docker.io/v2/${repo}/manifests/${arm64Digest}`;
+        const mJson: string = await this.httpGetJsonText(mUrl, {
+          'Authorization': `Bearer ${token}`,
+          'Accept': 'application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json',
+        });
+        const mParsed: DockerManifestResp = JSON.parse(mJson) as DockerManifestResp;
+        layers = mParsed.layers ?? [];
+      }
+      if (layers.length === 0 || !layers[0].digest) {
+        return 'ERR:镜像层列表为空';
+      }
+
+      // Download primary layer (Redroid 14 arm64 images are single-layer; multi-layer supported sequentially)
+      let sumSize: number = 0;
+      for (let i: number = 0; i < layers.length; i++) {
+        sumSize += layers[i].size ?? 0;
+      }
+      if (sumSize > 0) {
+        totalBytes = sumSize;
+      }
+
+      let doneBytes: number = 0;
+      for (let i: number = 0; i < layers.length; i++) {
+        const layer: DockerLayerEntry = layers[i];
+        const digest: string = layer.digest ?? '';
+        const layerSize: number = layer.size ?? estBytes;
+        const dst: string = i === 0 ? archivePath : `${filesDir}/image_cache/${itemId}_layer${i}.tar.gz`;
+        const blobUrl: string = `https://registry-1.docker.io/v2/${repo}/blobs/${digest}`;
+        await this.downloadFileStreaming(
+          blobUrl,
+          dst,
+          layerSize,
+          (rec: number, _tot: number) => {
+            const cur: number = doneBytes + rec;
+            const tot: number = totalBytes > cur ? totalBytes : cur;
+            const pct: number = tot > 0 ? Math.min(95, Math.round((cur * 95) / tot)) : 0;
+            onProgress({
+              itemId: itemId,
+              phase: 'downloading',
+              percent: pct,
+              receivedMb: cur / (1024 * 1024),
+              totalMb: tot / (1024 * 1024),
+              detail: `正在下载 ${label} ${pct}%`,
+            });
+          },
+          { 'Authorization': `Bearer ${token}` }
+        );
+        doneBytes += layerSize;
+      }
+    }
+
+    onProgress({
+      itemId: itemId,
+      phase: 'extracting',
+      percent: 96,
+      receivedMb: totalBytes / (1024 * 1024),
+      totalMb: totalBytes / (1024 * 1024),
+      detail: `正在解压 ${label} rootfs（请稍候）...`,
+    });
+    await native.deleteManagedPathAsync(outDir);
+    native.ensureDir(rootfsDir);
+
+    const extRes: string = await native.extractTarGzAsync(archivePath, rootfsDir);
+    if (!extRes.startsWith('OK')) {
+      return extRes;
+    }
+    // Extract any secondary layers if present
+    for (let i: number = 1; i < 8; i++) {
+      const extraLayer: string = `${filesDir}/image_cache/${itemId}_layer${i}.tar.gz`;
+      if (!pathExistsSync(extraLayer)) break;
+      const r2: string = await native.extractTarGzAsync(extraLayer, rootfsDir);
+      if (!r2.startsWith('OK')) {
+        return r2;
+      }
+      if (!keepArchive) {
+        await native.deleteManagedPathAsync(extraLayer);
+      }
+    }
+
+    writeTextFileSync(`${outDir}/.ready`, `image=${repo}:${tag}\n`);
+    if (!keepArchive) {
+      await native.deleteManagedPathAsync(archivePath);
+    }
+
+    onProgress({
+      itemId: itemId,
+      phase: 'done',
+      percent: 100,
+      receivedMb: totalBytes / (1024 * 1024),
+      totalMb: totalBytes / (1024 * 1024),
+      detail: keepArchive ? `${label} 已就绪（已保留安装包）` : `${label} 已就绪（已清理安装包）`,
+    });
+    return 'OK';
+  }
+
   public async downloadAndInstall(
     itemId: string,
     filesDir: string,
@@ -383,11 +695,39 @@ class ImageManagerService {
     this.cancelRequested = false;
 
     try {
+      if (itemId === 'redroid14') {
+        return await this.downloadRedroidOciImage(
+          'redroid14',
+          REDROID14_64_REPO,
+          REDROID14_64_TAG,
+          REDROID14_64_EST_BYTES,
+          'redroid14_64only_layer0.tar.gz',
+          'Redroid 14（纯 64 位）',
+          filesDir,
+          keepArchive,
+          onProgress
+        );
+      }
+
+      if (itemId === 'redroid14_3264') {
+        return await this.downloadRedroidOciImage(
+          'redroid14_3264',
+          REDROID14_3264_REPO,
+          REDROID14_3264_TAG,
+          REDROID14_3264_EST_BYTES,
+          'redroid14_3264_layer0.tar.gz',
+          'Redroid 14（支持 32/64 位）',
+          filesDir,
+          keepArchive,
+          onProgress
+        );
+      }
+
       if (itemId === 'aosp14_play') {
         const archivePath: string = `${filesDir}/image_cache/aosp14_play_arm64-v8a-34_r14.zip`;
         const outDir: string = `${filesDir}/images/aosp14_play`;
 
-        if (!pathExistsSync(archivePath)) {
+        if (!pathExistsSync(archivePath) || fileSizeSync(archivePath) < 100 * 1024 * 1024) {
           onProgress({
             itemId: itemId,
             phase: 'downloading',
@@ -401,7 +741,7 @@ class ImageManagerService {
             archivePath,
             AOSP14_PLAY_EST_BYTES,
             (rec: number, tot: number) => {
-              const pct: number = tot > 0 ? Math.min(99, Math.round((rec * 100) / tot)) : 0;
+              const pct: number = tot > 0 ? Math.min(95, Math.round((rec * 95) / tot)) : 0;
               onProgress({
                 itemId: itemId,
                 phase: 'downloading',
@@ -417,14 +757,17 @@ class ImageManagerService {
         onProgress({
           itemId: itemId,
           phase: 'extracting',
-          percent: 99,
+          percent: 97,
           receivedMb: AOSP14_PLAY_EST_BYTES / (1024 * 1024),
           totalMb: AOSP14_PLAY_EST_BYTES / (1024 * 1024),
-          detail: '正在解压 Android 14 Google Play 官方镜像...',
+          detail: '正在使用 64 位流式解压器解压官方镜像 (约 3 GB)...',
         });
         await native.deleteManagedPathAsync(outDir);
         native.ensureDir(outDir);
-        await zlib.decompressFile(archivePath, outDir);
+        const zipRes: string = await native.extractZip64Async(archivePath, outDir);
+        if (!zipRes.startsWith('OK')) {
+          return zipRes;
+        }
         writeTextFileSync(`${outDir}/.ready`, `url=${AOSP14_PLAY_URL}\n`);
 
         if (!keepArchive) {
@@ -449,7 +792,6 @@ class ImageManagerService {
 
         if (!pathExistsSync(sandboxZip)) {
           if (pathExistsSync(repoZip)) {
-            // Copy into sandbox zip only if needed by zlib.decompressFile
             onProgress({
               itemId: itemId,
               phase: 'extracting',
@@ -458,8 +800,7 @@ class ImageManagerService {
               totalMb: MINDTHEGAPPS14_EST_BYTES / (1024 * 1024),
               detail: '检测到本地已有安装包，正在载入解压...',
             });
-            native.ensureDir(`${filesDir}/image_cache`);
-            copyFileSync(repoZip, sandboxZip);
+            useZip = repoZip;
             reusedRepoZip = true;
           } else {
             onProgress({
@@ -475,7 +816,7 @@ class ImageManagerService {
               sandboxZip,
               MINDTHEGAPPS14_EST_BYTES,
               (rec: number, tot: number) => {
-                const pct: number = tot > 0 ? Math.min(99, Math.round((rec * 100) / tot)) : 0;
+                const pct: number = tot > 0 ? Math.min(95, Math.round((rec * 95) / tot)) : 0;
                 onProgress({
                   itemId: itemId,
                   phase: 'downloading',
@@ -501,12 +842,15 @@ class ImageManagerService {
         });
         await native.deleteManagedPathAsync(stageDir);
         native.ensureDir(stageDir);
-        await zlib.decompressFile(useZip, stageDir);
+        const zipRes: string = await native.extractZip64Async(useZip, stageDir);
+        if (!zipRes.startsWith('OK')) {
+          return zipRes;
+        }
         const asmRes: string = await native.assembleGmsLayerAsync(stageDir, outDir);
         if (!asmRes.startsWith('OK')) {
           return asmRes;
         }
-        if (!keepArchive || reusedRepoZip) {
+        if (!keepArchive && !reusedRepoZip) {
           await native.deleteManagedPathAsync(sandboxZip);
         }
         onProgress({
@@ -538,10 +882,10 @@ class ImageManagerService {
               item.url,
               cachedApk,
               item.estBytes,
-              (rec: number, tot: number) => {
+              (rec: number, _tot: number) => {
                 const overallRec: number = completedBytes + rec;
                 const overallTot: number = totalEst > overallRec ? totalEst : overallRec;
-                const pct: number = overallTot > 0 ? Math.min(99, Math.round((overallRec * 100) / overallTot)) : 0;
+                const pct: number = overallTot > 0 ? Math.min(95, Math.round((overallRec * 95) / overallTot)) : 0;
                 onProgress({
                   itemId: itemId,
                   phase: 'downloading',
@@ -588,7 +932,7 @@ class ImageManagerService {
 
       return 'ERR:未知镜像 ID';
     } catch (e) {
-      const msg: string = String(e);
+      const msg: string = formatErrorMsg(e);
       if (msg.indexOf('CANCELLED') >= 0 || this.cancelRequested) {
         onProgress({
           itemId: itemId,
@@ -622,7 +966,7 @@ class ImageManagerService {
   }
 
   public async deleteInstalled(status: ImageItemStatus): Promise<boolean> {
-    if (status.builtIn || !status.installed || status.installedPath.length === 0) return false;
+    if (!status.canDeleteInstalled || !status.installed || status.installedPath.length === 0) return false;
     return await native.deleteManagedPathAsync(status.installedPath);
   }
 }
