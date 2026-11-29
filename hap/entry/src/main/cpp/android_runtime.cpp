@@ -4,6 +4,7 @@
  * graphics HALs, SurfaceFlinger, and either BootAnimation demo or full
  * Android 14 (Zygote64 -> system_server) using svbox. */
 #include "android_runtime.h"
+#include "userspace_exec.h"
 #include "ohos_bridge/audio_bridge.h"
 #include "ohos_bridge/gpu_bridge.h"
 #include "ohos_bridge/input_bridge.h"
@@ -30,6 +31,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -2166,6 +2168,7 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         "--mount-scratch", runBase_ + "/tmpfs",
         "--glue-dir", runBase_ + "/tmp",
         "--owner-db", dataBase_ + "/owner.db",
+        "--proctab", runBase_ + "/proctab.bin",
     });
     if (!procCmdline_.empty()) {
         args.push_back("--proc-cmdline");
@@ -2416,35 +2419,63 @@ pid_t AndroidRuntime::Spawn(const std::vector<std::string>& argv,
                 if (lfd > 2) close(lfd);
             }
         }
-        // Close extra FDs (except 0..2 and keepFds) so Android Zygote FD whitelist passes.
-        // HarmonyOS HAPs can allocate FDs > 1024 (e.g. 1402), so iterate /proc/self/fd.
-        DIR* fddir = opendir("/proc/self/fd");
-        if (fddir) {
-            int dirfdNum = dirfd(fddir);
-            std::vector<int> toClose;
-            while (struct dirent* de = readdir(fddir)) {
-                if (de->d_name[0] == '.') continue;
-                int fd = atoi(de->d_name);
-                if (fd <= 2 || fd == dirfdNum) continue;
-                bool keep = false;
-                for (int k : keepFds) {
-                    if (k == fd) { keep = true; break; }
+        // Close extra FDs (except 0..2 and keepFds) using strictly async-signal-safe
+        // raw syscalls (zero malloc/opendir/std::vector after fork in multithreaded HAP).
+        int dirfdNum = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dirfdNum >= 0) {
+            struct RawDirent64 {
+                uint64_t d_ino;
+                int64_t  d_off;
+                uint16_t d_reclen;
+                uint8_t  d_type;
+                char     d_name[1];
+            };
+            alignas(8) uint8_t dbuf[4096];
+            int toClose[1024];
+            size_t toCloseN = 0;
+            for (;;) {
+                long n = syscall(SYS_getdents64, dirfdNum, dbuf, sizeof(dbuf));
+                if (n <= 0) break;
+                long pos = 0;
+                while (pos < n) {
+                    auto* de = reinterpret_cast<RawDirent64*>(dbuf + pos);
+                    if (de->d_reclen == 0) break;
+                    if (de->d_name[0] >= '0' && de->d_name[0] <= '9') {
+                        int fd = 0;
+                        bool ok = true;
+                        for (const char* p = de->d_name; *p; ++p) {
+                            if (*p < '0' || *p > '9') { ok = false; break; }
+                            fd = fd * 10 + (*p - '0');
+                        }
+                        if (ok && fd > 2 && fd != dirfdNum) {
+                            bool keep = false;
+                            for (size_t ki = 0; ki < keepFds.size(); ++ki) {
+                                if (keepFds[ki] == fd) { keep = true; break; }
+                            }
+                            if (!keep && toCloseN < 1024) toClose[toCloseN++] = fd;
+                        }
+                    }
+                    pos += de->d_reclen;
                 }
-                if (!keep) toClose.push_back(fd);
             }
-            closedir(fddir);
-            for (int fd : toClose) close(fd);
+            close(dirfdNum);
+            for (size_t i = 0; i < toCloseN; ++i) close(toClose[i]);
         } else {
-            long maxFd = sysconf(_SC_OPEN_MAX);
-            if (maxFd < 0 || maxFd > 4096) maxFd = 4096;
-            for (int fd = 3; fd < static_cast<int>(maxFd); ++fd) {
+            for (int fd = 3; fd < 4096; ++fd) {
                 bool keep = false;
-                for (int k : keepFds) {
-                    if (k == fd) { keep = true; break; }
+                for (size_t ki = 0; ki < keepFds.size(); ++ki) {
+                    if (keepFds[ki] == fd) { keep = true; break; }
                 }
                 if (!keep) close(fd);
             }
         }
+        extern char** environ;
+        char* const* envVec = useCleanEnv ? cenv.data() : environ;
+        // Launch static AArch64 ELFs (svbox, svbox-binderd, svbox-propd, svbox-net)
+        // directly in userspace without execve(2) — eliminates HNP and code-signing
+        // restrictions uniformly across HarmonyOS PC, Tablet, and Phone.
+        UserspaceExecStaticElf(cargs[0], cargs.data(), envVec);
+        int uerr = errno;
         if (useCleanEnv) {
             execve(cargs[0], cargs.data(), cenv.data());
         } else {
@@ -2452,8 +2483,9 @@ pid_t AndroidRuntime::Spawn(const std::vector<std::string>& argv,
         }
         int err = errno;
         char msg[256];
-        int n = snprintf(msg, sizeof(msg), "execv(%s) failed: errno=%d (%s)\n",
-                         cargs[0], err, strerror(err));
+        int n = snprintf(msg, sizeof(msg),
+                         "exec(%s) failed: uexec=%d execv=%d (%s)\n",
+                         cargs[0], uerr, err, strerror(err));
         if (n > 0) {
             (void)write(2, msg, static_cast<size_t>(n));
         }
@@ -2688,6 +2720,8 @@ int32_t AndroidRuntime::ReapOrphans(const std::string& sandboxFilesDir) {
         static const char* kContainerTags[] = {
             "svbox-binderd",
             "svbox-propd",
+            "svbox-net",
+            "svbox-netd",
             "svbox-audio-service",
             "svbox-cameraserver",
             "svbox-sensors-service",
@@ -2733,24 +2767,43 @@ int32_t AndroidRuntime::ReapOrphans(const std::string& sandboxFilesDir) {
             }
             if (!uidMatch) continue;
 
-            std::string cmdPath = std::string("/proc/") + de->d_name + "/cmdline";
-            int cfd = open(cmdPath.c_str(), O_RDONLY);
-            if (cfd < 0) continue;
-            char cbuf[512] = {};
-            ssize_t cn = read(cfd, cbuf, sizeof(cbuf) - 1);
-            close(cfd);
-            if (cn <= 0) continue;
-            for (ssize_t i = 0; i < cn; ++i) {
-                if (cbuf[i] == '\0') cbuf[i] = ' ';
-            }
-            std::string cmd(cbuf, static_cast<size_t>(cn));
-            if (cmd.find("org.svbox.android") != std::string::npos) continue;
-
             bool isContainer = false;
-            for (const char* tag : kContainerTags) {
-                if (cmd.find(tag) != std::string::npos) {
-                    isContainer = true;
-                    break;
+            std::string commPath = std::string("/proc/") + de->d_name + "/comm";
+            int mfd = open(commPath.c_str(), O_RDONLY | O_CLOEXEC);
+            if (mfd >= 0) {
+                char mbuf[64] = {};
+                ssize_t mn = read(mfd, mbuf, sizeof(mbuf) - 1);
+                close(mfd);
+                if (mn > 0) {
+                    std::string comm(mbuf, static_cast<size_t>(mn));
+                    while (!comm.empty() && (comm.back() == '\n' || comm.back() == '\r')) comm.pop_back();
+                    if (comm == "g.svbox.android" || comm == "org.svbox.andro") continue;
+                    for (const char* tag : kContainerTags) {
+                        if (comm.find(tag) != std::string::npos) {
+                            isContainer = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!isContainer) {
+                std::string cmdPath = std::string("/proc/") + de->d_name + "/cmdline";
+                int cfd = open(cmdPath.c_str(), O_RDONLY | O_CLOEXEC);
+                if (cfd < 0) continue;
+                char cbuf[512] = {};
+                ssize_t cn = read(cfd, cbuf, sizeof(cbuf) - 1);
+                close(cfd);
+                if (cn <= 0) continue;
+                for (ssize_t i = 0; i < cn; ++i) {
+                    if (cbuf[i] == '\0') cbuf[i] = ' ';
+                }
+                std::string cmd(cbuf, static_cast<size_t>(cn));
+                if (cmd.find("org.svbox.android") != std::string::npos) continue;
+                for (const char* tag : kContainerTags) {
+                    if (cmd.find(tag) != std::string::npos) {
+                        isContainer = true;
+                        break;
+                    }
                 }
             }
             if (!isContainer) continue;
@@ -2950,60 +3003,108 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
         dnsThread_.join();
     }
 
-    const std::string hnpBin = "/data/app/svbox.org/svbox_0.1.0/bin";
-    const std::string resolvedSvbox =
-        FileExists(hnpBin + "/svbox") ? (hnpBin + "/svbox") : svboxPath;
-    const std::string binderd =
-        FileExists(hnpBin + "/svbox-binderd") ? (hnpBin + "/svbox-binderd")
-                                              : (androidDir + "/binderd/svbox-binderd");
-    const std::string propd =
-        FileExists(hnpBin + "/svbox-propd") ? (hnpBin + "/svbox-propd")
-                                            : (androidDir + "/propd/svbox-propd");
-    const std::string audioHal =
-        FileExists(hnpBin + "/audio.primary.svbox.so")
-            ? (hnpBin + "/audio.primary.svbox.so")
-            : (androidDir + "/audio_hal/audio.primary.svbox.so");
-    const std::string audioHal32 =
-        FileExists(hnpBin + "/audio.primary.svbox.32.so")
-            ? (hnpBin + "/audio.primary.svbox.32.so")
-            : (androidDir + "/audio_hal/audio.primary.svbox.32.so");
-    const std::string audioSvc =
-        FileExists(hnpBin + "/svbox-audio-service")
-            ? (hnpBin + "/svbox-audio-service")
-            : (androidDir + "/audio_hal/svbox-audio-service");
-    const std::string cameraSvc =
-        FileExists(hnpBin + "/svbox-cameraserver")
-            ? (hnpBin + "/svbox-cameraserver")
-            : (androidDir + "/camera_stub/svbox-cameraserver");
-    const std::string sensorsSvc =
-        FileExists(hnpBin + "/svbox-sensors-service")
-            ? (hnpBin + "/svbox-sensors-service")
-            : (androidDir + "/sensors_hal/svbox-sensors-service");
-    const std::string hnpGpuGuest = "/data/app/svbox.org/svbox_0.1.0/gpu_guest/lib64";
-    const std::string devGpuGuest = androidDir + "/gpu/build_guest/out/lib64";
-    const std::string gpuGuestDir =
-        FileExists(hnpGpuGuest + "/egl/libEGL_emulation.so")
-            ? hnpGpuGuest
-            : (FileExists(devGpuGuest + "/egl/libEGL_emulation.so") ? devGpuGuest : "");
-    const std::string hnpGpuGuest32 = "/data/app/svbox.org/svbox_0.1.0/gpu_guest/lib";
-    const std::string devGpuGuest32 = androidDir + "/gpu/build_guest32/out/lib";
-    const std::string gpuGuest32Dir =
-        FileExists(hnpGpuGuest32 + "/egl/libEGL_emulation.so")
-            ? hnpGpuGuest32
-            : (FileExists(devGpuGuest32 + "/egl/libEGL_emulation.so") ? devGpuGuest32 : "");
-    const std::string resolvedQemuArm =
-        FileExists(hnpBin + "/qemu-arm")
-            ? (hnpBin + "/qemu-arm")
-            : (FileExists(androidDir + "/third_party_build/qemu-arm-static")
-                   ? (androidDir + "/third_party_build/qemu-arm-static")
-                   : "");
-    const std::string rootfsTar = androidDir + "/rootfs14.tar";
     std::string sandboxFiles = sandboxTempDir;
     if (sandboxFiles.size() >= 5 && sandboxFiles.compare(sandboxFiles.size() - 5, 5, "/temp") == 0) {
         sandboxFiles.replace(sandboxFiles.size() - 5, 5, "/files");
     } else {
         sandboxFiles = "/data/storage/el2/base/haps/entry/files";
     }
+
+    // Extract universal rawfile guest bundle (qemu-arm, guest GPU libs, HALs, wm_agent, HostIME)
+    // staged by MyAbilityStage::onCreate() if version changed or not yet extracted.
+    {
+        auto readTrim = [](const std::string& p) -> std::string {
+            int fd = open(p.c_str(), O_RDONLY);
+            if (fd < 0) return "";
+            char b[128] = {};
+            ssize_t n = read(fd, b, sizeof(b) - 1);
+            close(fd);
+            if (n <= 0) return "";
+            std::string s(b, static_cast<size_t>(n));
+            while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+            return s;
+        };
+        const std::string stagedVer = readTrim(sandboxFiles + "/guest_bundle.ver");
+        const std::string installedVer = readTrim(sandboxFiles + "/guest_bundle/.ver");
+        const std::string stagedTar = sandboxFiles + "/guest_bundle.tar.gz";
+        if (!stagedVer.empty() && stagedVer != installedVer && FileExists(stagedTar)) {
+            const std::string tmpDir = sandboxFiles + "/guest_bundle.tmp";
+            const std::string dstDir = sandboxFiles + "/guest_bundle";
+            RemoveDirRecursive(tmpDir);
+            MkdirP(tmpDir);
+            std::string extRes = ExtractTarGzSync(stagedTar, tmpDir);
+            if (extRes.rfind("OK:", 0) == 0) {
+                WriteFile(tmpDir + "/.ver", stagedVer + "\n");
+                RemoveDirRecursive(dstDir);
+                if (rename(tmpDir.c_str(), dstDir.c_str()) == 0) {
+                    unlink(stagedTar.c_str());
+                }
+            } else {
+                RemoveDirRecursive(tmpDir);
+            }
+        }
+    }
+
+    const std::string bundleLibs = "/data/storage/el1/bundle/libs/arm64";
+    const std::string guestBin = sandboxFiles + "/guest_bundle/bin";
+    const std::string guestGpu64 = sandboxFiles + "/guest_bundle/gpu_guest/lib64";
+    const std::string guestGpu32 = sandboxFiles + "/guest_bundle/gpu_guest/lib";
+    const std::string hnpBin = "/data/app/svbox.org/svbox_0.1.0/bin";
+
+    auto pickFirst3 = [](const std::string& a, const std::string& b, const std::string& c) -> std::string {
+        if (!a.empty() && FileExists(a)) return a;
+        if (!b.empty() && FileExists(b)) return b;
+        return c;
+    };
+
+    const std::string resolvedSvbox =
+        pickFirst3(guestBin + "/svbox", hnpBin + "/svbox", svboxPath);
+    const std::string binderd =
+        pickFirst3(guestBin + "/svbox-binderd", hnpBin + "/svbox-binderd",
+                   androidDir + "/binderd/svbox-binderd");
+    const std::string propd =
+        pickFirst3(guestBin + "/svbox-propd", hnpBin + "/svbox-propd",
+                   androidDir + "/propd/svbox-propd");
+    const std::string audioHal =
+        pickFirst3(guestBin + "/audio.primary.svbox.so", hnpBin + "/audio.primary.svbox.so",
+                   androidDir + "/audio_hal/audio.primary.svbox.so");
+    const std::string audioHal32 =
+        pickFirst3(guestBin + "/audio.primary.svbox.32.so", hnpBin + "/audio.primary.svbox.32.so",
+                   androidDir + "/audio_hal/audio.primary.svbox.32.so");
+    const std::string audioSvc =
+        pickFirst3(guestBin + "/svbox-audio-service", hnpBin + "/svbox-audio-service",
+                   androidDir + "/audio_hal/svbox-audio-service");
+    const std::string cameraSvc =
+        pickFirst3(guestBin + "/svbox-cameraserver", hnpBin + "/svbox-cameraserver",
+                   androidDir + "/camera_stub/svbox-cameraserver");
+    const std::string sensorsSvc =
+        pickFirst3(guestBin + "/svbox-sensors-service", hnpBin + "/svbox-sensors-service",
+                   androidDir + "/sensors_hal/svbox-sensors-service");
+    const std::string hnpGpuGuest = "/data/app/svbox.org/svbox_0.1.0/gpu_guest/lib64";
+    const std::string devGpuGuest = androidDir + "/gpu/build_guest/out/lib64";
+    const std::string gpuGuestDir =
+        FileExists(guestGpu64 + "/egl/libEGL_emulation.so")
+            ? guestGpu64
+            : (FileExists(hnpGpuGuest + "/egl/libEGL_emulation.so")
+                   ? hnpGpuGuest
+                   : (FileExists(devGpuGuest + "/egl/libEGL_emulation.so") ? devGpuGuest : ""));
+    const std::string hnpGpuGuest32 = "/data/app/svbox.org/svbox_0.1.0/gpu_guest/lib";
+    const std::string devGpuGuest32 = androidDir + "/gpu/build_guest32/out/lib";
+    const std::string gpuGuest32Dir =
+        FileExists(guestGpu32 + "/egl/libEGL_emulation.so")
+            ? guestGpu32
+            : (FileExists(hnpGpuGuest32 + "/egl/libEGL_emulation.so")
+                   ? hnpGpuGuest32
+                   : (FileExists(devGpuGuest32 + "/egl/libEGL_emulation.so") ? devGpuGuest32 : ""));
+    const std::string resolvedQemuArm =
+        FileExists(guestBin + "/qemu-arm")
+            ? (guestBin + "/qemu-arm")
+            : (FileExists(hnpBin + "/qemu-arm")
+                   ? (hnpBin + "/qemu-arm")
+                   : (FileExists(androidDir + "/third_party_build/qemu-arm-static")
+                          ? (androidDir + "/third_party_build/qemu-arm-static")
+                          : ""));
+    const std::string rootfsTar = androidDir + "/rootfs14.tar";
     std::string chosenBaseImage;
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -3070,7 +3171,9 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     dataBase_ = sandboxFiles + "/" + activeSubdir;
     rootUpper_ = runBase_ + "/root_upper";
     injectLayer_ = runBase_ + "/inject_layer";
-    shareHostDir_ = "/storage/Users/currentUser/Download/svbox-share";
+    shareHostDir_ = FileExists("/storage/Users/currentUser/Download")
+        ? "/storage/Users/currentUser/Download/svbox-share"
+        : (sandboxFiles + "/share");
     svboxPath_ = resolvedSvbox;
     qemuArmPath_ = resolvedQemuArm;
     arm32BinfmtFlags_ = "H0";
@@ -3799,19 +3902,25 @@ void AndroidRuntime::LogdwLoop(std::string sockPath, std::string outPath) {
 }
 
 void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height) {
+    const std::string guestBin = sandboxFiles_ + "/guest_bundle/bin";
     const std::string hnpBin = "/data/app/svbox.org/svbox_0.1.0/bin";
+    auto pickFirst3 = [](const std::string& a, const std::string& b, const std::string& c) -> std::string {
+        if (!a.empty() && FileExists(a)) return a;
+        if (!b.empty() && FileExists(b)) return b;
+        return c;
+    };
     const std::string binderd =
-        FileExists(hnpBin + "/svbox-binderd") ? (hnpBin + "/svbox-binderd")
-                                              : (androidDir_ + "/binderd/svbox-binderd");
+        pickFirst3(guestBin + "/svbox-binderd", hnpBin + "/svbox-binderd",
+                   androidDir_ + "/binderd/svbox-binderd");
     const std::string propd =
-        FileExists(hnpBin + "/svbox-propd") ? (hnpBin + "/svbox-propd")
-                                            : (androidDir_ + "/propd/svbox-propd");
+        pickFirst3(guestBin + "/svbox-propd", hnpBin + "/svbox-propd",
+                   androidDir_ + "/propd/svbox-propd");
     const std::string netd =
-        FileExists(hnpBin + "/svbox-netd") ? (hnpBin + "/svbox-netd")
-                                           : (androidDir_ + "/netd/svbox-netd");
+        pickFirst3(guestBin + "/svbox-netd", hnpBin + "/svbox-netd",
+                   androidDir_ + "/netd/svbox-netd");
     const std::string svboxNet =
-        FileExists(hnpBin + "/svbox-net") ? (hnpBin + "/svbox-net")
-                                          : "/storage/Users/currentUser/Workspace/svbox/build/svbox-net";
+        pickFirst3(guestBin + "/svbox-net", hnpBin + "/svbox-net",
+                   "/storage/Users/currentUser/Workspace/svbox/build/svbox-net");
     const std::string sockDir = runBase_ + "/sockets";
     const std::string propDir = runBase_ + "/__properties__";
     const std::string ipcDir = runBase_ + "/ipc";
@@ -4272,6 +4381,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     for (int i = 1; i <= InputBridge::kMaxSecondaryDisplays; ++i) {
         unlink((sockDir + "/input_touch_" + std::to_string(i) + ".sock").c_str());
     }
+    unlink((runBase_ + "/proctab.bin").c_str());
     MkdirP(ipcDir + "/icons");
     MkdirP(dataBase_ + "/icons");
     chmod(ipcDir.c_str(), 0777);
@@ -4283,7 +4393,9 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     }
     wmAgentReady_.store(false);
 
-    const std::string logDir = androidDir_ + "/hap_logs";
+    const std::string logDir = FileExists(androidDir_)
+        ? (androidDir_ + "/hap_logs")
+        : (sandboxFiles_ + "/hap_logs");
     MkdirP(logDir);
     int bootLogFd = open((logDir + "/boot.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     struct ScopedFd { int fd; ~ScopedFd() { if (fd >= 0) close(fd); } } bootLogGuard{bootLogFd};
@@ -4626,9 +4738,8 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         bool hasHostIme = false;
         {
             const std::string imeApkSrc =
-                FileExists(hnpBin + "/SvboxHostIme.apk")
-                    ? (hnpBin + "/SvboxHostIme.apk")
-                    : (androidDir_ + "/ime_bridge/SvboxHostIme.apk");
+                pickFirst3(guestBin + "/SvboxHostIme.apk", hnpBin + "/SvboxHostIme.apk",
+                           androidDir_ + "/ime_bridge/SvboxHostIme.apk");
             if (FileExists(imeApkSrc)) {
                 MkdirP(injectLayer_ + "/system/app/SvboxHostIme");
                 const std::string imeDst = injectLayer_ + "/system/app/SvboxHostIme/SvboxHostIme.apk";
@@ -5142,11 +5253,11 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         // Stage svbox-wm-agent.jar + libsvbox_wm_jni.so under /data/local/tmp/svbox_wm
         // (permitted by Android 14 libnativeloader clns-1 namespace) and launch once system_server is up.
         const std::string wmJarSrc =
-            FileExists(hnpBin + "/svbox-wm-agent.jar") ? (hnpBin + "/svbox-wm-agent.jar")
-                                                       : (androidDir_ + "/wm_agent/svbox-wm-agent.jar");
+            pickFirst3(guestBin + "/svbox-wm-agent.jar", hnpBin + "/svbox-wm-agent.jar",
+                       androidDir_ + "/wm_agent/svbox-wm-agent.jar");
         const std::string wmJniSrc =
-            FileExists(hnpBin + "/libsvbox_wm_jni.so") ? (hnpBin + "/libsvbox_wm_jni.so")
-                                                       : (androidDir_ + "/wm_agent/libsvbox_wm_jni.so");
+            pickFirst3(guestBin + "/libsvbox_wm_jni.so", hnpBin + "/libsvbox_wm_jni.so",
+                       androidDir_ + "/wm_agent/libsvbox_wm_jni.so");
         const std::string wmGuestHostDir = dataBase_ + "/data/local/tmp/svbox_wm";
         MkdirP(wmGuestHostDir);
         bool hasWmAgent = false;
@@ -5688,7 +5799,9 @@ std::string AndroidRuntime::GetGsfAndroidId(const std::string& filesDir, const s
 
 std::string AndroidRuntime::ResetGmsPlayCacheSync() {
     if (!running_.load()) return "ERROR: 容器未运行，请先启动设备";
-    const std::string logDir = androidDir_ + "/hap_logs";
+    const std::string logDir = FileExists(androidDir_)
+        ? (androidDir_ + "/hap_logs")
+        : (sandboxFiles_ + "/hap_logs");
     MkdirP(logDir);
     const std::string logPath = logDir + "/gms_reset.log";
 
@@ -6750,8 +6863,11 @@ static std::string FindTranslatorInDir(const std::string& dir) {
 
 AndroidRuntime::Arm32TranslatorInfo AndroidRuntime::GetArm32TranslatorInfo(const std::string& filesDir) const {
     Arm32TranslatorInfo info;
+    const std::string guestQemu = filesDir.empty() ? "" : (filesDir + "/guest_bundle/bin/qemu-arm");
     const std::string hnpQemu = "/data/app/svbox.org/svbox_0.1.0/bin/qemu-arm";
-    info.builtinQemuReady = FileExists(hnpQemu);
+    const std::string activeQemu =
+        (!guestQemu.empty() && FileExists(guestQemu)) ? guestQemu : (FileExists(hnpQemu) ? hnpQemu : "");
+    info.builtinQemuReady = !activeQemu.empty();
 
     const std::string transDir = filesDir.empty() ? "" : (filesDir + "/translators");
     const std::string sharedDir = shareHostDir_.empty()
@@ -6801,10 +6917,10 @@ AndroidRuntime::Arm32TranslatorInfo AndroidRuntime::GetArm32TranslatorInfo(const
         info.name = "qemu-arm";
         if (info.builtinQemuReady) {
             struct stat st = {};
-            if (stat(hnpQemu.c_str(), &st) == 0) {
+            if (stat(activeQemu.c_str(), &st) == 0) {
                 info.sizeBytes = static_cast<int64_t>(st.st_size);
             }
-            info.path = hnpQemu;
+            info.path = activeQemu;
         }
     }
     return info;
