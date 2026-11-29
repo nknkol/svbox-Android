@@ -369,6 +369,7 @@ struct EmulatorWindowPage {
         native.setResourceConfig(inst.profile, '', inst.memLimitMb, inst.diskLimitGb, inst.cpuCores);
         native.setGpuMode(inst.gpuMode);
         native.setSyscallMode(inst.syscallMode || 'adaptive');
+        native.setArm32TranslatorMode(inst.arm32TranslatorMode || 'auto');
         native.setRefreshRate(inst.refreshRate);
         this.statusText = native.startContainer(tempDir, this.svboxPath, this.androidDir, 'full', inst.width, inst.height);
       } catch (_e) {

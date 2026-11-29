@@ -69,7 +69,8 @@ struct Index {
   @StorageLink('androidApps') appList: AndroidAppItem[] = [];
 
   // Navigation & View Mode
-  @State private activeNav: string = 'devices'; // 'devices' | 'apps'
+  @State private activeNav: string = 'devices'; // 'devices' | 'apps' | 'settings'
+  @State private mobileSettingsSubTab: string = 'global'; // 'global' | 'device'
   @State private instances: DeviceInstance[] = [];
   @State private globalSettings: GlobalSettings = defaultGlobalSettings();
   @State private sortBy: string = 'index';      // 'index' | 'time' | 'name'
@@ -591,6 +592,7 @@ struct Index {
           );
           native.setGpuMode(primary.gpuMode);
           native.setSyscallMode(primary.syscallMode || 'adaptive');
+          native.setArm32TranslatorMode(primary.arm32TranslatorMode || 'auto');
           native.setRefreshRate(primary.refreshRate);
           this.statusText = native.startContainer(
             this.getSandboxTempDir(),
@@ -691,6 +693,7 @@ struct Index {
       native.setResourceConfig(inst.profile, '', inst.memLimitMb, inst.diskLimitGb, inst.cpuCores);
       native.setGpuMode(inst.gpuMode);
       native.setSyscallMode(inst.syscallMode || 'adaptive');
+      native.setArm32TranslatorMode(inst.arm32TranslatorMode || 'auto');
       native.setRefreshRate(inst.refreshRate);
       this.statusText = native.startContainer(
         this.getSandboxTempDir(),
@@ -748,7 +751,12 @@ struct Index {
 
   private openDeviceSettingsSheet(inst: DeviceInstance): void {
     this.editingInstance = inst;
-    this.showDeviceSettingsSheet = true;
+    if (this.bp === 'sm') {
+      this.mobileSettingsSubTab = 'device';
+      this.switchNavAnimated('settings');
+    } else {
+      this.showDeviceSettingsSheet = true;
+    }
   }
 
   private openBackupSheet(inst: DeviceInstance): void {
@@ -757,7 +765,12 @@ struct Index {
   }
 
   private openGlobalSettingsSheet(): void {
-    this.showGlobalSettingsSheet = true;
+    if (this.bp === 'sm') {
+      this.mobileSettingsSubTab = 'global';
+      this.switchNavAnimated('settings');
+    } else {
+      this.showGlobalSettingsSheet = true;
+    }
   }
 
   private openRenameDialog(inst: DeviceInstance): void {
@@ -1053,7 +1066,42 @@ struct Index {
     if (nextBp !== this.bp) {
       this.runAnimated(Motion.SPRING_SMOOTH, Motion.DUR_SHORT, () => {
         this.bp = nextBp;
+        if (nextBp !== 'sm' && this.activeNav === 'settings') {
+          this.activeNav = 'devices';
+        }
       });
+    }
+  }
+
+  private saveEditedInstance(updated: DeviceInstance, closeSheet: boolean): void {
+    const prevDiskGb: number = this.editingInstance ? this.editingInstance.diskLimitGb : updated.diskLimitGb;
+    const prevGmsMode: string = this.editingInstance ? this.editingInstance.gmsMode : 'none';
+    const prevTransMode: string = this.editingInstance ? this.editingInstance.arm32TranslatorMode : 'auto';
+    if (closeSheet) {
+      this.showDeviceSettingsSheet = false;
+    }
+    this.editingInstance = updated;
+    instanceManager.updateInstance(this.getSandboxFilesDir(), updated);
+    this.reloadInstances(true);
+    const runningNow: boolean = this.isInstanceRunning(updated);
+    if (runningNow) {
+      try {
+        native.setRefreshRate(updated.refreshRate);
+        native.setResourceConfig(updated.profile, '', updated.memLimitMb, updated.diskLimitGb, updated.cpuCores);
+        native.setArm32TranslatorMode(updated.arm32TranslatorMode || 'auto');
+      } catch (_e) {
+      }
+    }
+    if (runningNow && updated.diskLimitGb !== prevDiskGb) {
+      this.showToast(`已保存存储容量（${updated.diskLimitGb} GB），重启设备后无损生效`);
+    } else if (runningNow && updated.arm32TranslatorMode !== prevTransMode) {
+      this.showToast('已保存 32 位翻译器策略，重启设备后生效');
+    } else if (prevGmsMode !== 'full' && updated.gmsMode === 'full') {
+      this.showToast('已启用完整 GMS：启动设备后可在「设置 → 其他」使用一键官方认证向导或导入备份 ID');
+    } else if (prevGmsMode !== 'microg' && updated.gmsMode === 'microg') {
+      this.showToast('已切换为轻量 microG（重启设备生效）');
+    } else {
+      this.showToast(`已保存「${updated.name}」设置`);
     }
   }
 
@@ -1091,29 +1139,9 @@ struct Index {
       backupDir: this.globalSettings.backupDir,
       isInstanceRunning: this.editingInstance ? this.isInstanceRunning(this.editingInstance) : false,
       compactLayout: this.winWidthVp < 680,
+      embeddedTab: false,
       onSave: (updated: DeviceInstance) => {
-        const prevDiskGb: number = this.editingInstance ? this.editingInstance.diskLimitGb : updated.diskLimitGb;
-        const prevGmsMode: string = this.editingInstance ? this.editingInstance.gmsMode : 'none';
-        this.showDeviceSettingsSheet = false;
-        instanceManager.updateInstance(this.getSandboxFilesDir(), updated);
-        this.reloadInstances(true);
-        const runningNow: boolean = this.isInstanceRunning(updated);
-        if (runningNow) {
-          try {
-            native.setRefreshRate(updated.refreshRate);
-            native.setResourceConfig(updated.profile, '', updated.memLimitMb, updated.diskLimitGb, updated.cpuCores);
-          } catch (_e) {
-          }
-        }
-        if (runningNow && updated.diskLimitGb !== prevDiskGb) {
-          this.showToast(`已保存存储容量（${updated.diskLimitGb} GB），重启设备后无损生效`);
-        } else if (prevGmsMode !== 'full' && updated.gmsMode === 'full') {
-          this.showToast('已启用完整 GMS：启动设备后可在「设置 → 其他」使用一键官方认证向导或导入备份 ID');
-        } else if (prevGmsMode !== 'microg' && updated.gmsMode === 'microg') {
-          this.showToast('已切换为轻量 microG（重启设备生效）');
-        } else {
-          this.showToast(`已保存「${updated.name}」设置`);
-        }
+        this.saveEditedInstance(updated, true);
       },
       onCancel: () => {
         this.showDeviceSettingsSheet = false;
@@ -1200,6 +1228,7 @@ struct Index {
     GlobalSettingsSheet({
       initialSettings: this.globalSettings,
       compactLayout: this.bp === 'sm',
+      embeddedTab: false,
       onSave: (next: GlobalSettings) => {
         this.showGlobalSettingsSheet = false;
         this.globalSettings = next;
@@ -1208,8 +1237,127 @@ struct Index {
       },
       onCancel: () => {
         this.showGlobalSettingsSheet = false;
+      },
+      onToast: (msg: string) => {
+        this.showToast(msg);
       }
     })
+  }
+
+  private getMobileSettingsTargetInstance(): DeviceInstance | undefined {
+    if (this.editingInstance) {
+      const fresh: DeviceInstance | undefined = this.getInstanceById(this.editingInstance.id);
+      if (fresh) return fresh;
+    }
+    return this.getInstanceById(this.activeInstanceId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
+  }
+
+  @Builder
+  private mobileSettingsWorkspace() {
+    Column({ space: 0 }) {
+      // Compact segmented switcher between Global Emulator Settings and Active Device Settings
+      Row({ space: Spacing.SM }) {
+        Row({ space: Spacing.XS }) {
+          Button('通用设置', { type: ButtonType.Normal })
+            .layoutWeight(1)
+            .height(32)
+            .borderRadius(16)
+            .fontSize(FontSize.CAPTION)
+            .fontWeight(this.mobileSettingsSubTab === 'global' ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.mobileSettingsSubTab === 'global' ? $r('sys.color.font_on_primary') : $r('sys.color.font_secondary'))
+            .backgroundColor(this.mobileSettingsSubTab === 'global' ? $r('sys.color.brand') : Color.Transparent)
+            .animation({ duration: Motion.DUR_MICRO, curve: Motion.STD_CURVE })
+            .onClick(() => {
+              this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
+                this.mobileSettingsSubTab = 'global';
+              });
+            })
+
+          Button('设备设置', { type: ButtonType.Normal })
+            .layoutWeight(1)
+            .height(32)
+            .borderRadius(16)
+            .fontSize(FontSize.CAPTION)
+            .fontWeight(this.mobileSettingsSubTab === 'device' ? FontWeight.Medium : FontWeight.Normal)
+            .fontColor(this.mobileSettingsSubTab === 'device' ? $r('sys.color.font_on_primary') : $r('sys.color.font_secondary'))
+            .backgroundColor(this.mobileSettingsSubTab === 'device' ? $r('sys.color.brand') : Color.Transparent)
+            .animation({ duration: Motion.DUR_MICRO, curve: Motion.STD_CURVE })
+            .onClick(() => {
+              if (!this.editingInstance) {
+                this.editingInstance = this.getMobileSettingsTargetInstance();
+              }
+              this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
+                this.mobileSettingsSubTab = 'device';
+              });
+            })
+        }
+        .width('100%')
+        .padding(3)
+        .borderRadius(Radius.CAPSULE)
+        .backgroundColor($r('sys.color.comp_background_primary'))
+        .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+      }
+      .width('100%')
+      .padding({ left: Spacing.LG, right: Spacing.LG, top: Spacing.MD, bottom: Spacing.XS })
+
+      if (this.mobileSettingsSubTab === 'device' && this.getMobileSettingsTargetInstance()) {
+        Column() {
+          DeviceSettingsSheet({
+            instance: this.getMobileSettingsTargetInstance(),
+            filesDir: this.getSandboxFilesDir(),
+            backupDir: this.globalSettings.backupDir,
+            isInstanceRunning: this.getMobileSettingsTargetInstance()
+              ? this.isInstanceRunning(this.getMobileSettingsTargetInstance() as DeviceInstance)
+              : false,
+            compactLayout: true,
+            embeddedTab: true,
+            onSave: (updated: DeviceInstance) => {
+              this.saveEditedInstance(updated, false);
+            },
+            onCancel: () => {
+              this.switchNavAnimated('devices');
+            },
+            onToast: (msg: string) => {
+              this.showToast(msg);
+            },
+            onOpenGmsRegister: () => {
+              this.editingInstance = this.getMobileSettingsTargetInstance();
+              this.showGmsRegisterSheet = true;
+            },
+            onResetGmsCache: () => {
+              this.refreshGmsPlayCacheAndRestart(this.getMobileSettingsTargetInstance(), false);
+            }
+          })
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .transition(Motion.tabContentTransition())
+      } else {
+        Column() {
+          GlobalSettingsSheet({
+            initialSettings: this.globalSettings,
+            compactLayout: true,
+            embeddedTab: true,
+            onSave: (next: GlobalSettings) => {
+              this.globalSettings = next;
+              instanceManager.saveGlobalSettings(this.getSandboxFilesDir(), next);
+              this.showToast('全局设置已保存');
+            },
+            onCancel: () => {
+              this.switchNavAnimated('devices');
+            },
+            onToast: (msg: string) => {
+              this.showToast(msg);
+            }
+          })
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .transition(Motion.tabContentTransition())
+      }
+    }
+    .width('100%')
+    .height('100%')
   }
 
   // --- Menus ---
@@ -1333,7 +1481,8 @@ struct Index {
 
   @Builder
   private deviceMobileCard(inst: DeviceInstance) {
-    Column({ space: Spacing.MD }) {
+    Column({ space: Spacing.SM + 2 }) {
+      // Top row: icon + full readable device name/status + more menu (never squeezed by action buttons)
       Row({ space: Spacing.MD }) {
         if (this.batchMode) {
           Checkbox()
@@ -1347,11 +1496,11 @@ struct Index {
             })
         }
 
-        // Compact Mobile Thumbnail (52 x 52 vp)
+        // Compact Mobile Thumbnail (44 x 44 vp)
         Stack({ alignContent: Alignment.Center }) {
           Column()
-            .width(52)
-            .height(52)
+            .width(44)
+            .height(44)
             .borderRadius(Radius.MD)
             .linearGradient({
               angle: 135,
@@ -1360,7 +1509,7 @@ struct Index {
                 : [['#2B3242', 0.0], ['#1B202C', 1.0]]
             })
           SymbolGlyph(inst.deviceType === 'tablet' ? $r('sys.symbol.pad_fill') : $r('sys.symbol.phone_1'))
-            .fontSize(IconSize.MD)
+            .fontSize(IconSize.SM + 2)
             .fontColor([this.isInstanceRunning(inst) ? '#FFFFFF' : '#CBD5E1'])
         }
         .flexShrink(0)
@@ -1371,11 +1520,12 @@ struct Index {
         })
 
         Column({ space: Spacing.XS }) {
-          Row({ space: Spacing.SM }) {
+          Row({ space: Spacing.XS + 2 }) {
             Text(`#${inst.index}`)
               .fontSize(FontSize.MICRO)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.font_secondary'))
+              .flexShrink(0)
             Text(inst.name)
               .fontSize(FontSize.BODY_LG)
               .fontWeight(FontWeight.Bold)
@@ -1419,63 +1569,17 @@ struct Index {
         .layoutWeight(1)
         .alignItems(HorizontalAlign.Start)
 
-        Row({ space: Spacing.SM }) {
-          if (this.isInstanceRunning(inst)) {
-            Button({ type: ButtonType.Circle }) {
-              SymbolGlyph(inst.runMode === 'emulator' ? $r('sys.symbol.display') : $r('sys.symbol.square_grid_2x2'))
-                .fontSize(IconSize.SM)
-                .fontColor([$r('sys.color.icon_on_primary')])
-            }
-            .width(ControlSize.BTN_MD)
-            .height(ControlSize.BTN_MD)
-            .backgroundColor($r('sys.color.brand'))
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
-            .onClick(() => {
-              if (inst.runMode === 'emulator') {
-                this.openEmulatorWindow(inst);
-              } else {
-                this.switchNavAnimated('apps');
-              }
-            })
-
-            Button({ type: ButtonType.Circle }) {
-              SymbolGlyph($r('sys.symbol.power'))
-                .fontSize(IconSize.SM)
-                .fontColor([$r('sys.color.warning')])
-            }
-            .width(ControlSize.BTN_MD)
-            .height(ControlSize.BTN_MD)
-            .backgroundColor('#1AE84026')
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
-            .onClick(() => {
-              this.stopActiveInstance();
-            })
-          } else {
-            Button({ type: ButtonType.Circle }) {
-              SymbolGlyph($r('sys.symbol.play_fill'))
-                .fontSize(IconSize.SM)
-                .fontColor([$r('sys.color.icon_on_primary')])
-            }
-            .width(ControlSize.BTN_MD)
-            .height(ControlSize.BTN_MD)
-            .backgroundColor($r('sys.color.brand'))
-            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
-            .onClick(() => {
-              this.startDeviceInstance(inst, 'full');
-            })
-          }
-
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
-              .fontSize(IconSize.SM)
-              .fontColor([$r('sys.color.icon_secondary')])
-          }
-          .width(ControlSize.BTN_MD)
-          .height(ControlSize.BTN_MD)
-          .backgroundColor($r('sys.color.comp_background_tertiary'))
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
-          .bindMenu(this.deviceMoreMenuBuilder(inst))
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
+            .fontSize(IconSize.SM)
+            .fontColor([$r('sys.color.icon_secondary')])
         }
+        .width(ControlSize.BTN_SM)
+        .height(ControlSize.BTN_SM)
+        .flexShrink(0)
+        .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+        .bindMenu(this.deviceMoreMenuBuilder(inst))
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -1483,7 +1587,7 @@ struct Index {
       if (this.viewMode === 'card') {
         Flex({
           wrap: FlexWrap.Wrap,
-          space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.XS + 2, unit: LengthUnit.VP } }
+          space: { main: { value: Spacing.SM - 2, unit: LengthUnit.VP }, cross: { value: Spacing.XS + 2, unit: LengthUnit.VP } }
         }) {
           this.specChip(inst.androidVersion)
           this.specChip(`${inst.cpuCores} 核`)
@@ -1494,6 +1598,109 @@ struct Index {
         }
         .width('100%')
       }
+
+      // Bottom action row: spacious, un-squeezed mobile action pills
+      Row({ space: Spacing.SM }) {
+        if (this.isInstanceRunning(inst)) {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: Spacing.XS + 2 }) {
+              SymbolGlyph(inst.runMode === 'emulator' ? $r('sys.symbol.display') : $r('sys.symbol.square_grid_2x2'))
+                .fontSize(IconSize.SM)
+                .fontColor([$r('sys.color.icon_on_primary')])
+              Text(inst.runMode === 'emulator' ? '打开窗口' : '应用中心')
+                .fontSize(FontSize.CAPTION)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_on_primary'))
+                .maxLines(1)
+            }
+          }
+          .layoutWeight(1)
+          .height(ControlSize.BTN_SM)
+          .backgroundColor($r('sys.color.brand'))
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => {
+            if (inst.runMode === 'emulator') {
+              this.openEmulatorWindow(inst);
+            } else {
+              this.switchNavAnimated('apps');
+            }
+          })
+
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: Spacing.XS }) {
+              SymbolGlyph($r('sys.symbol.gearshape'))
+                .fontSize(IconSize.SM)
+                .fontColor([$r('sys.color.icon_primary')])
+              Text('设置')
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_primary'))
+                .maxLines(1)
+            }
+          }
+          .height(ControlSize.BTN_SM)
+          .padding({ left: Spacing.MD, right: Spacing.MD })
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => {
+            this.openDeviceSettingsSheet(inst);
+          })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.power'))
+              .fontSize(IconSize.SM)
+              .fontColor([$r('sys.color.warning')])
+          }
+          .width(ControlSize.BTN_SM)
+          .height(ControlSize.BTN_SM)
+          .flexShrink(0)
+          .backgroundColor('#1AE84026')
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+          .onClick(() => {
+            this.stopActiveInstance();
+          })
+        } else {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: Spacing.XS + 2 }) {
+              SymbolGlyph($r('sys.symbol.play_fill'))
+                .fontSize(IconSize.SM)
+                .fontColor([$r('sys.color.icon_on_primary')])
+              Text('启动设备')
+                .fontSize(FontSize.CAPTION)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_on_primary'))
+                .maxLines(1)
+            }
+          }
+          .layoutWeight(1)
+          .height(ControlSize.BTN_SM)
+          .backgroundColor($r('sys.color.brand'))
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => {
+            this.startDeviceInstance(inst, 'full');
+          })
+
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: Spacing.XS }) {
+              SymbolGlyph($r('sys.symbol.gearshape'))
+                .fontSize(IconSize.SM)
+                .fontColor([$r('sys.color.icon_primary')])
+              Text('设置')
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_primary'))
+                .maxLines(1)
+            }
+          }
+          .height(ControlSize.BTN_SM)
+          .padding({ left: Spacing.MD, right: Spacing.MD })
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+          .onClick(() => {
+            this.openDeviceSettingsSheet(inst);
+          })
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .padding(Spacing.MD)
@@ -2150,7 +2357,7 @@ struct Index {
             .transition(Motion.cardTransition())
           },
           (inst: DeviceInstance): string =>
-            `${inst.id}_${inst.name}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.running ? this.activeInstanceId : 'idle'}_${this.paused ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.viewMode}_${this.bp}`
+            `${inst.id}_${inst.name}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${inst.arm32TranslatorMode}_${this.running ? this.activeInstanceId : 'idle'}_${this.paused ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.viewMode}_${this.bp}`
         )
       }
       .width('100%')
@@ -2599,11 +2806,10 @@ struct Index {
       .bindSheet($$this.showGlobalSettingsSheet, this.globalSettingsSheetBuilder(), {
         preferType: this.computeSheetType(),
         width: this.computeSheetWidth(580),
-        height: this.bp === 'sm' ? SheetSize.LARGE : 520,
+        height: this.bp === 'sm' ? SheetSize.LARGE : 500,
         blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-        dragBar: this.bp === 'sm',
-        showClose: true,
-        title: { title: '设置中心', subtitle: 'svbox Android · HarmonyOS' },
+        dragBar: false,
+        showClose: false,
         shadow: ShadowStyle.OUTER_DEFAULT_LG
       })
 
@@ -2670,9 +2876,16 @@ struct Index {
             .width('100%')
             .height('100%')
             .transition(Motion.pageSwitchTransition())
-          } else {
+          } else if (this.activeNav === 'apps') {
             Column() {
               this.appsWorkspace()
+            }
+            .width('100%')
+            .height('100%')
+            .transition(Motion.pageSwitchTransition())
+          } else {
+            Column() {
+              this.mobileSettingsWorkspace()
             }
             .width('100%')
             .height('100%')
@@ -2684,15 +2897,11 @@ struct Index {
         .backgroundColor($r('sys.color.background_secondary'))
         .bindSheet($$this.showDeviceSettingsSheet, this.deviceSettingsSheetBuilder(), {
           preferType: this.computeSheetType(),
-          width: this.computeSheetWidth(760),
-          height: this.bp === 'sm' ? SheetSize.LARGE : 580,
+          width: this.computeSheetWidth(780),
+          height: this.bp === 'sm' ? SheetSize.LARGE : 600,
           blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-          dragBar: this.bp === 'sm',
-          showClose: true,
-          title: {
-            title: '设备设置',
-            subtitle: this.editingInstance ? `${this.editingInstance.name} (#${this.editingInstance.index})` : ''
-          },
+          dragBar: false,
+          showClose: false,
           shadow: ShadowStyle.OUTER_DEFAULT_LG
         })
       }
@@ -2720,7 +2929,7 @@ struct Index {
             this.switchNavAnimated('apps');
           })
           this.mobileBottomTabItem('settings', '设置', $r('sys.symbol.gearshape'), 0, () => {
-            this.openGlobalSettingsSheet();
+            this.switchNavAnimated('settings');
           })
         }
         .width('100%')

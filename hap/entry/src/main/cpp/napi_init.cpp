@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "android_runtime.h"
+#include "xz_tiny.h"
 #include "ohos_bridge/audio_bridge.h"
 #include "ohos_bridge/gpu_bridge.h"
 #include "ohos_bridge/input_bridge.h"
@@ -507,6 +508,17 @@ napi_value SetSyscallModeNapi(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     std::string syscallMode = argc > 0 ? GetStringArg(env, args[0]) : "adaptive";
     AndroidRuntime::Instance().SetSyscallMode(syscallMode);
+    napi_value out = nullptr;
+    napi_get_boolean(env, true, &out);
+    return out;
+}
+
+napi_value SetArm32TranslatorModeNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string mode = argc > 0 ? GetStringArg(env, args[0]) : "auto";
+    AndroidRuntime::Instance().SetArm32TranslatorMode(mode);
     napi_value out = nullptr;
     napi_get_boolean(env, true, &out);
     return out;
@@ -1498,6 +1510,8 @@ napi_value GetStatusNapi(napi_env env, napi_callback_info info) {
     setStr("profile", rt.Profile());
     setStr("gpuMode", rt.GpuMode());
     setStr("syscallMode", rt.SyscallMode());
+    setStr("arm32TranslatorMode", rt.Arm32TranslatorMode());
+    setStr("arm32TranslatorActive", rt.ActiveArm32Translator());
     setStr("gpuRenderer", useGfx ? gfx.RendererName() : "SwiftShader (CPU)");
     setStr("cpuset", rt.ActiveCpuset());
     setStr("topology", topo.summary);
@@ -1943,6 +1957,195 @@ napi_value ExtractTarGzAsyncNapi(napi_env env, napi_callback_info info) {
     return ExtractArchiveAsyncCommon(env, info, true);
 }
 
+napi_value GetArm32TranslatorInfoNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    auto st = AndroidRuntime::Instance().GetArm32TranslatorInfo(filesDir);
+
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    auto setBool = [&](const char* k, bool v) {
+        napi_value nv = nullptr;
+        napi_get_boolean(env, v, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    auto setI64 = [&](const char* k, int64_t v) {
+        napi_value nv = nullptr;
+        napi_create_int64(env, v, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    auto setStr = [&](const char* k, const std::string& v) {
+        napi_value nv = nullptr;
+        napi_create_string_utf8(env, v.c_str(), NAPI_AUTO_LENGTH, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    setBool("installed", st.installed);
+    setStr("kind", st.kind);
+    setStr("name", st.name);
+    setStr("version", st.version);
+    setStr("license", st.license);
+    setStr("path", st.path);
+    setI64("sizeBytes", st.sizeBytes);
+    setStr("sha256Short", st.sha256Short);
+    setBool("builtinQemuReady", st.builtinQemuReady);
+    return obj;
+}
+
+struct TranslatorOpAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string filesDir;
+    std::string srcPath;
+    std::string preferredName;
+    bool removeMode = false;
+    std::string result;
+};
+
+napi_value InstallArm32TranslatorAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new TranslatorOpAsyncCtx();
+    ctx->filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->srcPath = argc > 1 ? GetStringArg(env, args[1]) : "";
+    ctx->preferredName = argc > 2 ? GetStringArg(env, args[2]) : "auto";
+    ctx->removeMode = false;
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_install_translator", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<TranslatorOpAsyncCtx*>(data);
+            c->result = AndroidRuntime::Instance().InstallArm32TranslatorSync(
+                c->filesDir, c->srcPath, c->preferredName);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<TranslatorOpAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value RemoveArm32TranslatorAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new TranslatorOpAsyncCtx();
+    ctx->filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->removeMode = true;
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_remove_translator", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<TranslatorOpAsyncCtx*>(data);
+            c->result = AndroidRuntime::Instance().RemoveArm32TranslatorSync(c->filesDir);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<TranslatorOpAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+struct DecompressXzAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::vector<uint8_t> input;
+    std::vector<uint8_t> output;
+    std::string err;
+    bool ok = false;
+};
+
+napi_value DecompressXzAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DecompressXzAsyncCtx();
+    if (argc > 0) {
+        bool isAb = false;
+        napi_is_arraybuffer(env, args[0], &isAb);
+        if (isAb) {
+            void* ptr = nullptr;
+            size_t len = 0;
+            if (napi_get_arraybuffer_info(env, args[0], &ptr, &len) == napi_ok && ptr && len > 0) {
+                ctx->input.assign(static_cast<uint8_t*>(ptr), static_cast<uint8_t*>(ptr) + len);
+            }
+        } else {
+            bool isTa = false;
+            napi_is_typedarray(env, args[0], &isTa);
+            if (isTa) {
+                napi_typedarray_type ttype;
+                size_t len = 0, byteOff = 0;
+                void* ptr = nullptr;
+                napi_value ab = nullptr;
+                if (napi_get_typedarray_info(env, args[0], &ttype, &len, &ptr, &ab, &byteOff) == napi_ok && ptr && len > 0) {
+                    ctx->input.assign(static_cast<uint8_t*>(ptr), static_cast<uint8_t*>(ptr) + len);
+                }
+            }
+        }
+    }
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_decompress_xz", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DecompressXzAsyncCtx*>(data);
+            if (c->input.empty()) {
+                c->ok = false;
+                c->err = "Empty XZ input buffer";
+                return;
+            }
+            c->ok = svbox::DecompressXz(c->input.data(), c->input.size(), c->output, c->err);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DecompressXzAsyncCtx*>(data);
+            if (c->ok) {
+                void* dst = nullptr;
+                napi_value ab = nullptr;
+                napi_create_arraybuffer(env, c->output.size(), &dst, &ab);
+                if (dst && !c->output.empty()) {
+                    std::memcpy(dst, c->output.data(), c->output.size());
+                }
+                napi_resolve_deferred(env, c->deferred, ab);
+            } else {
+                napi_value msg = nullptr;
+                napi_value errObj = nullptr;
+                napi_create_string_utf8(env, c->err.c_str(), NAPI_AUTO_LENGTH, &msg);
+                napi_create_error(env, nullptr, msg, &errObj);
+                napi_reject_deferred(env, c->deferred, errObj);
+            }
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
 napi_value Init(napi_env env, napi_value exports) {
     SchedQos::StartCoreTopologyProbeAsync();
 
@@ -1978,6 +2181,11 @@ napi_value Init(napi_env env, napi_value exports) {
         { "ensureDir", nullptr, EnsureDirNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setGpuMode", nullptr, SetGpuModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setSyscallMode", nullptr, SetSyscallModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setArm32TranslatorMode", nullptr, SetArm32TranslatorModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getArm32TranslatorInfo", nullptr, GetArm32TranslatorInfoNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "installArm32TranslatorAsync", nullptr, InstallArm32TranslatorAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "removeArm32TranslatorAsync", nullptr, RemoveArm32TranslatorAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "decompressXzAsync", nullptr, DecompressXzAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setRefreshRate", nullptr, SetRefreshRateNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setDisplayRefreshRate", nullptr, SetDisplayRefreshRateNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setDisplayVisible", nullptr, SetDisplayVisibleNapi, nullptr, nullptr, nullptr, napi_default, nullptr },

@@ -26,6 +26,8 @@ export interface RuntimeStatus {
   profile: string;
   gpuMode: string;
   syscallMode: string;
+  arm32TranslatorMode?: string;
+  arm32TranslatorActive?: string;
   gpuRenderer: string;
   cpuset: string;
   topology: string;
@@ -127,8 +129,29 @@ export const assembleGmsLayerAsync: (stagingDir: string, outDir: string) => Prom
 export const extractZip64Async: (zipPath: string, outDir: string) => Promise<string>;
 export const extractTarGzAsync: (tarGzPath: string, outDir: string) => Promise<string>;
 export const ensureDir: (path: string) => boolean;
+export interface Arm32TranslatorInfo {
+  installed: boolean;
+  kind: string;       // 'tango' | 'exagear' | 'qemu'
+  name: string;       // 'tango_translator' | 'ubt_a32a64' | 'qemu-arm'
+  version: string;
+  license: string;
+  path: string;
+  sizeBytes: number;
+  sha256Short: string;
+  builtinQemuReady: boolean;
+}
+
 export const setGpuMode: (gpuMode: string) => boolean;
 export const setSyscallMode: (syscallMode: string) => boolean;
+export const setArm32TranslatorMode: (mode: string) => boolean;
+export const getArm32TranslatorInfo: (filesDir: string) => Arm32TranslatorInfo;
+export const installArm32TranslatorAsync: (
+  filesDir: string,
+  srcPath: string,
+  preferredName?: string
+) => Promise<string>;
+export const removeArm32TranslatorAsync: (filesDir: string) => Promise<string>;
+export const decompressXzAsync: (input: ArrayBuffer) => Promise<ArrayBuffer>;
 export const setRefreshRate: (hz: number) => boolean;
 export const setDisplayRefreshRate: (slot: number, hz: number) => boolean;
 export const setPaused: (paused: boolean) => string;

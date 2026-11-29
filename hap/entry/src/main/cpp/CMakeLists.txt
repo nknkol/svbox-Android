@@ -14,6 +14,7 @@ add_subdirectory(
 add_library(entry SHARED
     napi_init.cpp
     android_runtime.cpp
+    xz_tiny.cpp
 )
 
 target_include_directories(entry PRIVATE

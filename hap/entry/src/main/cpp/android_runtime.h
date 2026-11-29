@@ -52,6 +52,26 @@ public:
     std::string GpuMode() const;
     void SetSyscallMode(const std::string& syscallMode);
     std::string SyscallMode() const;
+    void SetArm32TranslatorMode(const std::string& mode);
+    std::string Arm32TranslatorMode() const;
+    std::string ActiveArm32Translator() const;
+
+    struct Arm32TranslatorInfo {
+        bool installed = false;
+        std::string kind = "qemu";      // "tango" | "exagear" | "qemu"
+        std::string name = "qemu-arm";  // "tango_translator" | "ubt_a32a64" | "qemu-arm"
+        std::string version;
+        std::string license;
+        std::string path;
+        int64_t sizeBytes = 0;
+        std::string sha256Short;
+        bool builtinQemuReady = false;
+    };
+    Arm32TranslatorInfo GetArm32TranslatorInfo(const std::string& filesDir) const;
+    std::string InstallArm32TranslatorSync(const std::string& filesDir,
+                                           const std::string& srcPath,
+                                           const std::string& preferredName = "auto") const;
+    std::string RemoveArm32TranslatorSync(const std::string& filesDir) const;
     bool UseGfxstream() const;
     void SetRefreshRate(int32_t hz);
     int32_t RefreshRate() const { return refreshRate_.load(); }
@@ -159,6 +179,8 @@ private:
     std::string activeGpuMode_ = "vulkan";
     std::string syscallMode_ = "adaptive";
     std::string activeSyscallMode_ = "adaptive";
+    std::string arm32TranslatorMode_ = "auto";
+    std::string activeArm32Translator_ = "qemu";
     std::string activeInstanceId_ = "inst_0";
     std::string baseImageId_ = "redroid14";
     std::string dataSubdir_ = "userdata14";

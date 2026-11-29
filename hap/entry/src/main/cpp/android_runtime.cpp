@@ -1474,6 +1474,23 @@ std::string AndroidRuntime::SyscallMode() const {
     return running_.load() ? activeSyscallMode_ : syscallMode_;
 }
 
+void AndroidRuntime::SetArm32TranslatorMode(const std::string& mode) {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (mode == "auto" || mode == "qemu") {
+        arm32TranslatorMode_ = mode;
+    }
+}
+
+std::string AndroidRuntime::Arm32TranslatorMode() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return arm32TranslatorMode_;
+}
+
+std::string AndroidRuntime::ActiveArm32Translator() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return activeArm32Translator_;
+}
+
 bool AndroidRuntime::UseGfxstream() const {
     std::lock_guard<std::mutex> lk(mu_);
     const std::string& m = running_.load() ? activeGpuMode_ : gpuMode_;
@@ -3059,39 +3076,49 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     arm32BinfmtFlags_ = "H0";
     arm32UsesCompat32_ = false;
     {
-        auto isValidAarch64Elf = [](const std::string& p) -> bool {
-            int fd = open(p.c_str(), O_RDONLY);
-            if (fd < 0) return false;
-            unsigned char hdr[20] = {};
-            ssize_t n = read(fd, hdr, sizeof(hdr));
-            close(fd);
-            return n == 20 && hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
-                   hdr[4] == 2 && hdr[5] == 1 && hdr[18] == 0xb7 && hdr[19] == 0x00;
-        };
-        const std::string transDir = sandboxFiles + "/translators";
-        static const char* kCompat32Names[] = { "tango_translator", "ubt_a32a64" };
-        for (const char* name : kCompat32Names) {
-            const std::string staged = transDir + "/" + name;
-            const std::string sharedSrc = shareHostDir_ + "/" + name;
-            if (FileExists(sharedSrc) && isValidAarch64Elf(sharedSrc)) {
-                struct stat stSrc{}, stDst{};
-                bool needCopy = !FileExists(staged) ||
-                                (stat(sharedSrc.c_str(), &stSrc) == 0 &&
-                                 (stat(staged.c_str(), &stDst) != 0 ||
-                                  stSrc.st_size != stDst.st_size ||
-                                  stSrc.st_mtime > stDst.st_mtime));
-                if (needCopy) {
-                    MkdirP(transDir);
-                    if (CopyRegularFile(sharedSrc, staged)) {
-                        chmod(staged.c_str(), 0755);
+        std::string transMode;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            transMode = arm32TranslatorMode_;
+            activeArm32Translator_ = "qemu";
+        }
+        if (transMode != "qemu") {
+            auto isValidAarch64Elf = [](const std::string& p) -> bool {
+                int fd = open(p.c_str(), O_RDONLY);
+                if (fd < 0) return false;
+                unsigned char hdr[20] = {};
+                ssize_t n = read(fd, hdr, sizeof(hdr));
+                close(fd);
+                return n == 20 && hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
+                       hdr[4] == 2 && hdr[5] == 1 && hdr[18] == 0xb7 && hdr[19] == 0x00;
+            };
+            const std::string transDir = sandboxFiles + "/translators";
+            static const char* kCompat32Names[] = { "tango_translator", "ubt_a32a64" };
+            for (const char* name : kCompat32Names) {
+                const std::string staged = transDir + "/" + name;
+                const std::string sharedSrc = shareHostDir_ + "/" + name;
+                if (FileExists(sharedSrc) && isValidAarch64Elf(sharedSrc)) {
+                    struct stat stSrc{}, stDst{};
+                    bool needCopy = !FileExists(staged) ||
+                                    (stat(sharedSrc.c_str(), &stSrc) == 0 &&
+                                     (stat(staged.c_str(), &stDst) != 0 ||
+                                      stSrc.st_size != stDst.st_size ||
+                                      stSrc.st_mtime > stDst.st_mtime));
+                    if (needCopy) {
+                        MkdirP(transDir);
+                        if (CopyRegularFile(sharedSrc, staged)) {
+                            chmod(staged.c_str(), 0755);
+                        }
                     }
                 }
-            }
-            if (FileExists(staged) && isValidAarch64Elf(staged)) {
-                qemuArmPath_ = staged;
-                arm32BinfmtFlags_ = "HPO";
-                arm32UsesCompat32_ = true;
-                break;
+                if (FileExists(staged) && isValidAarch64Elf(staged)) {
+                    qemuArmPath_ = staged;
+                    arm32BinfmtFlags_ = "HPO";
+                    arm32UsesCompat32_ = true;
+                    std::lock_guard<std::mutex> lk(mu_);
+                    activeArm32Translator_ = (std::string(name) == "ubt_a32a64") ? "exagear" : "tango";
+                    break;
+                }
             }
         }
     }
@@ -6519,4 +6546,372 @@ std::string AndroidRuntime::ExtractTarGzSync(const std::string& tarGzPath,
     }
 
     return "OK:" + std::to_string(filesExtracted) + ":mat=" + std::to_string(matOk);
+}
+
+namespace {
+
+// Minimal self-contained SHA-256 (FIPS 180-4) for translator fingerprint display
+static std::string Sha256HexShort(const uint8_t* data, size_t len, size_t hexChars = 12) {
+    static constexpr uint32_t kK[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+    };
+    uint32_t h[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u
+    };
+    auto rotr = [](uint32_t x, uint32_t n) -> uint32_t { return (x >> n) | (x << (32u - n)); };
+    auto compress = [&](const uint8_t blk[64]) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = (static_cast<uint32_t>(blk[i * 4]) << 24) |
+                   (static_cast<uint32_t>(blk[i * 4 + 1]) << 16) |
+                   (static_cast<uint32_t>(blk[i * 4 + 2]) << 8) |
+                   static_cast<uint32_t>(blk[i * 4 + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t t1 = hh + S1 + ch + kK[i] + w[i];
+            uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
+        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    };
+
+    size_t off = 0;
+    while (off + 64 <= len) {
+        compress(data + off);
+        off += 64;
+    }
+    uint8_t tail[128] = {};
+    size_t rem = len - off;
+    if (rem > 0) std::memcpy(tail, data + off, rem);
+    tail[rem] = 0x80u;
+    size_t padBlocks = (rem < 56) ? 1 : 2;
+    uint64_t bits = static_cast<uint64_t>(len) * 8ull;
+    for (int i = 0; i < 8; ++i) {
+        tail[padBlocks * 64 - 1 - i] = static_cast<uint8_t>((bits >> (i * 8)) & 0xFFu);
+    }
+    for (size_t b = 0; b < padBlocks; ++b) {
+        compress(tail + b * 64);
+    }
+
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (int i = 0; i < 8; ++i) {
+        for (int s = 28; s >= 0; s -= 4) {
+            out.push_back(kHex[(h[i] >> s) & 0xFu]);
+        }
+    }
+    if (hexChars < out.size()) out.resize(hexChars);
+    return out;
+}
+
+static bool IsValidAarch64ElfFile(const std::string& p, int64_t* outSize = nullptr) {
+    struct stat st = {};
+    if (stat(p.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 65536 || st.st_size > 64 * 1024 * 1024) {
+        return false;
+    }
+    int fd = open(p.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    unsigned char hdr[20] = {};
+    ssize_t n = read(fd, hdr, sizeof(hdr));
+    close(fd);
+    if (n != 20) return false;
+    bool ok = (hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
+               hdr[4] == 2 && hdr[5] == 1 && hdr[18] == 0xb7 && hdr[19] == 0x00);
+    if (ok && outSize) *outSize = static_cast<int64_t>(st.st_size);
+    return ok;
+}
+
+static bool ReadSmallBinaryFile(const std::string& p, std::vector<uint8_t>& out, size_t maxBytes = 16u * 1024u * 1024u) {
+    int fd = open(p.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || st.st_size <= 0 || static_cast<size_t>(st.st_size) > maxBytes) {
+        close(fd);
+        return false;
+    }
+    out.resize(static_cast<size_t>(st.st_size));
+    size_t got = 0;
+    while (got < out.size()) {
+        ssize_t r = read(fd, out.data() + got, out.size() - got);
+        if (r <= 0) {
+            close(fd);
+            return false;
+        }
+        got += static_cast<size_t>(r);
+    }
+    close(fd);
+    return true;
+}
+
+static bool ContainsSubstrBytes(const std::vector<uint8_t>& buf, const char* needle) {
+    size_t nlen = std::strlen(needle);
+    if (nlen == 0 || buf.size() < nlen) return false;
+    const uint8_t* p = buf.data();
+    const uint8_t* end = p + buf.size() - nlen + 1;
+    while (p < end) {
+        const void* found = std::memchr(p, static_cast<unsigned char>(needle[0]), static_cast<size_t>(end - p));
+        if (!found) return false;
+        const uint8_t* fp = static_cast<const uint8_t*>(found);
+        if (std::memcmp(fp, needle, nlen) == 0) return true;
+        p = fp + 1;
+    }
+    return false;
+}
+
+static void ParseTranslatorMetadata(const std::vector<uint8_t>& buf,
+                                    std::string& versionOut,
+                                    std::string& licenseOut) {
+    versionOut.clear();
+    licenseOut.clear();
+    // Look for "v2.x.y" version marker in Tango ELF
+    for (size_t i = 0; i + 6 < buf.size(); ++i) {
+        if (buf[i] == 'v' && (buf[i + 1] == '1' || buf[i + 1] == '2' || buf[i + 1] == '3') &&
+            buf[i + 2] == '.' && buf[i + 3] >= '0' && buf[i + 3] <= '9') {
+            size_t j = i + 3;
+            int dots = 1;
+            while (j < buf.size() && j - i < 20) {
+                uint8_t c = buf[j];
+                if (c >= '0' && c <= '9') { ++j; continue; }
+                if (c == '.' && dots < 2) { ++dots; ++j; continue; }
+                break;
+            }
+            if (dots == 2 && j - i >= 6 && (i == 0 || buf[i - 1] == 0 || buf[i - 1] == ' ' || buf[i - 1] == '-')) {
+                versionOut.assign(reinterpret_cast<const char*>(buf.data() + i), j - i);
+                break;
+            }
+        }
+    }
+    // Look for "Licensed to ..."
+    const char* licKey = "Licensed to ";
+    size_t klen = std::strlen(licKey);
+    for (size_t i = 0; i + klen < buf.size(); ++i) {
+        if (buf[i] == 'L' && std::memcmp(buf.data() + i, licKey, klen) == 0) {
+            size_t j = i + klen;
+            while (j < buf.size() && j - i < 64 && buf[j] >= 0x20 && buf[j] < 0x7f) ++j;
+            if (j > i + klen) {
+                licenseOut.assign(reinterpret_cast<const char*>(buf.data() + i + klen), j - (i + klen));
+                break;
+            }
+        }
+    }
+}
+
+static std::string FindTranslatorInDir(const std::string& dir) {
+    DIR* d = opendir(dir.c_str());
+    if (!d) return "";
+    std::vector<std::string> subdirs;
+    std::string found;
+    while (struct dirent* ent = readdir(d)) {
+        if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+        std::string full = dir + "/" + ent->d_name;
+        struct stat st = {};
+        if (lstat(full.c_str(), &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            subdirs.push_back(full);
+        } else if (S_ISREG(st.st_mode)) {
+            std::string nm(ent->d_name);
+            if ((nm == "tango_translator" || nm == "ubt_a32a64") && IsValidAarch64ElfFile(full)) {
+                found = full;
+                break;
+            }
+        }
+    }
+    closedir(d);
+    if (!found.empty()) return found;
+    for (const auto& sd : subdirs) {
+        found = FindTranslatorInDir(sd);
+        if (!found.empty()) return found;
+    }
+    return "";
+}
+
+} // namespace
+
+AndroidRuntime::Arm32TranslatorInfo AndroidRuntime::GetArm32TranslatorInfo(const std::string& filesDir) const {
+    Arm32TranslatorInfo info;
+    const std::string hnpQemu = "/data/app/svbox.org/svbox_0.1.0/bin/qemu-arm";
+    info.builtinQemuReady = FileExists(hnpQemu);
+
+    const std::string transDir = filesDir.empty() ? "" : (filesDir + "/translators");
+    const std::string sharedDir = shareHostDir_.empty()
+        ? "/storage/Users/currentUser/Download/svbox-share"
+        : shareHostDir_;
+    static const char* kNames[] = { "tango_translator", "ubt_a32a64" };
+
+    std::string chosenPath;
+    std::string chosenName;
+    int64_t chosenSize = 0;
+
+    for (const char* name : kNames) {
+        if (!transDir.empty()) {
+            std::string p = transDir + "/" + name;
+            if (IsValidAarch64ElfFile(p, &chosenSize)) {
+                chosenPath = p;
+                chosenName = name;
+                break;
+            }
+        }
+    }
+    if (chosenPath.empty()) {
+        for (const char* name : kNames) {
+            std::string p = sharedDir + "/" + name;
+            if (IsValidAarch64ElfFile(p, &chosenSize)) {
+                chosenPath = p;
+                chosenName = name;
+                break;
+            }
+        }
+    }
+
+    if (!chosenPath.empty()) {
+        info.installed = true;
+        info.name = chosenName;
+        info.kind = (chosenName == "ubt_a32a64") ? "exagear" : "tango";
+        info.path = chosenPath;
+        info.sizeBytes = chosenSize;
+        std::vector<uint8_t> bytes;
+        if (ReadSmallBinaryFile(chosenPath, bytes)) {
+            info.sha256Short = Sha256HexShort(bytes.data(), bytes.size(), 12);
+            ParseTranslatorMetadata(bytes, info.version, info.license);
+        }
+    } else {
+        info.installed = false;
+        info.kind = "qemu";
+        info.name = "qemu-arm";
+        if (info.builtinQemuReady) {
+            struct stat st = {};
+            if (stat(hnpQemu.c_str(), &st) == 0) {
+                info.sizeBytes = static_cast<int64_t>(st.st_size);
+            }
+            info.path = hnpQemu;
+        }
+    }
+    return info;
+}
+
+std::string AndroidRuntime::InstallArm32TranslatorSync(const std::string& filesDir,
+                                                       const std::string& srcPath,
+                                                       const std::string& preferredName) const {
+    if (filesDir.empty() || srcPath.empty() ||
+        filesDir.find("..") != std::string::npos ||
+        srcPath.find("..") != std::string::npos) {
+        return "ERR:无效的文件路径参数";
+    }
+    if (!FileExists(srcPath)) {
+        return "ERR:源文件不存在";
+    }
+
+    std::string candidatePath = srcPath;
+    std::string tempExtractDir;
+    // If the user selected a ZIP archive (e.g. Tango.zip), extract and search inside
+    {
+        int fd = open(srcPath.c_str(), O_RDONLY);
+        unsigned char magic[4] = {};
+        if (fd >= 0) {
+            ssize_t n = read(fd, magic, 4);
+            close(fd);
+            if (n == 4 && magic[0] == 'P' && magic[1] == 'K' && magic[2] == 3 && magic[3] == 4) {
+                tempExtractDir = filesDir + "/translators/.zip_stage_" + std::to_string(getpid());
+                RemoveDirRecursive(tempExtractDir);
+                MkdirP(tempExtractDir);
+                std::string zr = ExtractZip64Sync(srcPath, tempExtractDir);
+                if (zr.rfind("OK:", 0) != 0) {
+                    RemoveDirRecursive(tempExtractDir);
+                    return "ERR:解压 ZIP 失败（" + zr + "）";
+                }
+                candidatePath = FindTranslatorInDir(tempExtractDir);
+                if (candidatePath.empty()) {
+                    RemoveDirRecursive(tempExtractDir);
+                    return "ERR:压缩包中未找到有效的 AArch64 tango_translator 或 ubt_a32a64 二进制";
+                }
+            }
+        }
+    }
+
+    struct CleanupGuard {
+        std::string dir;
+        ~CleanupGuard() {
+            if (!dir.empty()) RemoveDirRecursive(dir);
+        }
+    } guard{tempExtractDir};
+
+    int64_t sz = 0;
+    if (!IsValidAarch64ElfFile(candidatePath, &sz)) {
+        return "ERR:不是有效的 AArch64 ELF64 可执行文件（需导入 tango_translator 或 ubt_a32a64）";
+    }
+    std::vector<uint8_t> bytes;
+    if (!ReadSmallBinaryFile(candidatePath, bytes)) {
+        return "ERR:读取翻译器二进制失败";
+    }
+
+    // Decide canonical target filename
+    std::string targetName;
+    if (preferredName == "tango_translator" || preferredName == "ubt_a32a64") {
+        targetName = preferredName;
+    } else if (ContainsSubstrBytes(bytes, "/dev/tango32") || ContainsSubstrBytes(bytes, "tango_translator")) {
+        targetName = "tango_translator";
+    } else if (candidatePath.find("ubt_a32a64") != std::string::npos ||
+               ContainsSubstrBytes(bytes, "ubt_a32a64") || ContainsSubstrBytes(bytes, "exagear")) {
+        targetName = "ubt_a32a64";
+    } else {
+        targetName = "tango_translator";
+    }
+
+    const std::string transDir = filesDir + "/translators";
+    MkdirP(transDir);
+    const std::string otherName = (targetName == "tango_translator") ? "ubt_a32a64" : "tango_translator";
+    unlink((transDir + "/" + otherName).c_str());
+
+    const std::string dstPath = transDir + "/" + targetName;
+    const std::string tmpDst = dstPath + ".new";
+    if (!CopyRegularFile(candidatePath, tmpDst)) {
+        unlink(tmpDst.c_str());
+        return "ERR:写入应用私有目录失败";
+    }
+    chmod(tmpDst.c_str(), 0755);
+    if (rename(tmpDst.c_str(), dstPath.c_str()) != 0) {
+        unlink(tmpDst.c_str());
+        return "ERR:替换翻译器文件失败";
+    }
+
+    std::string ver, lic;
+    ParseTranslatorMetadata(bytes, ver, lic);
+    const std::string kind = (targetName == "ubt_a32a64") ? "exagear" : "tango";
+    return "OK:" + kind + ":" + ver;
+}
+
+std::string AndroidRuntime::RemoveArm32TranslatorSync(const std::string& filesDir) const {
+    const std::string transDir = filesDir.empty() ? "" : (filesDir + "/translators");
+    const std::string sharedDir = shareHostDir_.empty()
+        ? "/storage/Users/currentUser/Download/svbox-share"
+        : shareHostDir_;
+    static const char* kNames[] = { "tango_translator", "ubt_a32a64" };
+    for (const char* name : kNames) {
+        if (!transDir.empty()) {
+            unlink((transDir + "/" + name).c_str());
+        }
+        unlink((sharedDir + "/" + name).c_str());
+    }
+    return "OK";
 }
