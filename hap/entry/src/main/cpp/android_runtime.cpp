@@ -2160,7 +2160,7 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
     }
     if (has32Bit_ && !qemuArmPath_.empty()) {
         args.push_back("--binfmt");
-        args.push_back("arm:" + qemuArmPath_ + ":H0");
+        args.push_back("arm:" + qemuArmPath_ + ":" + arm32BinfmtFlags_);
     }
     if (!cpuset.empty()) {
         args.push_back("--cpuset");
@@ -2294,6 +2294,10 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         vdevsAndEnv.push_back("--vdev");
         vdevsAndEnv.push_back("/dev/input/event" + std::to_string(9 + i) + ":" +
                               sockDir + "/input_touch_" + std::to_string(i) + ".sock:chr");
+    }
+    if (has32Bit_ && arm32UsesCompat32_) {
+        vdevsAndEnv.push_back("--vdev");
+        vdevsAndEnv.push_back("/dev/tango32::compat32");
     }
     if (!netSockPath_.empty()) {
         vdevsAndEnv.push_back("--net-sock");
@@ -3052,6 +3056,45 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     shareHostDir_ = "/storage/Users/currentUser/Download/svbox-share";
     svboxPath_ = resolvedSvbox;
     qemuArmPath_ = resolvedQemuArm;
+    arm32BinfmtFlags_ = "H0";
+    arm32UsesCompat32_ = false;
+    {
+        auto isValidAarch64Elf = [](const std::string& p) -> bool {
+            int fd = open(p.c_str(), O_RDONLY);
+            if (fd < 0) return false;
+            unsigned char hdr[20] = {};
+            ssize_t n = read(fd, hdr, sizeof(hdr));
+            close(fd);
+            return n == 20 && hdr[0] == 0x7f && hdr[1] == 'E' && hdr[2] == 'L' && hdr[3] == 'F' &&
+                   hdr[4] == 2 && hdr[5] == 1 && hdr[18] == 0xb7 && hdr[19] == 0x00;
+        };
+        const std::string transDir = sandboxFiles + "/translators";
+        static const char* kCompat32Names[] = { "tango_translator", "ubt_a32a64" };
+        for (const char* name : kCompat32Names) {
+            const std::string staged = transDir + "/" + name;
+            const std::string sharedSrc = shareHostDir_ + "/" + name;
+            if (FileExists(sharedSrc) && isValidAarch64Elf(sharedSrc)) {
+                struct stat stSrc{}, stDst{};
+                bool needCopy = !FileExists(staged) ||
+                                (stat(sharedSrc.c_str(), &stSrc) == 0 &&
+                                 (stat(staged.c_str(), &stDst) != 0 ||
+                                  stSrc.st_size != stDst.st_size ||
+                                  stSrc.st_mtime > stDst.st_mtime));
+                if (needCopy) {
+                    MkdirP(transDir);
+                    if (CopyRegularFile(sharedSrc, staged)) {
+                        chmod(staged.c_str(), 0755);
+                    }
+                }
+            }
+            if (FileExists(staged) && isValidAarch64Elf(staged)) {
+                qemuArmPath_ = staged;
+                arm32BinfmtFlags_ = "HPO";
+                arm32UsesCompat32_ = true;
+                break;
+            }
+        }
+    }
     audioHalPath_ = FileExists(audioHal) ? audioHal : "";
     audioHal32Path_ = FileExists(audioHal32) ? audioHal32 : "";
     audioSvcPath_ = FileExists(audioSvc) ? audioSvc : "";
@@ -5050,9 +5093,10 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         zygotePid_.store(zygPid);
         if (has32Bit_ && z32fd >= 0 && u32fd >= 0) {
             std::vector<std::string> zyg32Cmd;
-            if (syscallModeSnap == "adaptive") {
-                zyg32Cmd.push_back("--no-inline-patch");
-            }
+            // Let svbox choose inline-patching automatically: qemu-arm stays
+            // inline-patched for fast syscall dispatch, while compat32
+            // translators (which rely on exact svc PCs for signal restart
+            // tables) automatically opt into seccomp-backstop in Layer 1.
             zyg32Cmd.insert(zyg32Cmd.end(), {
                 "-e", "ANDROID_SOCKET_zygote_secondary=" + std::to_string(z32fd),
                 "-e", "ANDROID_SOCKET_usap_pool_secondary=" + std::to_string(u32fd),
@@ -5062,7 +5106,8 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             });
             pid_t zyg32Pid = runSvbox("zygote32", zyg32Cmd, true, { z32fd, u32fd });
             zygote32Pid_.store(zyg32Pid);
-            logLine("Spawned zygote32 (pid=" + std::to_string(zyg32Pid) + ") via qemu-arm");
+            logLine("Spawned zygote32 (pid=" + std::to_string(zyg32Pid) + ") via " +
+                    qemuArmPath_ + " (" + arm32BinfmtFlags_ + ")");
         }
         SetStatus("Booting Full Android 14 (" + std::to_string(width) + "x" + std::to_string(height) +
                   "@" + std::to_string(targetHz) + "Hz · Zygote64 -> system_server -> Launcher3)...");

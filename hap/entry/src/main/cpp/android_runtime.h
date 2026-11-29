@@ -209,6 +209,8 @@ private:
     std::string shareHostDir_;
     std::string svboxPath_;
     std::string qemuArmPath_;
+    std::string arm32BinfmtFlags_ = "H0";
+    bool arm32UsesCompat32_ = false;
     std::string netSockPath_;
     std::string procCmdline_;
     std::string audioHalPath_;
