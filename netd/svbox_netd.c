@@ -46,6 +46,7 @@
 #define NODE_SUSPEND_CTRL_INT   0x100aull
 #define NODE_VOLD               0x100bull
 #define NODE_STATSD             0x100cull
+#define NODE_MDNS               0x100dull
 
 /* Android 14 IVold transaction codes (verified from framework.jar classes3.dex) */
 #define VOLD_TX_SET_LISTENER               1u
@@ -1132,13 +1133,14 @@ static void handle_transaction(const struct sv_binder_transaction_data *tr)
         else if (node == NODE_SUSPEND_CTRL_INT) p_str16(&reply, "android.system.suspend.internal.ISuspendControlServiceInternal");
         else if (node == NODE_VOLD) p_str16(&reply, "android.os.IVold");
         else if (node == NODE_STATSD) p_str16(&reply, "android.os.IStatsd");
+        else if (node == NODE_MDNS) p_str16(&reply, "android.net.mdns.aidl.IMDns");
         else p_str16(&reply, "android.net.INetd");
     } else if (code == GET_INTERFACE_VERSION) {
         p_i32(&reply, 0);
         p_i32(&reply, node == NODE_DNSRESOLVER ? 9 :
                       ((node == NODE_OEMNETD || node == NODE_SYSTEM_SUSPEND || node == NODE_WAKELOCK ||
                         node == NODE_SUSPEND_CTRL || node == NODE_SUSPEND_CTRL_INT || node == NODE_VOLD ||
-                        node == NODE_STATSD) ? 1 : 12));
+                        node == NODE_STATSD || node == NODE_MDNS) ? 1 : 12));
     } else if (code == GET_INTERFACE_HASH) {
         p_i32(&reply, 0);
         if (node == NODE_DNSRESOLVER)
@@ -1154,7 +1156,8 @@ static void handle_transaction(const struct sv_binder_transaction_data *tr)
         if (code == 1u) { /* acquireWakeLock */
             p_binder_stab(&reply, NODE_WAKELOCK, NODE_WAKELOCK, 0x3f);
         }
-    } else if (node == NODE_WAKELOCK || node == NODE_SUSPEND_CTRL || node == NODE_SUSPEND_CTRL_INT || node == NODE_STATSD) {
+    } else if (node == NODE_WAKELOCK || node == NODE_SUSPEND_CTRL || node == NODE_SUSPEND_CTRL_INT ||
+               node == NODE_STATSD || node == NODE_MDNS) {
         p_i32(&reply, 0);
         p_i32(&reply, 0);
     } else if (node == NODE_AUDIO_POLICY || node == NODE_AUDIO_FLINGER || node == NODE_MEDIA_METRICS) {
@@ -1841,6 +1844,8 @@ int main(int argc, char **argv)
                 g_data_dir[0] ? g_data_dir : "<none>");
     if (add_service("stats", NODE_STATSD) == 0)
         fprintf(stderr, "[svbox-netd] registered 'stats' (stub)\n");
+    if (add_service("mdns", NODE_MDNS) == 0)
+        fprintf(stderr, "[svbox-netd] registered 'mdns' (stub)\n");
     if (register_audio_stubs) {
         add_service("media.audio_policy", NODE_AUDIO_POLICY);
         add_service("media.audio_flinger", NODE_AUDIO_FLINGER);

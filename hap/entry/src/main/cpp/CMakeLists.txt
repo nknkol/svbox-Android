@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.5.0)
-project(SvboxAndroid)
+project(SvboxAndroid LANGUAGES C CXX ASM)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,6 +14,8 @@ add_subdirectory(
 add_library(entry SHARED
     napi_init.cpp
     android_runtime.cpp
+    userspace_exec.cpp
+    userspace_exec_tramp.S
     xz_tiny.cpp
 )
 
