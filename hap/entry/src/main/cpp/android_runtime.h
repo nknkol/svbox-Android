@@ -43,7 +43,8 @@ public:
                            const std::string& model,
                            int32_t adbPort,
                            bool enableGms = false,
-                           const std::string& gmsMode = "");
+                           const std::string& gmsMode = "",
+                           const std::string& baseImageId = "");
     std::string ActiveInstanceId() const;
     std::string DataSubdir() const;
     std::string ShareHostDir() const;
@@ -79,6 +80,10 @@ public:
                                       const std::string& inTarPath) const;
     std::string AssembleGmsLayerSync(const std::string& stagingDir,
                                      const std::string& outDir) const;
+    std::string ExtractZip64Sync(const std::string& zipPath,
+                                 const std::string& outDir) const;
+    std::string ExtractTarGzSync(const std::string& tarGzPath,
+                                 const std::string& outDir) const;
     bool DumpProcs(const std::string& outPath);
 
     // Multi-window / WM Agent RPC & slot management
@@ -155,6 +160,7 @@ private:
     std::string syscallMode_ = "adaptive";
     std::string activeSyscallMode_ = "adaptive";
     std::string activeInstanceId_ = "inst_0";
+    std::string baseImageId_ = "redroid14";
     std::string dataSubdir_ = "userdata14";
     std::string deviceBrand_;
     std::string deviceModel_;
@@ -202,6 +208,7 @@ private:
     std::string microgLayerDir_;
     std::string shareHostDir_;
     std::string svboxPath_;
+    std::string qemuArmPath_;
     std::string netSockPath_;
     std::string procCmdline_;
     std::string audioHalPath_;
@@ -209,12 +216,15 @@ private:
     std::string cameraSvcPath_;
     std::string sensorsSvcPath_;
     std::string gpuGuestDir_;
+    std::string gpuGuest32Dir_;
+    bool has32Bit_ = false;
     std::string androidDir_;
     std::string rootfs_;
 
     std::atomic<bool> wmAgentReady_{false};
     std::atomic<pid_t> bootanimPid_{-1};
     std::atomic<pid_t> zygotePid_{-1};
+    std::atomic<pid_t> zygote32Pid_{-1};
     int reaperWriteFd_ = -1;
     pid_t reaperPid_ = -1;
     std::string pgidFilePath_;

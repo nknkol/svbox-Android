@@ -572,7 +572,7 @@ struct Index {
           native.setInstanceConfig(
             primary.id, primary.dataSubdir, primary.dpi, primary.enableAudio,
             primary.enableRoot, primary.deviceBrand, primary.deviceModel, primary.adbPort,
-            primary.enableGms, primary.gmsMode
+            primary.enableGms, primary.gmsMode, primary.baseImageId
           );
           native.setResourceConfig(
             primary.profile, '', primary.memLimitMb, primary.diskLimitGb, primary.cpuCores
@@ -673,7 +673,8 @@ struct Index {
         inst.deviceModel,
         inst.adbPort,
         inst.enableGms,
-        inst.gmsMode
+        inst.gmsMode,
+        inst.baseImageId
       );
       native.setResourceConfig(inst.profile, '', inst.memLimitMb, inst.diskLimitGb, inst.cpuCores);
       native.setGpuMode(inst.gpuMode);

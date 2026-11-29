@@ -780,7 +780,9 @@ int svbox_gfx_init(int32_t width, int32_t height, int mode, const char* sockPath
     if (width <= 0 || height <= 0 || !sockPath || !sockPath[0]) {
         return -1;
     }
-    svbox_gfx_stop();
+    if (State().initialized.load(std::memory_order_acquire)) {
+        svbox_gfx_stop();
+    }
 
     HostState& st = State();
     std::lock_guard<std::mutex> lk(st.mu);

@@ -96,7 +96,8 @@ export const setInstanceConfig: (
   model: string,
   adbPort: number,
   enableGms?: boolean,
-  gmsMode?: string
+  gmsMode?: string,
+  baseImageId?: string
 ) => boolean;
 export const getActiveInstanceId: () => string;
 export const getInstanceDiskMb: (filesDir: string, dataSubdir: string) => number;
@@ -123,6 +124,8 @@ export const importGsfIdentityAsync: (filesDir: string, dataSubdir: string, inTa
 export const getPathSizeMbAsync: (targetPath: string) => Promise<number>;
 export const deleteManagedPathAsync: (targetPath: string) => Promise<boolean>;
 export const assembleGmsLayerAsync: (stagingDir: string, outDir: string) => Promise<string>;
+export const extractZip64Async: (zipPath: string, outDir: string) => Promise<string>;
+export const extractTarGzAsync: (tarGzPath: string, outDir: string) => Promise<string>;
 export const ensureDir: (path: string) => boolean;
 export const setGpuMode: (gpuMode: string) => boolean;
 export const setSyscallMode: (syscallMode: string) => boolean;

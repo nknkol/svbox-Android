@@ -35,6 +35,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <unordered_set>
+#include <zlib.h>
 
 #undef LOG_TAG
 #define LOG_TAG "SvboxRuntime"
@@ -2138,6 +2139,14 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         args.push_back("--proc-cmdline");
         args.push_back(procCmdline_);
     }
+    if (FileExists(androidDir_ + "/hap_logs/enable_fault_log")) {
+        args.push_back("--fault-log");
+        args.push_back(androidDir_ + "/hap_logs/fault.log");
+    }
+    if (has32Bit_ && !qemuArmPath_.empty()) {
+        args.push_back("--binfmt");
+        args.push_back("arm:" + qemuArmPath_ + ":H0");
+    }
     if (!cpuset.empty()) {
         args.push_back("--cpuset");
         args.push_back(cpuset);
@@ -2647,7 +2656,9 @@ int32_t AndroidRuntime::ReapOrphans(const std::string& sandboxFilesDir) {
             "svbox-cameraserver",
             "svbox-sensors-service",
             "/bin/svbox",
+            "qemu-arm",
             "app_process64",
+            "app_process32",
             "surfaceflinger",
             "servicemanager",
             "hwservicemanager",
@@ -2655,6 +2666,8 @@ int32_t AndroidRuntime::ReapOrphans(const std::string& sandboxFilesDir) {
             "bootanimation",
             "system_server",
             "zygote64",
+            "zygote32",
+            "zygote_secondary",
             "webview_zygote",
             "keystore2",
             "netd",
@@ -2731,6 +2744,7 @@ void AndroidRuntime::FastKillForExit() {
     wmAgentReady_.store(false);
     bootanimPid_.store(-1);
     zygotePid_.store(-1);
+    zygote32Pid_.store(-1);
     visibleDisplayMask_.store(0);
     GfxstreamBridge::Instance().SetVisible(false);
 
@@ -2802,10 +2816,16 @@ void AndroidRuntime::SetInstanceConfig(const std::string& instanceId,
                                        const std::string& model,
                                        int32_t adbPort,
                                        bool enableGms,
-                                       const std::string& gmsMode) {
+                                       const std::string& gmsMode,
+                                       const std::string& baseImageId) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!instanceId.empty()) {
         activeInstanceId_ = instanceId;
+    }
+    if (baseImageId == "redroid14" || baseImageId == "redroid14_3264" || baseImageId == "aosp14_play") {
+        baseImageId_ = baseImageId;
+    } else if (!baseImageId.empty()) {
+        baseImageId_ = "redroid14";
     }
     std::string cleanSubdir = dataSubdir;
     while (!cleanSubdir.empty() && cleanSubdir.front() == '/') cleanSubdir.erase(cleanSubdir.begin());
@@ -2925,6 +2945,18 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
         FileExists(hnpGpuGuest + "/egl/libEGL_emulation.so")
             ? hnpGpuGuest
             : (FileExists(devGpuGuest + "/egl/libEGL_emulation.so") ? devGpuGuest : "");
+    const std::string hnpGpuGuest32 = "/data/app/svbox.org/svbox_0.1.0/gpu_guest/lib";
+    const std::string devGpuGuest32 = androidDir + "/gpu/build_guest32/out/lib";
+    const std::string gpuGuest32Dir =
+        FileExists(hnpGpuGuest32 + "/egl/libEGL_emulation.so")
+            ? hnpGpuGuest32
+            : (FileExists(devGpuGuest32 + "/egl/libEGL_emulation.so") ? devGpuGuest32 : "");
+    const std::string resolvedQemuArm =
+        FileExists(hnpBin + "/qemu-arm")
+            ? (hnpBin + "/qemu-arm")
+            : (FileExists(androidDir + "/third_party_build/qemu-arm-static")
+                   ? (androidDir + "/third_party_build/qemu-arm-static")
+                   : "");
     const std::string rootfsTar = androidDir + "/rootfs14.tar";
     std::string sandboxFiles = sandboxTempDir;
     if (sandboxFiles.size() >= 5 && sandboxFiles.compare(sandboxFiles.size() - 5, 5, "/temp") == 0) {
@@ -2932,18 +2964,54 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     } else {
         sandboxFiles = "/data/storage/el2/base/haps/entry/files";
     }
+    std::string chosenBaseImage;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        chosenBaseImage = baseImageId_.empty() ? "redroid14" : baseImageId_;
+    }
+    const std::string imgRedroid64 = sandboxFiles + "/images/redroid14/rootfs";
+    const std::string imgRedroid3264 = sandboxFiles + "/images/redroid14_3264/rootfs";
+    const std::string extRedroid3264 = androidDir + "/rootfs14_3264";
+    const std::string imgAospPlay = sandboxFiles + "/images/aosp14_play/rootfs";
     const std::string sandboxRootfs = sandboxFiles + "/rootfs14";
     const std::string externalRootfs = androidDir + "/rootfs14";
-    const bool useSandboxTar = FileExists(sandboxRootfs + "/.imported_a14_v1") || FileExists(rootfsTar);
-    const std::string rootfs = useSandboxTar ? sandboxRootfs : externalRootfs;
 
-    OH_LOG_INFO(LOG_APP, "AndroidRuntime::Start temp=%{public}s svbox=%{public}s rootfs=%{public}s mode=%{public}s %dx%d",
-                sandboxTempDir.c_str(), resolvedSvbox.c_str(), rootfs.c_str(), mode.c_str(), width, height);
+    auto hasRootfs = [](const std::string& dir) -> bool {
+        return FileExists(dir + "/system/bin/surfaceflinger") || FileExists(dir + "/system/build.prop");
+    };
+
+    bool useSandboxTar = false;
+    std::string rootfs;
+    if (chosenBaseImage == "redroid14_3264") {
+        if (hasRootfs(imgRedroid3264)) {
+            rootfs = imgRedroid3264;
+        } else if (hasRootfs(extRedroid3264)) {
+            rootfs = extRedroid3264;
+        } else {
+            return "未找到 Redroid 14 (32/64位) 镜像，请先在镜像管理中下载安装";
+        }
+    } else if (chosenBaseImage == "aosp14_play" && hasRootfs(imgAospPlay)) {
+        rootfs = imgAospPlay;
+    } else {
+        if (hasRootfs(imgRedroid64)) {
+            rootfs = imgRedroid64;
+        } else if (FileExists(sandboxRootfs + "/.imported_a14_v1") || FileExists(rootfsTar)) {
+            useSandboxTar = true;
+            rootfs = sandboxRootfs;
+        } else if (hasRootfs(externalRootfs)) {
+            rootfs = externalRootfs;
+        } else {
+            return "未找到 Android 14 系统镜像，请先下载 Redroid 14 镜像";
+        }
+    }
+
+    OH_LOG_INFO(LOG_APP, "AndroidRuntime::Start temp=%{public}s svbox=%{public}s img=%{public}s rootfs=%{public}s mode=%{public}s %dx%d",
+                sandboxTempDir.c_str(), resolvedSvbox.c_str(), chosenBaseImage.c_str(), rootfs.c_str(), mode.c_str(), width, height);
     if (!FileExists(resolvedSvbox)) return "Missing svbox binary: " + resolvedSvbox;
     if (!FileExists(binderd)) return "Missing svbox-binderd: " + binderd;
     if (!FileExists(propd)) return "Missing svbox-propd: " + propd;
-    if (!useSandboxTar && !FileExists(externalRootfs + "/system/bin/surfaceflinger")) {
-        return "Missing Android 14 rootfs14 or rootfs14.tar at: " + androidDir;
+    if (!useSandboxTar && !hasRootfs(rootfs)) {
+        return "Missing Android 14 rootfs at: " + rootfs;
     }
 
     sandboxFiles_ = sandboxFiles;
@@ -2958,13 +3026,18 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     injectLayer_ = runBase_ + "/inject_layer";
     shareHostDir_ = "/storage/Users/currentUser/Download/svbox-share";
     svboxPath_ = resolvedSvbox;
+    qemuArmPath_ = resolvedQemuArm;
     audioHalPath_ = FileExists(audioHal) ? audioHal : "";
     audioSvcPath_ = FileExists(audioSvc) ? audioSvc : "";
     cameraSvcPath_ = FileExists(cameraSvc) ? cameraSvc : "";
     sensorsSvcPath_ = FileExists(sensorsSvc) ? sensorsSvc : "";
     gpuGuestDir_ = gpuGuestDir;
+    gpuGuest32Dir_ = gpuGuest32Dir;
     androidDir_ = androidDir;
     rootfs_ = rootfs;
+    has32Bit_ = (!useSandboxTar && FileExists(rootfs + "/system/bin/app_process32") && !qemuArmPath_.empty());
+    OH_LOG_INFO(LOG_APP, "AndroidRuntime::Start 32-bit support=%{public}d qemu=%{public}s gpu32=%{public}s",
+                has32Bit_ ? 1 : 0, qemuArmPath_.c_str(), gpuGuest32Dir_.c_str());
     gmsLayerDir_.clear();
     if (FileExists(sandboxFiles + "/gms_layer14/system/priv-app/GmsCore/GmsCore.apk")) {
         gmsLayerDir_ = sandboxFiles + "/gms_layer14";
@@ -3000,6 +3073,7 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
 
     paused_.store(false);
     zygotePid_.store(-1);
+    zygote32Pid_.store(-1);
     running_.store(true);
     SetStatus("Booting Android 14 (" + mode + " · " + chosenGpu + " · " +
               std::to_string(width) + "x" + std::to_string(height) + "@" +
@@ -3696,7 +3770,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "/data/media/0/Android/data", "/data/media/0/Android/obb",
         "/data/user/0", "/data/user_de/0", "/data/app", "/data/app-private",
         "/data/app-ephemeral", "/data/app-asec", "/data/app-lib", "/data/app-staging",
-        "/data/data", "/data/dalvik-cache/arm64", "/data/dalvik-cache/profiles",
+        "/data/data", "/data/dalvik-cache/arm64", "/data/dalvik-cache/arm", "/data/dalvik-cache/profiles",
         "/data/resource-cache", "/data/anr", "/data/tombstones", "/data/local/tmp",
         "/data/property", "/data/apex/active", "/data/rollback", "/data/server_configurable_flags",
         "/data/backup", "/data/cache", "/data/incremental", "/data/ota", "/data/preloads",
@@ -4028,10 +4102,28 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "dalvik.vm.madvise.vdexfile.size=16777216\n"
         "pm.dexopt.bg-dexopt=verify\n";
 
+    std::string abiProps;
+    if (has32Bit_) {
+        abiProps =
+            "ro.zygote=zygote64_32\n"
+            "ro.product.cpu.abi=arm64-v8a\n"
+            "ro.product.cpu.abilist=arm64-v8a,armeabi-v7a,armeabi\n"
+            "ro.product.cpu.abilist64=arm64-v8a\n"
+            "ro.product.cpu.abilist32=armeabi-v7a,armeabi\n";
+    } else {
+        abiProps =
+            "ro.zygote=zygote64\n"
+            "ro.product.cpu.abi=arm64-v8a\n"
+            "ro.product.cpu.abilist=arm64-v8a\n"
+            "ro.product.cpu.abilist64=arm64-v8a\n"
+            "ro.product.cpu.abilist32=\n";
+    }
+
     WriteFile(overrideProp,
         gpuProps +
         deviceProps +
         gmsProps +
+        abiProps +
         memProps +
         "ro.sf.lcd_density=" + std::to_string(targetDpi) + "\n"
         "debug.sf.nobootanimation=0\n"
@@ -4110,7 +4202,8 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             " svbox=" + svboxPath_ + " binderd=" + binderd + " rootfs=" + rootfs_ +
             " gpuGuest=" + gpuGuestDir_ + " shareHost=" + shareHostDir_);
     const std::string rootfsTar = androidDir_ + "/rootfs14.tar";
-    if (!FileExists(rootfs_ + "/.imported_a14_v2") && FileExists(rootfsTar)) {
+    if (rootfs_ == sandboxFiles_ + "/rootfs14" &&
+        !FileExists(rootfs_ + "/.imported_a14_v2") && FileExists(rootfsTar)) {
         logLine("Importing Android 14 rootfs into sandbox from " + rootfsTar + " ...");
         SetStatus("Importing Android 14 rootfs into sandbox (0%)...");
         std::string errMsg, diagMsg;
@@ -4378,6 +4471,24 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 chmod(dst.c_str(), 0644);
                 ++gpuCopied;
             }
+            if (has32Bit_ && !gpuGuest32Dir_.empty()) {
+                MkdirP(injectLayer_ + "/vendor/lib/egl");
+                MkdirP(injectLayer_ + "/vendor/lib/hw");
+                int gpu32Copied = 0;
+                for (const char* rel : kGuestGpuLibs) {
+                    const std::string src = gpuGuest32Dir_ + "/" + rel;
+                    const std::string dst = injectLayer_ + "/vendor/lib/" + rel;
+                    if (!FileExists(src)) {
+                        logLine("Warning: missing 32-bit guest GPU lib: " + src);
+                        continue;
+                    }
+                    if (CopyRegularFile(src, dst)) {
+                        chmod(dst.c_str(), 0644);
+                        ++gpu32Copied;
+                    }
+                }
+                logLine("Staged 32-bit guest GPU libs: " + std::to_string(gpu32Copied) + "/14");
+            }
         }
         if (!allowRoot) {
             MkdirP(injectLayer_ + "/system/xbin");
@@ -4579,6 +4690,41 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         chmod(lcDir.c_str(), 0755);
         chmod(lcFile.c_str(), 0644);
         chmod(lcApex.c_str(), 0644);
+        // Diagnostic: check whether sandbox rootfs preserves symlinks for linker64/libc.so
+        {
+            struct stat lst1 = {}, lst2 = {};
+            int r1 = lstat((rootfs_ + "/system/bin/linker64").c_str(), &lst1);
+            int r2 = lstat((rootfs_ + "/system/lib64/libc.so").c_str(), &lst2);
+            logLine("Rootfs link check: linker64(r=" + std::to_string(r1) + ",islnk=" +
+                    std::to_string(r1 == 0 && S_ISLNK(lst1.st_mode)) + ") libc(r=" + std::to_string(r2) +
+                    ",islnk=" + std::to_string(r2 == 0 && S_ISLNK(lst2.st_mode)) + ")");
+            // If sandbox extracted symlinks as regular files, ensure linker64 resolves
+            // libc/libdl/libm from canonical /apex/com.android.runtime/${LIB}/bionic first.
+            if (r2 == 0 && !S_ISLNK(lst2.st_mode)) {
+                std::ifstream lin(lcFile);
+                std::string lcontent((std::istreambuf_iterator<char>(lin)), std::istreambuf_iterator<char>());
+                lin.close();
+                const std::string needle = "namespace.default.search.paths = /system/${LIB}";
+                const std::string repl =
+                    "namespace.default.search.paths = /apex/com.android.runtime/${LIB}/bionic\n"
+                    "namespace.default.search.paths += /system/${LIB}";
+                if (lcontent.find("/apex/com.android.runtime/${LIB}/bionic\nnamespace.default.search.paths += /system/${LIB}") == std::string::npos) {
+                    size_t p = 0;
+                    int patched = 0;
+                    while ((p = lcontent.find(needle, p)) != std::string::npos) {
+                        lcontent.replace(p, needle.size(), repl);
+                        p += repl.size();
+                        patched++;
+                    }
+                    if (patched > 0) {
+                        WriteFile(lcFile, lcontent);
+                        chmod(lcFile.c_str(), 0644);
+                        logLine("Patched ld.config.txt default search.paths -> /apex/com.android.runtime/${LIB}/bionic first (" +
+                                std::to_string(patched) + " sections)");
+                    }
+                }
+            }
+        }
         struct stat lcSt = {};
         int r = stat(lcFile.c_str(), &lcSt);
         logLine("Android 14 linkerconfig " + std::string(cacheHit ? "cached" : "generated") +
@@ -4789,10 +4935,14 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
 
         int zfd = MakeListenUnix(sockDir + "/zygote");
         int ufd = MakeListenUnix(sockDir + "/usap_pool_primary");
+        int z32fd = has32Bit_ ? MakeListenUnix(sockDir + "/zygote_secondary") : -1;
+        int u32fd = has32Bit_ ? MakeListenUnix(sockDir + "/usap_pool_secondary") : -1;
         {
             std::lock_guard<std::mutex> lk(procMu_);
             if (zfd >= 0) ownedFds_.push_back(zfd);
             if (ufd >= 0) ownedFds_.push_back(ufd);
+            if (z32fd >= 0) ownedFds_.push_back(z32fd);
+            if (u32fd >= 0) ownedFds_.push_back(u32fd);
         }
         ForgetOwnerDbTree(dataBase_ + "/owner.db", { sockDir, propDir });
 
@@ -4809,6 +4959,22 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         });
         pid_t zygPid = runSvbox("zygote64", zygCmd, true, { zfd, ufd });
         zygotePid_.store(zygPid);
+        if (has32Bit_ && z32fd >= 0 && u32fd >= 0) {
+            std::vector<std::string> zyg32Cmd;
+            if (syscallModeSnap == "adaptive") {
+                zyg32Cmd.push_back("--no-inline-patch");
+            }
+            zyg32Cmd.insert(zyg32Cmd.end(), {
+                "-e", "ANDROID_SOCKET_zygote_secondary=" + std::to_string(z32fd),
+                "-e", "ANDROID_SOCKET_usap_pool_secondary=" + std::to_string(u32fd),
+                "system/bin/app_process32",
+                "-Xzygote", "/system/bin",
+                "--zygote", "--socket-name=zygote_secondary", "--enable-lazy-preload"
+            });
+            pid_t zyg32Pid = runSvbox("zygote32", zyg32Cmd, true, { z32fd, u32fd });
+            zygote32Pid_.store(zyg32Pid);
+            logLine("Spawned zygote32 (pid=" + std::to_string(zyg32Pid) + ") via qemu-arm");
+        }
         SetStatus("Booting Full Android 14 (" + std::to_string(width) + "x" + std::to_string(height) +
                   "@" + std::to_string(targetHz) + "Hz · Zygote64 -> system_server -> Launcher3)...");
 
@@ -5054,6 +5220,7 @@ std::string AndroidRuntime::Stop() {
     wmAgentReady_.store(false);
     bootanimPid_.store(-1);
     zygotePid_.store(-1);
+    zygote32Pid_.store(-1);
     visibleDisplayMask_.store(0);
     hideSeq_.fetch_add(1);
     display0Rotation_.store(0);
@@ -5760,4 +5927,454 @@ bool AndroidRuntime::DumpProcs(const std::string& outPath) {
     }
     close(fd);
     return true;
+}
+
+std::string AndroidRuntime::ExtractZip64Sync(const std::string& zipPath,
+                                             const std::string& outDir) const {
+    if (zipPath.empty() || outDir.empty() ||
+        zipPath.find("..") != std::string::npos ||
+        outDir.find("..") != std::string::npos) {
+        return "ERR:解压参数无效";
+    }
+    int fd = open(zipPath.c_str(), O_RDONLY);
+    if (fd < 0) {
+        return "ERR:无法打开压缩包 (errno=" + std::to_string(errno) + ")";
+    }
+    struct FdGuard { int f; ~FdGuard() { if (f >= 0) close(f); } } fdGuard{fd};
+
+    struct stat st = {};
+    if (fstat(fd, &st) != 0 || st.st_size < 22) {
+        return "ERR:压缩包文件损坏或过小";
+    }
+    const uint64_t fileSize = static_cast<uint64_t>(st.st_size);
+
+    auto readAt = [&](uint64_t off, void* dst, size_t n) -> bool {
+        if (off > fileSize || n > fileSize - off) return false;
+        char* p = static_cast<char*>(dst);
+        size_t got = 0;
+        while (got < n) {
+            ssize_t r = pread(fd, p + got, n - got, static_cast<off_t>(off + got));
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    };
+    auto rd16 = [](const uint8_t* p) -> uint16_t {
+        return static_cast<uint16_t>(p[0] | (static_cast<uint16_t>(p[1]) << 8));
+    };
+    auto rd32 = [](const uint8_t* p) -> uint32_t {
+        return static_cast<uint32_t>(p[0]) |
+               (static_cast<uint32_t>(p[1]) << 8) |
+               (static_cast<uint32_t>(p[2]) << 16) |
+               (static_cast<uint32_t>(p[3]) << 24);
+    };
+    auto rd64 = [&](const uint8_t* p) -> uint64_t {
+        return static_cast<uint64_t>(rd32(p)) | (static_cast<uint64_t>(rd32(p + 4)) << 32);
+    };
+
+    const size_t tailLen = static_cast<size_t>(std::min<uint64_t>(fileSize, 65557ull));
+    std::vector<uint8_t> tail(tailLen);
+    if (!readAt(fileSize - tailLen, tail.data(), tailLen)) {
+        return "ERR:读取 ZIP 文件尾失败";
+    }
+    int64_t eocdPosInTail = -1;
+    for (int64_t i = static_cast<int64_t>(tailLen) - 22; i >= 0; --i) {
+        if (rd32(tail.data() + i) == 0x06054b50u) {
+            uint16_t commentLen = rd16(tail.data() + i + 20);
+            if (static_cast<uint64_t>(i + 22 + commentLen) == tailLen) {
+                eocdPosInTail = i;
+                break;
+            }
+        }
+    }
+    if (eocdPosInTail < 0) {
+        return "ERR:未找到有效 ZIP 目录结构";
+    }
+    const uint64_t eocdOff = (fileSize - tailLen) + static_cast<uint64_t>(eocdPosInTail);
+    const uint8_t* eocd = tail.data() + eocdPosInTail;
+    uint64_t cdEntries = rd16(eocd + 10);
+    uint64_t cdSize = rd32(eocd + 12);
+    uint64_t cdOffset = rd32(eocd + 16);
+
+    // Check optional ZIP64 EOCD locator right before EOCD
+    if (eocdOff >= 20) {
+        uint8_t loc[20];
+        if (readAt(eocdOff - 20, loc, 20) && rd32(loc) == 0x07064b50u) {
+            uint64_t z64Off = rd64(loc + 8);
+            uint8_t z64[56];
+            if (readAt(z64Off, z64, 56) && rd32(z64) == 0x06064b50u) {
+                cdEntries = rd64(z64 + 32);
+                cdSize = rd64(z64 + 40);
+                cdOffset = rd64(z64 + 48);
+            }
+        }
+    }
+    if (cdOffset > fileSize || cdSize > fileSize - cdOffset) {
+        return "ERR:ZIP 中央目录越界";
+    }
+
+    std::vector<uint8_t> cd(static_cast<size_t>(cdSize));
+    if (!readAt(cdOffset, cd.data(), cd.size())) {
+        return "ERR:读取 ZIP 中央目录失败";
+    }
+
+    MkdirP(outDir);
+    std::vector<uint8_t> inBuf(262144);
+    std::vector<uint8_t> outBuf(262144);
+    uint64_t pos = 0;
+    uint64_t extracted = 0;
+
+    for (uint64_t idx = 0; idx < cdEntries && pos + 46 <= cd.size(); ++idx) {
+        const uint8_t* ent = cd.data() + pos;
+        if (rd32(ent) != 0x02014b50u) {
+            return "ERR:ZIP 中央目录签名异常";
+        }
+        uint16_t verMade = rd16(ent + 4);
+        uint16_t method = rd16(ent + 10);
+        uint64_t compSize = rd32(ent + 20);
+        uint64_t uncompSize = rd32(ent + 24);
+        uint16_t nameLen = rd16(ent + 28);
+        uint16_t extraLen = rd16(ent + 30);
+        uint16_t commentLen = rd16(ent + 32);
+        uint32_t extAttr = rd32(ent + 38);
+        uint64_t lfhOff = rd32(ent + 42);
+
+        if (pos + 46 + nameLen + extraLen + commentLen > cd.size()) {
+            return "ERR:ZIP 条目截断";
+        }
+        std::string rawName(reinterpret_cast<const char*>(ent + 46), nameLen);
+        const uint8_t* extra = ent + 46 + nameLen;
+        size_t epos = 0;
+        while (epos + 4 <= extraLen) {
+            uint16_t eid = rd16(extra + epos);
+            uint16_t esz = rd16(extra + epos + 2);
+            epos += 4;
+            if (epos + esz > extraLen) break;
+            if (eid == 0x0001u) {
+                size_t zp = 0;
+                if (uncompSize == 0xffffffffull && zp + 8 <= esz) { uncompSize = rd64(extra + epos + zp); zp += 8; }
+                if (compSize == 0xffffffffull && zp + 8 <= esz) { compSize = rd64(extra + epos + zp); zp += 8; }
+                if (lfhOff == 0xffffffffull && zp + 8 <= esz) { lfhOff = rd64(extra + epos + zp); zp += 8; }
+            }
+            epos += esz;
+        }
+        pos += 46 + nameLen + extraLen + commentLen;
+
+        bool isDir = !rawName.empty() && rawName.back() == '/';
+        std::string rel = CleanTarPath(rawName);
+        if (rel.empty()) continue;
+        std::string full = outDir + "/" + rel;
+        if (isDir) {
+            MkdirP(full);
+            continue;
+        }
+        auto slash = full.rfind('/');
+        if (slash != std::string::npos) {
+            MkdirP(full.substr(0, slash));
+        }
+
+        uint8_t lfh[30];
+        if (!readAt(lfhOff, lfh, 30) || rd32(lfh) != 0x04034b50u) {
+            return "ERR:读取本地文件头失败: " + rel;
+        }
+        uint16_t lfhNameLen = rd16(lfh + 26);
+        uint16_t lfhExtraLen = rd16(lfh + 28);
+        uint64_t dataOff = lfhOff + 30 + lfhNameLen + lfhExtraLen;
+        if (dataOff > fileSize || compSize > fileSize - dataOff) {
+            return "ERR:压缩数据越界: " + rel;
+        }
+
+        uint32_t unixMode = ((verMade >> 8) == 3) ? ((extAttr >> 16) & 0xffffu) : 0;
+        bool isSymlink = (unixMode != 0) && ((unixMode & 0170000u) == 0120000u);
+
+        auto writeAllFd = [](int wfd, const uint8_t* data, size_t len) -> bool {
+            size_t off = 0;
+            while (off < len) {
+                ssize_t w = write(wfd, data + off, len - off);
+                if (w <= 0) return false;
+                off += static_cast<size_t>(w);
+            }
+            return true;
+        };
+
+        std::string symTarget;
+        int outFd = -1;
+        if (!isSymlink) {
+            unlink(full.c_str());
+            mode_t fmode = (unixMode & 0111u) ? 0755 : 0644;
+            outFd = open(full.c_str(), O_WRONLY | O_CREAT | O_TRUNC, fmode);
+            if (outFd < 0) {
+                return "ERR:创建解压文件失败: " + rel + " (errno=" + std::to_string(errno) + ")";
+            }
+        }
+
+        bool ok = true;
+        if (method == 0) {
+            uint64_t rem = compSize;
+            uint64_t curOff = dataOff;
+            while (rem > 0) {
+                size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, inBuf.size()));
+                if (!readAt(curOff, inBuf.data(), chunk)) { ok = false; break; }
+                if (isSymlink) symTarget.append(reinterpret_cast<const char*>(inBuf.data()), chunk);
+                else if (!writeAllFd(outFd, inBuf.data(), chunk)) { ok = false; break; }
+                curOff += chunk;
+                rem -= chunk;
+            }
+        } else if (method == 8) {
+            z_stream zs = {};
+            if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+                if (outFd >= 0) close(outFd);
+                return "ERR:zlib 初始化失败";
+            }
+            uint64_t rem = compSize;
+            uint64_t curOff = dataOff;
+            int zrc = Z_OK;
+            while (zrc != Z_STREAM_END) {
+                if (zs.avail_in == 0) {
+                    if (rem == 0) break;
+                    size_t chunk = static_cast<size_t>(std::min<uint64_t>(rem, inBuf.size()));
+                    if (!readAt(curOff, inBuf.data(), chunk)) { ok = false; break; }
+                    curOff += chunk;
+                    rem -= chunk;
+                    zs.next_in = inBuf.data();
+                    zs.avail_in = static_cast<uInt>(chunk);
+                }
+                zs.next_out = outBuf.data();
+                zs.avail_out = static_cast<uInt>(outBuf.size());
+                zrc = inflate(&zs, Z_NO_FLUSH);
+                if (zrc != Z_OK && zrc != Z_STREAM_END) {
+                    ok = false;
+                    break;
+                }
+                size_t have = outBuf.size() - zs.avail_out;
+                if (have > 0) {
+                    if (isSymlink) symTarget.append(reinterpret_cast<const char*>(outBuf.data()), have);
+                    else if (!writeAllFd(outFd, outBuf.data(), have)) { ok = false; break; }
+                }
+            }
+            inflateEnd(&zs);
+            if (zrc != Z_STREAM_END) ok = false;
+        } else {
+            ok = false;
+        }
+
+        if (outFd >= 0) {
+            mode_t fmode = (unixMode & 0111u) ? 0755 : 0644;
+            fchmod(outFd, fmode);
+            close(outFd);
+        }
+        if (!ok) {
+            return "ERR:解压条目失败: " + rel;
+        }
+        if (isSymlink && !symTarget.empty()) {
+            unlink(full.c_str());
+            (void)symlink(symTarget.c_str(), full.c_str());
+        }
+        extracted++;
+    }
+
+    return "OK:" + std::to_string(extracted);
+}
+
+std::string AndroidRuntime::ExtractTarGzSync(const std::string& tarGzPath,
+                                             const std::string& outDir) const {
+    if (tarGzPath.empty() || outDir.empty() ||
+        tarGzPath.find("..") != std::string::npos ||
+        outDir.find("..") != std::string::npos) {
+        return "ERR:解压参数无效";
+    }
+    gzFile gz = gzopen(tarGzPath.c_str(), "rb");
+    if (!gz) {
+        return "ERR:无法打开镜像包 (errno=" + std::to_string(errno) + ")";
+    }
+    gzbuffer(gz, 262144);
+    struct GzGuard { gzFile f; ~GzGuard() { if (f) gzclose(f); } } gzGuard{gz};
+
+    MkdirP(outDir);
+    std::vector<char> buf(262144);
+    std::string nextLongName;
+    std::string nextLongLink;
+    int64_t nextPaxSize = -1;
+    std::vector<std::pair<std::string, std::string>> deferredSymlinks;
+    int filesExtracted = 0;
+
+    auto readExact = [&](void* dst, size_t n) -> bool {
+        char* p = static_cast<char*>(dst);
+        size_t got = 0;
+        while (got < n) {
+            int chunk = static_cast<int>(std::min<size_t>(n - got, 1u << 20));
+            int r = gzread(gz, p + got, static_cast<unsigned>(chunk));
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    };
+    auto skipExact = [&](uint64_t n) -> bool {
+        while (n > 0) {
+            size_t chunk = n > buf.size() ? buf.size() : static_cast<size_t>(n);
+            if (!readExact(buf.data(), chunk)) return false;
+            n -= chunk;
+        }
+        return true;
+    };
+
+    char hdr[512];
+    while (readExact(hdr, 512)) {
+        bool allZero = true;
+        for (int i = 0; i < 512; ++i) {
+            if (hdr[i] != 0) { allZero = false; break; }
+        }
+        if (allZero) break;
+
+        char type = hdr[156];
+        uint64_t size = nextPaxSize >= 0 ? static_cast<uint64_t>(nextPaxSize) : ParseOctal(hdr + 124, 12);
+        nextPaxSize = -1;
+        mode_t mode = static_cast<mode_t>(ParseOctal(hdr + 100, 8));
+        uint64_t padded = (size + 511ull) & ~511ull;
+
+        std::string name;
+        if (!nextLongName.empty()) {
+            name.swap(nextLongName);
+        } else {
+            std::string prefix(hdr + 345, strnlen(hdr + 345, 155));
+            std::string base(hdr, strnlen(hdr, 100));
+            name = prefix.empty() ? base : (prefix + "/" + base);
+        }
+        std::string linkName;
+        if (!nextLongLink.empty()) {
+            linkName.swap(nextLongLink);
+        } else {
+            linkName.assign(hdr + 157, strnlen(hdr + 157, 100));
+        }
+
+        if (type == 'L' || type == 'K') {
+            std::string payload(size, '\0');
+            if (!readExact(payload.data(), size) || !skipExact(padded - size)) {
+                return "ERR:读取 TAR 扩展名失败";
+            }
+            while (!payload.empty() && payload.back() == '\0') payload.pop_back();
+            if (type == 'L') nextLongName = std::move(payload);
+            else nextLongLink = std::move(payload);
+            continue;
+        }
+        if (type == 'x' || type == 'g') {
+            std::string payload(size, '\0');
+            if (!readExact(payload.data(), size) || !skipExact(padded - size)) {
+                return "ERR:读取 TAR PAX 头失败";
+            }
+            if (type == 'x') {
+                size_t p = 0;
+                while (p < payload.size()) {
+                    size_t sp = payload.find(' ', p);
+                    if (sp == std::string::npos) break;
+                    size_t recLen = static_cast<size_t>(std::strtoull(payload.c_str() + p, nullptr, 10));
+                    if (recLen == 0 || p + recLen > payload.size()) break;
+                    std::string kv = payload.substr(sp + 1, p + recLen - sp - 2);
+                    size_t eq = kv.find('=');
+                    if (eq != std::string::npos) {
+                        std::string k = kv.substr(0, eq);
+                        std::string v = kv.substr(eq + 1);
+                        if (k == "path") nextLongName = v;
+                        else if (k == "linkpath") nextLongLink = v;
+                        else if (k == "size") nextPaxSize = std::strtoll(v.c_str(), nullptr, 10);
+                    }
+                    p += recLen;
+                }
+            }
+            continue;
+        }
+
+        std::string rel = CleanTarPath(name);
+        if (rel.empty()) {
+            if (!skipExact(padded)) return "ERR:TAR 流提前结束";
+            continue;
+        }
+        // Handle OCI layer whiteouts (.wh.<name>)
+        auto slashPos = rel.rfind('/');
+        std::string baseName = (slashPos == std::string::npos) ? rel : rel.substr(slashPos + 1);
+        std::string parentRel = (slashPos == std::string::npos) ? "" : rel.substr(0, slashPos);
+        if (baseName == ".wh..wh..opq") {
+            if (!skipExact(padded)) return "ERR:TAR 流提前结束";
+            continue;
+        }
+        if (baseName.rfind(".wh.", 0) == 0) {
+            std::string victim = outDir + "/" + (parentRel.empty() ? baseName.substr(4) : (parentRel + "/" + baseName.substr(4)));
+            RemoveDirRecursive(victim);
+            if (!skipExact(padded)) return "ERR:TAR 流提前结束";
+            continue;
+        }
+
+        std::string full = outDir + "/" + rel;
+        size_t fslash = full.rfind('/');
+        if (fslash != std::string::npos) {
+            MkdirP(full.substr(0, fslash));
+        }
+
+        if (type == '5') {
+            MkdirP(full);
+            if (mode) chmod(full.c_str(), (mode | 0700) & ~static_cast<mode_t>(0022));
+            if (!skipExact(padded)) return "ERR:TAR 目录跳过失败";
+        } else if (type == '2') {
+            unlink(full.c_str());
+            if (symlink(linkName.c_str(), full.c_str()) != 0) {
+                deferredSymlinks.emplace_back(rel, linkName);
+            }
+            if (!skipExact(padded)) return "ERR:TAR 软链跳过失败";
+        } else if (type == '1') {
+            std::string targetRel = CleanTarPath(linkName);
+            if (!targetRel.empty()) {
+                unlink(full.c_str());
+                (void)link((outDir + "/" + targetRel).c_str(), full.c_str());
+            }
+            if (!skipExact(padded)) return "ERR:TAR 硬链跳过失败";
+        } else if (type == '0' || type == '\0') {
+            unlink(full.c_str());
+            int outFd = open(full.c_str(), O_WRONLY | O_CREAT | O_TRUNC, (mode & 0777) ? (mode & 0777) : 0644);
+            uint64_t rem = size;
+            while (rem > 0) {
+                size_t chunk = rem > buf.size() ? buf.size() : static_cast<size_t>(rem);
+                if (!readExact(buf.data(), chunk)) {
+                    if (outFd >= 0) close(outFd);
+                    return "ERR:读取 TAR 文件数据失败: " + rel;
+                }
+                if (outFd >= 0) {
+                    size_t woff = 0;
+                    while (woff < chunk) {
+                        ssize_t w = write(outFd, buf.data() + woff, chunk - woff);
+                        if (w <= 0) break;
+                        woff += static_cast<size_t>(w);
+                    }
+                }
+                rem -= chunk;
+            }
+            if (outFd >= 0) {
+                fchmod(outFd, ((mode & 0755) | 0644) & ~static_cast<mode_t>(0022));
+                close(outFd);
+            }
+            if (!skipExact(padded - size)) return "ERR:TAR 填充跳过失败";
+            filesExtracted++;
+        } else {
+            if (!skipExact(padded)) return "ERR:TAR 特殊条目跳过失败";
+        }
+    }
+
+    for (int pass = 0; pass < 3 && !deferredSymlinks.empty(); ++pass) {
+        std::vector<std::pair<std::string, std::string>> stillPending;
+        for (const auto& kv : deferredSymlinks) {
+            std::string dstFull = outDir + "/" + kv.first;
+            std::string srcFull = ResolveAndroidTarget(outDir, kv.first, kv.second);
+            struct stat tst = {};
+            if (!srcFull.empty() && stat(srcFull.c_str(), &tst) == 0 && S_ISREG(tst.st_mode)) {
+                if (link(srcFull.c_str(), dstFull.c_str()) != 0 && !CopyRegularFile(srcFull, dstFull)) {
+                    stillPending.push_back(kv);
+                }
+            } else {
+                stillPending.push_back(kv);
+            }
+        }
+        if (stillPending.size() == deferredSymlinks.size()) break;
+        deferredSymlinks.swap(stillPending);
+    }
+
+    return "OK:" + std::to_string(filesExtracted);
 }

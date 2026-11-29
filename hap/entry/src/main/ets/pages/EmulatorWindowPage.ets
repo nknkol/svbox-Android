@@ -363,7 +363,8 @@ struct EmulatorWindowPage {
       try {
         native.setInstanceConfig(
           inst.id, inst.dataSubdir, inst.dpi, inst.enableAudio,
-          inst.enableRoot, inst.deviceBrand, inst.deviceModel, inst.adbPort, inst.enableGms
+          inst.enableRoot, inst.deviceBrand, inst.deviceModel, inst.adbPort,
+          inst.enableGms, inst.gmsMode, inst.baseImageId
         );
         native.setResourceConfig(inst.profile, '', inst.memLimitMb, inst.diskLimitGb, inst.cpuCores);
         native.setGpuMode(inst.gpuMode);

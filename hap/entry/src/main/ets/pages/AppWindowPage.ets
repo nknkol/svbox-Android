@@ -238,7 +238,8 @@ struct AppWindowPage {
         if (primary) {
           native.setInstanceConfig(
             primary.id, primary.dataSubdir, primary.dpi, primary.enableAudio,
-            primary.enableRoot, primary.deviceBrand, primary.deviceModel, primary.adbPort, primary.enableGms
+            primary.enableRoot, primary.deviceBrand, primary.deviceModel, primary.adbPort,
+            primary.enableGms, primary.gmsMode, primary.baseImageId
           );
           native.setResourceConfig(
             primary.profile, '', primary.memLimitMb, primary.diskLimitGb, primary.cpuCores

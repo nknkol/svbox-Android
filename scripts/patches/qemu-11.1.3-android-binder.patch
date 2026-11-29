@@ -1,0 +1,504 @@
+--- a/common-user/mmap-min-addr.c
++++ b/common-user/mmap-min-addr.c
+@@ -33,6 +33,11 @@
+             min_addr = MAX(min_addr, tmp);
+         }
+         fclose(fp);
++    } else {
++        /* When /proc/sys/vm/mmap_min_addr is unreadable (e.g. HarmonyOS
++         * sandbox), default to 64 KiB so identity guest_base=0 probing
++         * succeeds cleanly. */
++        min_addr = MAX(min_addr, (size_t)65536);
+     }
+     mmap_min_addr = min_addr;
+ #elif defined(__FreeBSD__)
+--- a/linux-user/fd-trans.c
++++ b/linux-user/fd-trans.c
+@@ -19,7 +19,13 @@
+ #include <linux/unistd.h>
+ #include <linux/audit.h>
+ #include <sys/inotify.h>
++#ifdef __OHOS__
++#define sockaddr_storage kernel_sockaddr_storage
++#endif
+ #include <linux/netlink.h>
++#ifdef __OHOS__
++#undef sockaddr_storage
++#endif
+ #ifdef CONFIG_RTNETLINK
+ #include <linux/rtnetlink.h>
+ #include <linux/if_bridge.h>
+--- a/linux-user/strace.c
++++ b/linux-user/strace.c
+@@ -12,7 +12,13 @@
+ #include <netinet/udp.h>
+ #include <linux/if_packet.h>
+ #include <linux/in6.h>
++#ifdef __OHOS__
++#define sockaddr_storage kernel_sockaddr_storage
++#endif
+ #include <linux/netlink.h>
++#ifdef __OHOS__
++#undef sockaddr_storage
++#endif
+ #ifdef HAVE_OPENAT2_H
+ #include <linux/openat2.h>
+ #endif
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -66,7 +66,13 @@
+ #include <netinet/ip.h>
+ #include <netinet/tcp.h>
+ #include <netinet/udp.h>
++#ifdef __OHOS__
++#define sockaddr_storage kernel_sockaddr_storage
++#endif
+ #include <linux/wireless.h>
++#ifdef __OHOS__
++#undef sockaddr_storage
++#endif
+ #include <linux/icmp.h>
+ #include <linux/icmpv6.h>
+ #include <linux/if_tun.h>
+@@ -5710,6 +5716,403 @@
+     { 0, 0, },
+ };
+ 
++/* Android 64-bit Binder, Ashmem, Sync-file, and DMA-BUF ioctl translation
++ * for 32-bit guests running on 64-bit hosts (BINDER_PROTOCOL_VERSION = 8). */
++struct android_binder_write_read {
++    uint64_t write_size;
++    uint64_t write_consumed;
++    uint64_t write_buffer;
++    uint64_t read_size;
++    uint64_t read_consumed;
++    uint64_t read_buffer;
++};
++
++struct android_binder_txn_data {
++    uint64_t target;
++    uint64_t cookie;
++    uint32_t code;
++    uint32_t flags;
++    int32_t  sender_pid;
++    uint32_t sender_euid;
++    uint64_t data_size;
++    uint64_t offsets_size;
++    uint64_t data_buffer;
++    uint64_t data_offsets;
++};
++
++struct android_binder_buffer_object {
++    uint32_t type;
++    uint32_t flags;
++    uint64_t buffer;
++    uint64_t length;
++    uint64_t parent;
++    uint64_t parent_offset;
++};
++
++static abi_long do_ioctl_android_binder_wr(int fd, abi_long arg)
++{
++    struct android_binder_write_read bwr, hbwr;
++    void *ubwr = lock_user(VERIFY_WRITE, arg, sizeof(bwr), 1);
++    if (!ubwr) {
++        return -TARGET_EFAULT;
++    }
++    memcpy(&bwr, ubwr, sizeof(bwr));
++
++    uint64_t wrem = (bwr.write_size > bwr.write_consumed)
++                    ? (bwr.write_size - bwr.write_consumed) : 0;
++    uint64_t rcap = (bwr.read_size > bwr.read_consumed)
++                    ? (bwr.read_size - bwr.read_consumed) : 0;
++
++    if (guest_base == 0) {
++        /* Identity-mapped 32-bit guest VA == host VA: validate ranges and
++         * invoke directly with zero copying. */
++        if (wrem > 0 && (!bwr.write_buffer ||
++            !access_ok_untagged(VERIFY_READ, (abi_ulong)(bwr.write_buffer + bwr.write_consumed), wrem))) {
++            unlock_user(ubwr, arg, 0);
++            return -TARGET_EFAULT;
++        }
++        if (rcap > 0 && (!bwr.read_buffer ||
++            !access_ok_untagged(VERIFY_WRITE, (abi_ulong)(bwr.read_buffer + bwr.read_consumed), rcap))) {
++            unlock_user(ubwr, arg, 0);
++            return -TARGET_EFAULT;
++        }
++        hbwr = bwr;
++        abi_long ret = get_errno(safe_ioctl(fd, 0xc0306201u, &hbwr));
++        if (!is_error(ret)) {
++            memcpy(ubwr, &hbwr, sizeof(hbwr));
++            unlock_user(ubwr, arg, sizeof(hbwr));
++        } else {
++            unlock_user(ubwr, arg, 0);
++        }
++        return ret;
++    }
++
++    uint8_t *wcopy = NULL;
++    GPtrArray *sg_copies = NULL;
++    memset(&hbwr, 0, sizeof(hbwr));
++
++    if (wrem > 0) {
++        if (!bwr.write_buffer || wrem > (16u << 20)) {
++            unlock_user(ubwr, arg, 0);
++            return -TARGET_EFAULT;
++        }
++        void *gw = lock_user(VERIFY_READ, (abi_ulong)(bwr.write_buffer + bwr.write_consumed), wrem, 1);
++        if (!gw) {
++            unlock_user(ubwr, arg, 0);
++            return -TARGET_EFAULT;
++        }
++        wcopy = g_malloc(wrem);
++        memcpy(wcopy, gw, wrem);
++        unlock_user(gw, (abi_ulong)(bwr.write_buffer + bwr.write_consumed), 0);
++
++        size_t off = 0;
++        while (off + 4 <= wrem) {
++            uint32_t bcmd;
++            memcpy(&bcmd, wcopy + off, 4);
++            uint32_t asz = (bcmd >> 16) & 0x3fffu;
++            if (off + 4 + asz > wrem) {
++                break;
++            }
++            if ((bcmd == 0x40406300u || bcmd == 0x40406301u ||
++                 bcmd == 0x40486311u || bcmd == 0x40486312u) &&
++                asz >= sizeof(struct android_binder_txn_data)) {
++                struct android_binder_txn_data txn;
++                memcpy(&txn, wcopy + off + 4, sizeof(txn));
++                uint64_t g_buf = txn.data_buffer;
++                uint64_t g_offs = txn.data_offsets;
++                if (txn.data_size > 0 && g_buf) {
++                    txn.data_buffer = (uint64_t)(uintptr_t)g2h_untagged((abi_ulong)g_buf);
++                }
++                if (txn.offsets_size > 0 && g_offs) {
++                    txn.data_offsets = (uint64_t)(uintptr_t)g2h_untagged((abi_ulong)g_offs);
++                    /* Check for BINDER_TYPE_PTR scatter-gather buffer pointers. */
++                    size_t noffs = (size_t)txn.offsets_size / sizeof(uint64_t);
++                    const uint64_t *offs_arr = (const uint64_t *)(uintptr_t)txn.data_offsets;
++                    uint8_t *tcopy = NULL;
++                    for (size_t k = 0; k < noffs; k++) {
++                        uint64_t oo = offs_arr[k];
++                        if (oo + sizeof(struct android_binder_buffer_object) <= txn.data_size) {
++                            uint32_t otype = 0;
++                            memcpy(&otype, (const uint8_t *)(uintptr_t)txn.data_buffer + oo, 4);
++                            if (otype == 0x70742a85u /* BINDER_TYPE_PTR */) {
++                                if (!tcopy) {
++                                    tcopy = g_malloc(txn.data_size);
++                                    memcpy(tcopy, (const void *)(uintptr_t)txn.data_buffer, txn.data_size);
++                                    txn.data_buffer = (uint64_t)(uintptr_t)tcopy;
++                                    if (!sg_copies) {
++                                        sg_copies = g_ptr_array_new_with_free_func(g_free);
++                                    }
++                                    g_ptr_array_add(sg_copies, tcopy);
++                                }
++                                struct android_binder_buffer_object bbo;
++                                memcpy(&bbo, tcopy + oo, sizeof(bbo));
++                                if (bbo.length > 0 && bbo.buffer) {
++                                    bbo.buffer = (uint64_t)(uintptr_t)g2h_untagged((abi_ulong)bbo.buffer);
++                                    memcpy(tcopy + oo, &bbo, sizeof(bbo));
++                                }
++                            }
++                        }
++                    }
++                }
++                memcpy(wcopy + off + 4, &txn, sizeof(txn));
++            } else if (bcmd == 0x40086303u /* BC_FREE_BUFFER */ && asz >= 8) {
++                uint64_t fptr = 0;
++                memcpy(&fptr, wcopy + off + 4, 8);
++                if (fptr) {
++                    fptr = (uint64_t)(uintptr_t)g2h_untagged((abi_ulong)fptr);
++                    memcpy(wcopy + off + 4, &fptr, 8);
++                }
++            }
++            off += 4 + asz;
++        }
++        hbwr.write_size = wrem;
++        hbwr.write_consumed = 0;
++        hbwr.write_buffer = (uint64_t)(uintptr_t)wcopy;
++    }
++
++    uint8_t *rbuf_host = NULL;
++    if (rcap > 0) {
++        if (!bwr.read_buffer ||
++            !access_ok_untagged(VERIFY_WRITE, (abi_ulong)(bwr.read_buffer + bwr.read_consumed), rcap)) {
++            g_free(wcopy);
++            if (sg_copies) {
++                g_ptr_array_unref(sg_copies);
++            }
++            unlock_user(ubwr, arg, 0);
++            return -TARGET_EFAULT;
++        }
++        rbuf_host = g2h_untagged((abi_ulong)(bwr.read_buffer + bwr.read_consumed));
++        hbwr.read_size = rcap;
++        hbwr.read_consumed = 0;
++        hbwr.read_buffer = (uint64_t)(uintptr_t)rbuf_host;
++    }
++
++    abi_long ret = get_errno(safe_ioctl(fd, 0xc0306201u, &hbwr));
++    g_free(wcopy);
++    if (sg_copies) {
++        g_ptr_array_unref(sg_copies);
++    }
++
++    if (!is_error(ret)) {
++        if (rbuf_host && hbwr.read_consumed > 0) {
++            size_t roff = 0;
++            while (roff + 4 <= hbwr.read_consumed) {
++                uint32_t rcmd;
++                memcpy(&rcmd, rbuf_host + roff, 4);
++                uint32_t rsz = (rcmd >> 16) & 0x3fffu;
++                if (roff + 4 + rsz > hbwr.read_consumed) {
++                    break;
++                }
++                if ((rcmd == 0x80407202u || rcmd == 0x80407203u ||
++                     rcmd == 0x80487212u) &&
++                    rsz >= sizeof(struct android_binder_txn_data)) {
++                    struct android_binder_txn_data txn;
++                    memcpy(&txn, rbuf_host + roff + 4, sizeof(txn));
++                    if (txn.data_buffer) {
++                        txn.data_buffer = (uint64_t)h2g((void *)(uintptr_t)txn.data_buffer);
++                    }
++                    if (txn.data_offsets) {
++                        txn.data_offsets = (uint64_t)h2g((void *)(uintptr_t)txn.data_offsets);
++                    }
++                    memcpy(rbuf_host + roff + 4, &txn, sizeof(txn));
++                }
++                roff += 4 + rsz;
++            }
++        }
++        bwr.write_consumed += hbwr.write_consumed;
++        bwr.read_consumed += hbwr.read_consumed;
++        memcpy(ubwr, &bwr, sizeof(bwr));
++        unlock_user(ubwr, arg, sizeof(bwr));
++    } else {
++        unlock_user(ubwr, arg, 0);
++    }
++    return ret;
++}
++
++static bool do_ioctl_android(int fd, uint32_t cmd, abi_long arg, abi_long *out_ret)
++{
++    uint32_t type = (cmd >> 8) & 0xffu;
++
++    /* 1. Android 64-bit Binder ('b' = 0x62) & DMA-BUF ('b' = 0x62) */
++    if (type == 'b') {
++        if (cmd == 0xc0306201u) { /* BINDER_WRITE_READ */
++            *out_ret = do_ioctl_android_binder_wr(fd, arg);
++            return true;
++        }
++        switch (cmd) {
++        case 0x40086200u: /* DMA_BUF_IOCTL_SYNC */
++        case 0x40086203u: /* BINDER_SET_IDLE_TIMEOUT */
++        case 0x40046205u: /* BINDER_SET_MAX_THREADS */
++        case 0x40046206u: /* BINDER_SET_IDLE_PRIORITY */
++        case 0x40046207u: /* BINDER_SET_CONTEXT_MGR */
++        case 0x40046208u: /* BINDER_THREAD_EXIT */
++        case 0xc0046209u: /* BINDER_VERSION */
++        case 0xc028620bu: /* BINDER_GET_NODE_DEBUG_INFO */
++        case 0xc018620cu: /* BINDER_GET_NODE_INFO_FOR_REF */
++        case 0x4018620du: /* BINDER_SET_CONTEXT_MGR_EXT */
++        case 0x400c620eu: /* BINDER_FREEZE */
++        case 0xc00c620fu: /* BINDER_GET_FROZEN_INFO */
++        case 0x40046210u: /* BINDER_ENABLE_ONEWAY_SPAM_DETECTION */
++        case 0xc00c6211u: /* BINDER_GET_EXTENDED_ERROR */
++        {
++            uint32_t dir = (cmd >> 30) & 3u;
++            uint32_t sz = (cmd >> 16) & 0x3fffu;
++            if (arg == 0) {
++                *out_ret = get_errno(safe_ioctl(fd, cmd, 0));
++                return true;
++            }
++            uint8_t tmp[64];
++            if (sz > sizeof(tmp)) {
++                *out_ret = -TARGET_EINVAL;
++                return true;
++            }
++            void *p = lock_user((dir & 2u) ? VERIFY_WRITE : VERIFY_READ,
++                                arg, sz, (dir & 1u) ? 1 : 0);
++            if (!p) {
++                *out_ret = -TARGET_EFAULT;
++                return true;
++            }
++            if (dir & 1u) {
++                memcpy(tmp, p, sz);
++            } else {
++                memset(tmp, 0, sz);
++            }
++            abi_long ret = get_errno(safe_ioctl(fd, cmd, tmp));
++            if (!is_error(ret) && (dir & 2u)) {
++                memcpy(p, tmp, sz);
++                unlock_user(p, arg, sz);
++            } else {
++                unlock_user(p, arg, 0);
++            }
++            *out_ret = ret;
++            return true;
++        }
++        default:
++            return false;
++        }
++    }
++
++    /* 2. Android Ashmem ('w' = 0x77) */
++    if (type == 0x77u) {
++        switch (cmd) {
++        case 0x41007701u: /* ASHMEM_SET_NAME (char[256]) */
++        {
++            char name[256];
++            void *p = lock_user(VERIFY_READ, arg, sizeof(name), 1);
++            if (!p) {
++                *out_ret = -TARGET_EFAULT;
++                return true;
++            }
++            memcpy(name, p, sizeof(name));
++            name[255] = '\0';
++            unlock_user(p, arg, 0);
++            *out_ret = get_errno(safe_ioctl(fd, 0x41007701u, name));
++            return true;
++        }
++        case 0x81007702u: /* ASHMEM_GET_NAME (char[256]) */
++        {
++            char name[256];
++            memset(name, 0, sizeof(name));
++            abi_long ret = get_errno(safe_ioctl(fd, 0x81007702u, name));
++            if (!is_error(ret)) {
++                void *p = lock_user(VERIFY_WRITE, arg, sizeof(name), 0);
++                if (!p) {
++                    *out_ret = -TARGET_EFAULT;
++                    return true;
++                }
++                memcpy(p, name, sizeof(name));
++                unlock_user(p, arg, sizeof(name));
++            }
++            *out_ret = ret;
++            return true;
++        }
++        case 0x40047703u: /* 32-bit ASHMEM_SET_SIZE (value arg -> 64-bit 0x40087703) */
++        case 0x40087703u:
++            *out_ret = get_errno(safe_ioctl(fd, 0x40087703u, (unsigned long)(uint32_t)arg));
++            return true;
++        case 0x00007704u: /* ASHMEM_GET_SIZE */
++            *out_ret = get_errno(safe_ioctl(fd, 0x00007704u));
++            return true;
++        case 0x40047705u: /* 32-bit ASHMEM_SET_PROT_MASK (value arg -> 64-bit 0x40087705) */
++        case 0x40087705u:
++            *out_ret = get_errno(safe_ioctl(fd, 0x40087705u, (unsigned long)(uint32_t)arg));
++            return true;
++        case 0x00007706u: /* ASHMEM_GET_PROT_MASK */
++            *out_ret = get_errno(safe_ioctl(fd, 0x00007706u));
++            return true;
++        case 0x40087707u: /* ASHMEM_PIN */
++        case 0x40087708u: /* ASHMEM_UNPIN */
++        {
++            uint32_t pin[2];
++            void *p = lock_user(VERIFY_READ, arg, sizeof(pin), 1);
++            if (!p) {
++                *out_ret = -TARGET_EFAULT;
++                return true;
++            }
++            memcpy(pin, p, sizeof(pin));
++            unlock_user(p, arg, 0);
++            *out_ret = get_errno(safe_ioctl(fd, cmd, pin));
++            return true;
++        }
++        case 0x00007709u: /* ASHMEM_GET_PIN_STATUS */
++        case 0x0000770au: /* ASHMEM_PURGE_ALL_CACHES */
++            *out_ret = get_errno(safe_ioctl(fd, cmd));
++            return true;
++        default:
++            return false;
++        }
++    }
++
++    /* 3. Linux Sync File / Fence ('>' = 0x3e) */
++    if (type == '>') {
++        if (cmd == 0xc0303e03u) { /* SYNC_IOC_MERGE (48 bytes) */
++            uint8_t tmp[48];
++            void *p = lock_user(VERIFY_WRITE, arg, sizeof(tmp), 1);
++            if (!p) {
++                *out_ret = -TARGET_EFAULT;
++                return true;
++            }
++            memcpy(tmp, p, sizeof(tmp));
++            abi_long ret = get_errno(safe_ioctl(fd, cmd, tmp));
++            if (!is_error(ret)) {
++                memcpy(p, tmp, sizeof(tmp));
++                unlock_user(p, arg, sizeof(tmp));
++            } else {
++                unlock_user(p, arg, 0);
++            }
++            *out_ret = ret;
++            return true;
++        }
++        if (cmd == 0xc0383e04u) { /* SYNC_IOC_FILE_INFO (56 bytes, u64 ptr @48) */
++            uint8_t tmp[56];
++            void *p = lock_user(VERIFY_WRITE, arg, sizeof(tmp), 1);
++            if (!p) {
++                *out_ret = -TARGET_EFAULT;
++                return true;
++            }
++            memcpy(tmp, p, sizeof(tmp));
++            uint64_t g_finfo = 0;
++            memcpy(&g_finfo, tmp + 48, 8);
++            if (g_finfo) {
++                uint64_t h_finfo = (uint64_t)(uintptr_t)g2h_untagged((abi_ulong)g_finfo);
++                memcpy(tmp + 48, &h_finfo, 8);
++            }
++            abi_long ret = get_errno(safe_ioctl(fd, cmd, tmp));
++            memcpy(tmp + 48, &g_finfo, 8);
++            if (!is_error(ret)) {
++                memcpy(p, tmp, sizeof(tmp));
++                unlock_user(p, arg, sizeof(tmp));
++            } else {
++                unlock_user(p, arg, 0);
++            }
++            *out_ret = ret;
++            return true;
++        }
++    }
++
++    return false;
++}
++
+ /* ??? Implement proper locking for ioctls.  */
+ /* do_ioctl() Must return target values and target errnos. */
+ static abi_long do_ioctl(int fd, int cmd, abi_long arg)
+@@ -5721,6 +6124,10 @@
+     int target_size;
+     void *argptr;
+ 
++    if (do_ioctl_android(fd, (uint32_t)cmd, arg, &ret)) {
++        return ret;
++    }
++
+     ie = ioctl_entries;
+     for(;;) {
+         if (ie->target_cmd == 0) {
+@@ -6849,6 +7256,26 @@
+             return ret;
+         }
+ 
++    case 0x53564d41: /* PR_SET_VMA */
++        if (arg2 == 0 /* PR_SET_VMA_ANON_NAME */) {
++            const char *name = NULL;
++            if (arg5 != 0) {
++                name = lock_user_string(arg5);
++                if (!name) {
++                    return -TARGET_EFAULT;
++                }
++            }
++            ret = get_errno(prctl(0x53564d41, 0,
++                                  (uintptr_t)g2h_untagged(arg3),
++                                  (unsigned long)arg4,
++                                  (uintptr_t)name));
++            if (name) {
++                unlock_user((void *)name, arg5, 0);
++            }
++            return ret;
++        }
++        return -TARGET_EINVAL;
++
+     case PR_GET_TID_ADDRESS:
+         {
+             TaskState *ts = get_task_state(env_cpu(env));

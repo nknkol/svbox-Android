@@ -40,17 +40,241 @@ struct CreateSegmentChip {
   }
 }
 
-function emptyImageStatus(id: string, builtIn: boolean): ImageItemStatus {
+function emptyImageStatus(id: string, supports32Bit: boolean): ImageItemStatus {
   return {
     id: id,
-    installed: builtIn,
+    installed: false,
     installedPath: '',
     installedMb: 0,
+    canDeleteInstalled: false,
     hasArchive: false,
     archivePath: '',
     archiveMb: 0,
-    builtIn: builtIn,
+    supports32Bit: supports32Bit,
   };
+}
+
+@Component
+struct ImageDownloadCard {
+  @Prop title: string = '';
+  @Prop desc: string = '';
+  @Prop archTag: string = '';
+  @Prop supports32Bit: boolean = false;
+  @Prop gmsTag: string = '';
+  @Prop estSizeLabel: string = '';
+  @Prop selected: boolean = false;
+  @Prop installed: boolean = false;
+  @Prop canDeleteInstalled: boolean = false;
+  @Prop installedMb: number = 0;
+  @Prop hasArchive: boolean = false;
+  @Prop archiveMb: number = 0;
+  @Prop isDownloading: boolean = false;
+  @Prop isAnyDownloading: boolean = false;
+  @Prop downloadPercent: number = 0;
+  @Prop downloadDetail: string = '';
+  @Prop downloadReceivedMb: number = 0;
+  @Prop downloadTotalMb: number = 0;
+
+  onSelect: () => void = (): void => {};
+  onDownload: () => void = (): void => {};
+  onCancel: () => void = (): void => {};
+  onDeleteArchive: () => void = (): void => {};
+  onDeleteInstalled: () => void = (): void => {};
+
+  private formatSizeTag(mb: number): string {
+    if (mb <= 0.05) return '';
+    return formatDiskSize(mb);
+  }
+
+  build() {
+    Column({ space: Spacing.SM }) {
+      Row({ space: Spacing.SM }) {
+        Column({ space: 4 }) {
+          Flex({
+            wrap: FlexWrap.Wrap,
+            alignItems: ItemAlign.Center,
+            space: { main: { value: Spacing.XS, unit: LengthUnit.VP }, cross: { value: Spacing.XS, unit: LengthUnit.VP } }
+          }) {
+            Text(this.title)
+              .fontSize(FontSize.BODY_MD)
+              .fontWeight(FontWeight.Medium)
+              .fontColor(this.selected ? $r('sys.color.font_emphasize') : $r('sys.color.font_primary'))
+
+            if (this.archTag.length > 0) {
+              Text(this.archTag)
+                .fontSize(FontSize.MICRO)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.supports32Bit ? $r('sys.color.font_emphasize') : $r('sys.color.font_secondary'))
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(Radius.BADGE)
+                .backgroundColor(this.supports32Bit
+                  ? $r('sys.color.comp_emphasize_tertiary')
+                  : $r('sys.color.comp_background_tertiary'))
+            }
+
+            if (this.gmsTag.length > 0) {
+              Text(this.gmsTag)
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_secondary'))
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(Radius.BADGE)
+                .backgroundColor($r('sys.color.comp_background_tertiary'))
+            }
+
+            if (this.installed) {
+              Text(this.installedMb > 0.05 ? `已就绪 · ${this.formatSizeTag(this.installedMb)}` : '已就绪')
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.confirm'))
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(Radius.BADGE)
+                .backgroundColor($r('sys.color.comp_background_tertiary'))
+            } else if (this.hasArchive) {
+              Text(`已缓存安装包 · ${this.formatSizeTag(this.archiveMb)}`)
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_emphasize'))
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(Radius.BADGE)
+                .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+            } else {
+              Text(`未下载 · ${this.estSizeLabel}`)
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_tertiary'))
+                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                .borderRadius(Radius.BADGE)
+                .backgroundColor($r('sys.color.comp_background_tertiary'))
+            }
+          }
+
+          Text(this.desc)
+            .fontSize(FontSize.MICRO)
+            .fontColor($r('sys.color.font_tertiary'))
+            .lineHeight(16)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+
+        if (this.selected) {
+          SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+            .fontSize(IconSize.SM)
+            .fontColor([$r('sys.color.icon_emphasize')])
+        }
+      }
+      .width('100%')
+      .alignItems(VerticalAlign.Top)
+
+      if (this.isDownloading) {
+        Column({ space: Spacing.XS }) {
+          Row({ space: Spacing.SM }) {
+            Text(this.downloadDetail)
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_emphasize'))
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.downloadTotalMb > 0) {
+              Text(`${this.downloadReceivedMb.toFixed(1)} / ${this.downloadTotalMb.toFixed(0)} MB`)
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_secondary'))
+            }
+            Button('取消', { type: ButtonType.Normal })
+              .height(24)
+              .padding({ left: Spacing.SM, right: Spacing.SM })
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.warning'))
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+              .borderRadius(Radius.SM)
+              .onClick(() => {
+                this.onCancel();
+              })
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Progress({ value: this.downloadPercent, total: 100, type: ProgressType.Linear })
+            .width('100%')
+            .height(4)
+            .color($r('sys.color.brand'))
+            .backgroundColor($r('sys.color.comp_background_tertiary'))
+        }
+        .width('100%')
+      } else {
+        Flex({
+          wrap: FlexWrap.Wrap,
+          space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.XS, unit: LengthUnit.VP } }
+        }) {
+          if (!this.installed) {
+            Button(this.hasArchive ? '解压本地安装包' : '下载并安装', { type: ButtonType.Normal })
+              .height(26)
+              .padding({ left: Spacing.MD, right: Spacing.MD })
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_on_primary'))
+              .backgroundColor($r('sys.color.brand'))
+              .borderRadius(Radius.SM)
+              .enabled(!this.isAnyDownloading)
+              .opacity(!this.isAnyDownloading ? 1.0 : 0.45)
+              .onClick(() => {
+                this.onDownload();
+              })
+          } else {
+            Button('重新下载/校验', { type: ButtonType.Normal })
+              .height(26)
+              .padding({ left: Spacing.SM, right: Spacing.SM })
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_secondary'))
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+              .borderRadius(Radius.SM)
+              .enabled(!this.isAnyDownloading)
+              .opacity(!this.isAnyDownloading ? 1.0 : 0.45)
+              .onClick(() => {
+                this.onDownload();
+              })
+          }
+          if (this.hasArchive) {
+            Button(`删安装包 (${this.formatSizeTag(this.archiveMb)})`, { type: ButtonType.Normal })
+              .height(26)
+              .padding({ left: Spacing.SM, right: Spacing.SM })
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_secondary'))
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+              .borderRadius(Radius.SM)
+              .enabled(!this.isAnyDownloading)
+              .onClick(() => {
+                this.onDeleteArchive();
+              })
+          }
+          if (this.installed && this.canDeleteInstalled) {
+            Button(`删除已解压 (${this.formatSizeTag(this.installedMb)})`, { type: ButtonType.Normal })
+              .height(26)
+              .padding({ left: Spacing.SM, right: Spacing.SM })
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.warning'))
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+              .borderRadius(Radius.SM)
+              .enabled(!this.isAnyDownloading)
+              .onClick(() => {
+                this.onDeleteInstalled();
+              })
+          }
+        }
+        .width('100%')
+      }
+    }
+    .width('100%')
+    .padding(Spacing.MD)
+    .borderRadius(Radius.CARD)
+    .backgroundColor(this.selected
+      ? $r('sys.color.comp_emphasize_tertiary')
+      : $r('sys.color.comp_background_primary'))
+    .border({
+      width: this.selected ? 1.5 : 0.6,
+      color: this.selected ? $r('sys.color.brand') : $r('sys.color.comp_divider')
+    })
+    .animation({ duration: Motion.DUR_SHORT, curve: Motion.SPRING_SNAPPY })
+    .hoverEffect(HoverEffect.Highlight)
+    .onClick(() => {
+      this.onSelect();
+    })
+  }
 }
 
 @Component
@@ -73,10 +297,12 @@ export struct CreateInstanceSheet {
   @State private namePrefix: string = '';
 
   // Image & GMS layer selection + download management
+  // Default: Redroid 14 pure 64-bit without GMS (neither microG nor closed-source GMS)
   @State private baseImageId: string = 'redroid14';
   @State private gmsMode: string = 'none';
   @State private keepArchiveAfterExtract: boolean = true;
-  @State private statusRedroid: ImageItemStatus = emptyImageStatus('redroid14', true);
+  @State private statusRedroid: ImageItemStatus = emptyImageStatus('redroid14', false);
+  @State private statusRedroid3264: ImageItemStatus = emptyImageStatus('redroid14_3264', true);
   @State private statusAospPlay: ImageItemStatus = emptyImageStatus('aosp14_play', false);
   @State private statusGmsFull: ImageItemStatus = emptyImageStatus('gms_full', false);
   @State private statusMicrog: ImageItemStatus = emptyImageStatus('gms_microg', false);
@@ -99,6 +325,7 @@ export struct CreateInstanceSheet {
       for (let i: number = 0; i < list.length; i++) {
         const item: ImageItemStatus = list[i];
         if (item.id === 'redroid14') this.statusRedroid = item;
+        else if (item.id === 'redroid14_3264') this.statusRedroid3264 = item;
         else if (item.id === 'aosp14_play') this.statusAospPlay = item;
         else if (item.id === 'gms_full') this.statusGmsFull = item;
         else if (item.id === 'gms_microg') this.statusMicrog = item;
@@ -111,6 +338,7 @@ export struct CreateInstanceSheet {
 
   private getStatusForItem(itemId: string): ImageItemStatus {
     if (itemId === 'redroid14') return this.statusRedroid;
+    if (itemId === 'redroid14_3264') return this.statusRedroid3264;
     if (itemId === 'aosp14_play') return this.statusAospPlay;
     if (itemId === 'gms_full') return this.statusGmsFull;
     return this.statusMicrog;
@@ -145,8 +373,8 @@ export struct CreateInstanceSheet {
     await this.refreshImageStatuses();
 
     if (res === 'OK') {
-      if (itemId === 'aosp14_play') {
-        this.baseImageId = 'aosp14_play';
+      if (itemId === 'redroid14' || itemId === 'redroid14_3264' || itemId === 'aosp14_play') {
+        this.baseImageId = itemId;
       } else if (itemId === 'gms_full') {
         this.gmsMode = 'full';
       } else if (itemId === 'gms_microg') {
@@ -184,7 +412,7 @@ export struct CreateInstanceSheet {
     const ok: boolean = await imageManager.deleteInstalled(st);
     await this.refreshImageStatuses();
     if (ok) {
-      if (itemId === 'aosp14_play' && this.baseImageId === 'aosp14_play') {
+      if ((itemId === 'aosp14_play' || itemId === 'redroid14_3264') && this.baseImageId === itemId) {
         this.baseImageId = 'redroid14';
       } else if (itemId === 'gms_full' && this.gmsMode === 'full') {
         this.gmsMode = 'none';
@@ -204,179 +432,6 @@ export struct CreateInstanceSheet {
     } catch (_e) {
       fn();
     }
-  }
-
-  private formatSizeTag(mb: number): string {
-    if (mb <= 0.05) return '';
-    return formatDiskSize(mb);
-  }
-
-  @Builder
-  private imageDownloadCard(
-    itemId: string,
-    title: string,
-    desc: string,
-    estSizeLabel: string,
-    selected: boolean,
-    status: ImageItemStatus,
-    onSelect: () => void
-  ) {
-    Column({ space: Spacing.SM }) {
-      Row({ space: Spacing.SM }) {
-        Column({ space: 2 }) {
-          Row({ space: Spacing.SM }) {
-            Text(title)
-              .fontSize(FontSize.BODY_MD)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(selected ? $r('sys.color.font_emphasize') : $r('sys.color.font_primary'))
-            if (status.builtIn) {
-              Text('已内置')
-                .fontSize(FontSize.MICRO)
-                .fontColor($r('sys.color.confirm'))
-                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                .borderRadius(Radius.BADGE)
-                .backgroundColor($r('sys.color.comp_background_tertiary'))
-            } else if (status.installed) {
-              Text(status.installedMb > 0.05 ? `已就绪 · ${this.formatSizeTag(status.installedMb)}` : '已就绪')
-                .fontSize(FontSize.MICRO)
-                .fontColor($r('sys.color.confirm'))
-                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                .borderRadius(Radius.BADGE)
-                .backgroundColor($r('sys.color.comp_background_tertiary'))
-            } else if (status.hasArchive) {
-              Text(`已缓存安装包 · ${this.formatSizeTag(status.archiveMb)}`)
-                .fontSize(FontSize.MICRO)
-                .fontColor($r('sys.color.font_emphasize'))
-                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                .borderRadius(Radius.BADGE)
-                .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
-            } else {
-              Text(`未下载 · ${estSizeLabel}`)
-                .fontSize(FontSize.MICRO)
-                .fontColor($r('sys.color.font_tertiary'))
-                .padding({ left: 6, right: 6, top: 1, bottom: 1 })
-                .borderRadius(Radius.BADGE)
-                .backgroundColor($r('sys.color.comp_background_tertiary'))
-            }
-          }
-          .alignItems(VerticalAlign.Center)
-
-          Text(desc)
-            .fontSize(FontSize.MICRO)
-            .fontColor($r('sys.color.font_tertiary'))
-            .lineHeight(16)
-        }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
-
-        if (selected) {
-          SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
-            .fontSize(IconSize.SM)
-            .fontColor([$r('sys.color.icon_emphasize')])
-        }
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Top)
-
-      if (this.activeDownloadId === itemId) {
-        Column({ space: Spacing.XS }) {
-          Row({ space: Spacing.SM }) {
-            Text(this.downloadDetail)
-              .fontSize(FontSize.MICRO)
-              .fontColor($r('sys.color.font_emphasize'))
-              .layoutWeight(1)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-            if (this.downloadTotalMb > 0) {
-              Text(`${this.downloadReceivedMb.toFixed(1)} / ${this.downloadTotalMb.toFixed(0)} MB`)
-                .fontSize(FontSize.MICRO)
-                .fontColor($r('sys.color.font_secondary'))
-            }
-            Button('取消', { type: ButtonType.Normal })
-              .height(24)
-              .padding({ left: Spacing.SM, right: Spacing.SM })
-              .fontSize(FontSize.MICRO)
-              .fontColor($r('sys.color.warning'))
-              .backgroundColor($r('sys.color.comp_background_tertiary'))
-              .borderRadius(Radius.SM)
-              .onClick(() => {
-                this.cancelImageDownload();
-              })
-          }
-          .width('100%')
-          .alignItems(VerticalAlign.Center)
-
-          Progress({ value: this.downloadPercent, total: 100, type: ProgressType.Linear })
-            .width('100%')
-            .height(4)
-            .color($r('sys.color.brand'))
-            .backgroundColor($r('sys.color.comp_background_tertiary'))
-        }
-        .width('100%')
-      } else if (!status.builtIn) {
-        Flex({
-          wrap: FlexWrap.Wrap,
-          space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.XS, unit: LengthUnit.VP } }
-        }) {
-          if (!status.installed) {
-            Button(status.hasArchive ? '解压本地安装包' : '下载并安装', { type: ButtonType.Normal })
-              .height(26)
-              .padding({ left: Spacing.MD, right: Spacing.MD })
-              .fontSize(FontSize.MICRO)
-              .fontColor($r('sys.color.font_on_primary'))
-              .backgroundColor($r('sys.color.brand'))
-              .borderRadius(Radius.SM)
-              .enabled(this.activeDownloadId.length === 0)
-              .opacity(this.activeDownloadId.length === 0 ? 1.0 : 0.45)
-              .onClick(() => {
-                this.startImageDownload(itemId);
-              })
-          }
-          if (status.hasArchive) {
-            Button(`删安装包 (${this.formatSizeTag(status.archiveMb)})`, { type: ButtonType.Normal })
-              .height(26)
-              .padding({ left: Spacing.SM, right: Spacing.SM })
-              .fontSize(FontSize.MICRO)
-              .fontColor($r('sys.color.font_secondary'))
-              .backgroundColor($r('sys.color.comp_background_tertiary'))
-              .borderRadius(Radius.SM)
-              .enabled(this.activeDownloadId.length === 0)
-              .onClick(() => {
-                this.handleDeleteArchive(itemId);
-              })
-          }
-          if (status.installed) {
-            Button(`删除已解压 (${this.formatSizeTag(status.installedMb)})`, { type: ButtonType.Normal })
-              .height(26)
-              .padding({ left: Spacing.SM, right: Spacing.SM })
-              .fontSize(FontSize.MICRO)
-              .fontColor($r('sys.color.warning'))
-              .backgroundColor($r('sys.color.comp_background_tertiary'))
-              .borderRadius(Radius.SM)
-              .enabled(this.activeDownloadId.length === 0)
-              .onClick(() => {
-                this.handleDeleteInstalled(itemId);
-              })
-          }
-        }
-        .width('100%')
-      }
-    }
-    .width('100%')
-    .padding(Spacing.MD)
-    .borderRadius(Radius.CARD)
-    .backgroundColor(selected
-      ? $r('sys.color.comp_emphasize_tertiary')
-      : $r('sys.color.comp_background_primary'))
-    .border({
-      width: selected ? 1.5 : 0.6,
-      color: selected ? $r('sys.color.brand') : $r('sys.color.comp_divider')
-    })
-    .animation({ duration: Motion.DUR_SHORT, curve: Motion.SPRING_SNAPPY })
-    .hoverEffect(HoverEffect.Highlight)
-    .onClick(() => {
-      this.animateSelection(onSelect);
-    })
   }
 
   @Builder
@@ -622,27 +677,85 @@ export struct CreateInstanceSheet {
             .width('100%')
             .alignItems(VerticalAlign.Center)
 
-            this.imageDownloadCard(
-              'redroid14',
-              'Redroid 14 ARM64（API 34 · 默认推荐）',
-              '内置轻量镜像，原生 Maleoon Vulkan 硬件加速与自由多窗支持，开机即用',
-              '内置',
-              this.baseImageId === 'redroid14',
-              this.statusRedroid,
-              () => { this.baseImageId = 'redroid14'; }
-            )
+            ImageDownloadCard({
+              title: 'Redroid 14 ARM64（默认推荐）',
+              desc: 'Docker Hub redroid:14.0.0_64only-latest · 纯净无 GMS，轻量原生 64 位 Maleoon Vulkan 加速与自由多窗',
+              archTag: '仅 64 位',
+              supports32Bit: false,
+              gmsTag: '无 GMS',
+              estSizeLabel: '约 643 MB',
+              selected: this.baseImageId === 'redroid14',
+              installed: this.statusRedroid.installed,
+              canDeleteInstalled: this.statusRedroid.canDeleteInstalled,
+              installedMb: this.statusRedroid.installedMb,
+              hasArchive: this.statusRedroid.hasArchive,
+              archiveMb: this.statusRedroid.archiveMb,
+              isDownloading: this.activeDownloadId === 'redroid14',
+              isAnyDownloading: this.activeDownloadId.length > 0,
+              downloadPercent: this.downloadPercent,
+              downloadDetail: this.downloadDetail,
+              downloadReceivedMb: this.downloadReceivedMb,
+              downloadTotalMb: this.downloadTotalMb,
+              onSelect: () => { this.animateSelection(() => { this.baseImageId = 'redroid14'; }); },
+              onDownload: () => { this.startImageDownload('redroid14'); },
+              onCancel: () => { this.cancelImageDownload(); },
+              onDeleteArchive: () => { this.handleDeleteArchive('redroid14'); },
+              onDeleteInstalled: () => { this.handleDeleteInstalled('redroid14'); },
+            })
 
-            this.imageDownloadCard(
-              'aosp14_play',
-              'Android 14 Google Play 官方镜像（ARM64 · API 34）',
-              '直连 dl.google.com 下载官方镜像并支持独立删除安装包/镜像（底座启动适配中，当前创建后将优先以 Redroid 14 运行）',
-              '约 1.44 GB',
-              this.baseImageId === 'aosp14_play',
-              this.statusAospPlay,
-              () => { this.baseImageId = 'aosp14_play'; }
-            )
+            ImageDownloadCard({
+              title: 'Redroid 14 ARM64 + ARM32（多架构兼容）',
+              desc: 'Docker Hub redroid:14.0.0-latest · 纯净无 GMS，内置 zygote32 与 32 位运行库，配合用户态二进制翻译运行 32 位应用',
+              archTag: '支持 32/64 位',
+              supports32Bit: true,
+              gmsTag: '无 GMS',
+              estSizeLabel: '约 763 MB',
+              selected: this.baseImageId === 'redroid14_3264',
+              installed: this.statusRedroid3264.installed,
+              canDeleteInstalled: this.statusRedroid3264.canDeleteInstalled,
+              installedMb: this.statusRedroid3264.installedMb,
+              hasArchive: this.statusRedroid3264.hasArchive,
+              archiveMb: this.statusRedroid3264.archiveMb,
+              isDownloading: this.activeDownloadId === 'redroid14_3264',
+              isAnyDownloading: this.activeDownloadId.length > 0,
+              downloadPercent: this.downloadPercent,
+              downloadDetail: this.downloadDetail,
+              downloadReceivedMb: this.downloadReceivedMb,
+              downloadTotalMb: this.downloadTotalMb,
+              onSelect: () => { this.animateSelection(() => { this.baseImageId = 'redroid14_3264'; }); },
+              onDownload: () => { this.startImageDownload('redroid14_3264'); },
+              onCancel: () => { this.cancelImageDownload(); },
+              onDeleteArchive: () => { this.handleDeleteArchive('redroid14_3264'); },
+              onDeleteInstalled: () => { this.handleDeleteInstalled('redroid14_3264'); },
+            })
 
-            Text('Google 服务扩展层（只读 Overlay，不改动基础镜像）')
+            ImageDownloadCard({
+              title: 'Android 14 Google Play 官方镜像（API 34）',
+              desc: '直连 dl.google.com 下载官方镜像，支持 64 位大文件流式解压与独立清理（raw .img 底座转换适配中，当前启动时若无 rootfs 将回退 Redroid 14）',
+              archTag: '仅 64 位',
+              supports32Bit: false,
+              gmsTag: '含官方 Play',
+              estSizeLabel: '约 1.44 GB',
+              selected: this.baseImageId === 'aosp14_play',
+              installed: this.statusAospPlay.installed,
+              canDeleteInstalled: this.statusAospPlay.canDeleteInstalled,
+              installedMb: this.statusAospPlay.installedMb,
+              hasArchive: this.statusAospPlay.hasArchive,
+              archiveMb: this.statusAospPlay.archiveMb,
+              isDownloading: this.activeDownloadId === 'aosp14_play',
+              isAnyDownloading: this.activeDownloadId.length > 0,
+              downloadPercent: this.downloadPercent,
+              downloadDetail: this.downloadDetail,
+              downloadReceivedMb: this.downloadReceivedMb,
+              downloadTotalMb: this.downloadTotalMb,
+              onSelect: () => { this.animateSelection(() => { this.baseImageId = 'aosp14_play'; }); },
+              onDownload: () => { this.startImageDownload('aosp14_play'); },
+              onCancel: () => { this.cancelImageDownload(); },
+              onDeleteArchive: () => { this.handleDeleteArchive('aosp14_play'); },
+              onDeleteInstalled: () => { this.handleDeleteInstalled('aosp14_play'); },
+            })
+
+            Text('Google 服务扩展层（默认关闭 · 可按需叠加只读 Overlay）')
               .fontSize(FontSize.CAPTION)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.font_secondary'))
@@ -650,7 +763,7 @@ export struct CreateInstanceSheet {
 
             Row({ space: Spacing.SM }) {
               CreateSegmentChip({
-                label: '不启用（纯净）',
+                label: '不启用（默认纯净）',
                 active: this.gmsMode === 'none',
                 onTap: () => { this.animateSelection(() => { this.gmsMode = 'none'; }); }
               })
@@ -668,25 +781,57 @@ export struct CreateInstanceSheet {
             .width('100%')
 
             if (this.gmsMode === 'microg') {
-              this.imageDownloadCard(
-                'gms_microg',
-                '轻量开源 microG（GmsCore + GSF + FakeStore）',
-                '免 Google 官方设备认证，低内存占用；适合基础推送与开源替代场景',
-                '约 108 MB',
-                true,
-                this.statusMicrog,
-                () => { this.gmsMode = 'microg'; }
-              )
+              ImageDownloadCard({
+                title: '轻量开源 microG（GmsCore + GSF + FakeStore）',
+                desc: '免 Google 官方设备认证，低内存占用；适合基础推送与开源替代场景',
+                archTag: '扩展层',
+                supports32Bit: false,
+                gmsTag: '开源',
+                estSizeLabel: '约 108 MB',
+                selected: true,
+                installed: this.statusMicrog.installed,
+                canDeleteInstalled: this.statusMicrog.canDeleteInstalled,
+                installedMb: this.statusMicrog.installedMb,
+                hasArchive: this.statusMicrog.hasArchive,
+                archiveMb: this.statusMicrog.archiveMb,
+                isDownloading: this.activeDownloadId === 'gms_microg',
+                isAnyDownloading: this.activeDownloadId.length > 0,
+                downloadPercent: this.downloadPercent,
+                downloadDetail: this.downloadDetail,
+                downloadReceivedMb: this.downloadReceivedMb,
+                downloadTotalMb: this.downloadTotalMb,
+                onSelect: () => { this.gmsMode = 'microg'; },
+                onDownload: () => { this.startImageDownload('gms_microg'); },
+                onCancel: () => { this.cancelImageDownload(); },
+                onDeleteArchive: () => { this.handleDeleteArchive('gms_microg'); },
+                onDeleteInstalled: () => { this.handleDeleteInstalled('gms_microg'); },
+              })
             } else if (this.gmsMode === 'full') {
-              this.imageDownloadCard(
-                'gms_full',
-                '完整 GMS 扩展层（MindTheGapps 14 · Google Play 商店）',
-                '完整 Play 服务与 Play 商店；首次使用支持内置一键官方认证向导及认证 ID 备份/导入',
-                '约 412 MB',
-                true,
-                this.statusGmsFull,
-                () => { this.gmsMode = 'full'; }
-              )
+              ImageDownloadCard({
+                title: '完整 GMS 扩展层（MindTheGapps 14 · Google Play 商店）',
+                desc: '完整 Play 服务与 Play 商店；首次使用支持内置一键官方认证向导及认证 ID 备份/导入',
+                archTag: '扩展层',
+                supports32Bit: false,
+                gmsTag: '闭源官方',
+                estSizeLabel: '约 412 MB',
+                selected: true,
+                installed: this.statusGmsFull.installed,
+                canDeleteInstalled: this.statusGmsFull.canDeleteInstalled,
+                installedMb: this.statusGmsFull.installedMb,
+                hasArchive: this.statusGmsFull.hasArchive,
+                archiveMb: this.statusGmsFull.archiveMb,
+                isDownloading: this.activeDownloadId === 'gms_full',
+                isAnyDownloading: this.activeDownloadId.length > 0,
+                downloadPercent: this.downloadPercent,
+                downloadDetail: this.downloadDetail,
+                downloadReceivedMb: this.downloadReceivedMb,
+                downloadTotalMb: this.downloadTotalMb,
+                onSelect: () => { this.gmsMode = 'full'; },
+                onDownload: () => { this.startImageDownload('gms_full'); },
+                onCancel: () => { this.cancelImageDownload(); },
+                onDeleteArchive: () => { this.handleDeleteArchive('gms_full'); },
+                onDeleteInstalled: () => { this.handleDeleteInstalled('gms_full'); },
+              })
             }
           }
           .width('100%')
@@ -904,6 +1049,13 @@ export struct CreateInstanceSheet {
           .hoverEffect(HoverEffect.Highlight)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
+            const selectedImg: ImageItemStatus = this.getStatusForItem(this.baseImageId);
+            if (!selectedImg.installed) {
+              this.onToast(selectedImg.hasArchive
+                ? '所选系统镜像尚未解压，请先点击卡片上的「解压本地安装包」'
+                : '所选系统镜像尚未下载，请先点击卡片上的「下载并安装」');
+              return;
+            }
             if (this.gmsMode === 'full' && !this.statusGmsFull.installed) {
               this.onToast('请先点击上方「下载并安装」准备完整 GMS 扩展层，或切换为不启用');
               return;
