@@ -4,9 +4,14 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #ifndef OHOS_BRIDGE_HEADLESS
 #include <native_window/external_window.h>
@@ -48,7 +53,23 @@ public:
 
 private:
     GfxstreamBridge() = default;
+    ~GfxstreamBridge();
     bool EnsureLoadedLocked();
+    void EnsureWinWorkerLocked();
+    void WinWorkerLoop();
+    void ClearPendingWindowLocked();
+    void SetPendingWindowLocked(OHNativeWindow* window, int32_t w, int32_t h);
+
+    struct WindowOp {
+        enum class Kind { Set, Clear };
+        Kind kind = Kind::Clear;
+        int32_t slot = 0;
+        OHNativeWindow* window = nullptr;
+        int32_t w = 0;
+        int32_t h = 0;
+        std::shared_ptr<std::promise<void>> done;
+    };
+    void EnqueueWindowOp(WindowOp op, int32_t waitTimeoutMs);
 
     mutable std::mutex mu_;
     void* dlHandle_ = nullptr;
@@ -66,12 +87,25 @@ private:
     void (*fnGetDisplayStats_)(int32_t, SvboxGfxDisplayStats*) = nullptr;
     int (*fnReadDisplayRgba_)(int32_t, void*, uint32_t, int32_t*, int32_t*) = nullptr;
 
+    std::atomic<void (*)(int)> fnSetVisibleAtomic_{nullptr};
+    std::atomic<void (*)(int32_t, int)> fnSetDisplayVisibleAtomic_{nullptr};
+    std::atomic<void (*)(SvboxGfxStats*)> fnGetStatsAtomic_{nullptr};
+    std::atomic<void (*)(int32_t, SvboxGfxDisplayStats*)> fnGetDisplayStatsAtomic_{nullptr};
+
+    std::mutex winMu_;
+    std::condition_variable winCv_;
+    std::deque<WindowOp> winQueue_;
+    bool winWorkerStarted_ = false;
+    bool winWorkerStop_ = false;
+    std::thread winWorker_;
+
     std::atomic<bool> active_{false};
     OHNativeWindow* pendingWindow_ = nullptr;
     int32_t pendingW_ = 0;
     int32_t pendingH_ = 0;
-    int32_t fbW_ = 720;
-    int32_t fbH_ = 1280;
+    std::atomic<int32_t> fbW_{720};
+    std::atomic<int32_t> fbH_{1280};
     int32_t targetHz_ = 60;
+    mutable std::mutex metaMu_;
     std::string lastError_;
 };
