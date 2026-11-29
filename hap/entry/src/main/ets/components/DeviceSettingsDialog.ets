@@ -1,4 +1,7 @@
+import { common } from '@kit.AbilityKit';
 import { LengthUnit } from '@kit.ArkUI';
+import { pasteboard } from '@kit.BasicServicesKit';
+import { fileIo, picker } from '@kit.CoreFileKit';
 import native, { RuntimeStatus } from 'libentry.so';
 import {
   computeDpiForSize,
@@ -25,6 +28,7 @@ import {
   formatGpuModeLabel,
   formatSyscallModeLabel,
   normalizeDiskLimitGb,
+  normalizeGmsMode,
   normalizeSyscallMode,
   profileToCpuCores
 } from '../model/InstanceModel';
@@ -138,11 +142,14 @@ struct SettingsDiagRow {
 export struct DeviceSettingsSheet {
   instance: DeviceInstance | undefined = undefined;
   filesDir: string = '';
+  backupDir: string = '/storage/Users/currentUser/Download/svbox-backups';
   isInstanceRunning: boolean = false;
   compactLayout: boolean = false;
   onSave: (updated: DeviceInstance) => void = (): void => {};
   onCancel: () => void = (): void => {};
   onToast: (msg: string) => void = (): void => {};
+  onOpenGmsRegister: () => void = (): void => {};
+  onResetGmsCache: () => void = (): void => {};
 
   @State private activeTab: string = 'perf';
   @State private activeMainTabIndex: number = 0;
@@ -162,6 +169,7 @@ export struct DeviceSettingsSheet {
   @State private draftEnableAudio: boolean = true;
   @State private draftEnableRoot: boolean = true;
   @State private draftEnableGms: boolean = false;
+  @State private draftGmsMode: string = 'none';
   @State private draftKeepAlive: boolean = true;
   @State private draftPreventSleep: boolean = false;
   @State private draftAutoGamepad: boolean = true;
@@ -171,6 +179,11 @@ export struct DeviceSettingsSheet {
   @State private draftAdbPort: number = 5555;
 
   @State private diskUsageMb: number = 0;
+  @State private loadingDisk: boolean = false;
+  @State private diskMeasured: boolean = false;
+  @State private gsfAndroidId: string = '';
+  @State private gsfBackups: string[] = [];
+  @State private gsfBusy: boolean = false;
   @State private shareDir: string = '/storage/Users/currentUser/Download/svbox-share';
   @State private cleaningDisk: boolean = false;
   @State private diagStatus: RuntimeStatus | undefined = undefined;
@@ -203,7 +216,8 @@ export struct DeviceSettingsSheet {
       this.draftDpi = this.instance.dpi;
       this.draftEnableAudio = this.instance.enableAudio;
       this.draftEnableRoot = this.instance.enableRoot;
-      this.draftEnableGms = this.instance.enableGms === true;
+      this.draftGmsMode = normalizeGmsMode(this.instance.gmsMode, this.instance.enableGms);
+      this.draftEnableGms = this.draftGmsMode !== 'none';
       this.draftKeepAlive = this.instance.keepAlive;
       this.draftPreventSleep = this.instance.preventSleep;
       this.draftAutoGamepad = this.instance.autoGamepad;
@@ -212,7 +226,7 @@ export struct DeviceSettingsSheet {
       this.draftModel = this.instance.deviceModel;
       this.draftAdbPort = this.instance.adbPort;
     }
-    this.refreshDiagnosticsAndDisk();
+    this.refreshLightState();
   }
 
   private switchTab(tabKey: string, idx: number): void {
@@ -229,8 +243,13 @@ export struct DeviceSettingsSheet {
       this.activeTab = tabKey;
       this.activeMainTabIndex = idx;
     }
-    if (tabKey === 'disk' || tabKey === 'diag') {
-      this.refreshDiagnosticsAndDisk();
+    if (tabKey === 'disk') {
+      this.refreshDiskUsageAsync();
+    } else if (tabKey === 'diag') {
+      this.refreshFullDiagAsync();
+    } else if (tabKey === 'other') {
+      this.refreshLightState();
+      this.refreshGsfBackups();
     }
   }
 
@@ -245,17 +264,190 @@ export struct DeviceSettingsSheet {
     }
   }
 
-  private refreshDiagnosticsAndDisk(): void {
+  private refreshLightState(): void {
     try {
-      const st: RuntimeStatus = native.getStatus();
+      const st: RuntimeStatus = native.getStatus(false);
       this.diagStatus = st;
       if (st.shareDir && st.shareDir.length > 0) {
         this.shareDir = st.shareDir;
       }
       if (this.instance && this.filesDir.length > 0) {
-        this.diskUsageMb = native.getInstanceDiskMb(this.filesDir, this.instance.dataSubdir);
+        this.gsfAndroidId = native.getGsfAndroidId(this.filesDir, this.instance.dataSubdir);
       }
     } catch (_e) {
+    }
+  }
+
+  private refreshGsfBackups(): void {
+    try {
+      if (this.backupDir.length > 0) {
+        this.gsfBackups = native.listGsfBackupFiles(this.backupDir);
+      }
+    } catch (_e) {
+      this.gsfBackups = [];
+    }
+  }
+
+  private async refreshDiskUsageAsync(): Promise<void> {
+    if (!this.instance || this.filesDir.length === 0 || this.loadingDisk) return;
+    this.loadingDisk = true;
+    try {
+      const mb: number = await native.getInstanceDiskMbAsync(this.filesDir, this.instance.dataSubdir);
+      this.diskUsageMb = mb;
+      this.diskMeasured = true;
+    } catch (_e) {
+    } finally {
+      this.loadingDisk = false;
+    }
+  }
+
+  private async refreshFullDiagAsync(): Promise<void> {
+    try {
+      const st: RuntimeStatus = native.getStatus(true);
+      this.diagStatus = st;
+      if (st.shareDir && st.shareDir.length > 0) {
+        this.shareDir = st.shareDir;
+      }
+    } catch (_e) {
+    }
+    await this.refreshDiskUsageAsync();
+  }
+
+  private formatGsfBackupLabel(fileName: string): string {
+    // Expected: gsf_id_<digits>_<YYYYMMDD_HHMMSS>.tar.gz
+    if (fileName.startsWith('gsf_id_')) {
+      const rest: string = fileName.substring(7);
+      const parts: string[] = rest.split('_');
+      if (parts.length >= 2) {
+        const idPart: string = parts[0];
+        const datePart: string = parts[1];
+        if (datePart.length === 8) {
+          return `ID ${idPart} · ${datePart.substring(0, 4)}-${datePart.substring(4, 6)}-${datePart.substring(6, 8)}`;
+        }
+        return `ID ${idPart}`;
+      }
+    }
+    return fileName;
+  }
+
+  private async exportGsfIdentity(): Promise<void> {
+    if (!this.instance || this.gsfBusy) return;
+    if (this.gsfAndroidId.length === 0) {
+      this.onToast('尚未检测到 GSF 设备 ID，请先开启 GMS 并启动设备联网');
+      return;
+    }
+    this.gsfBusy = true;
+    try {
+      native.ensureDir(this.backupDir);
+      const d: Date = new Date();
+      const stamp: string =
+        `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}_` +
+        `${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
+      const fileName: string = `gsf_id_${this.gsfAndroidId}_${stamp}.tar.gz`;
+      const outPath: string = `${this.backupDir}/${fileName}`;
+      const res: string = await native.exportGsfIdentityAsync(this.filesDir, this.instance.dataSubdir, outPath);
+      if (res.startsWith('OK:')) {
+        this.refreshGsfBackups();
+        this.onToast(`已备份认证 ID 至 ${fileName}`);
+      } else {
+        this.onToast(`备份失败：${res.replace('ERR:', '')}`);
+      }
+    } catch (e) {
+      this.onToast(`备份异常：${String(e)}`);
+    } finally {
+      this.gsfBusy = false;
+    }
+  }
+
+  private async importGsfIdentityFromPath(tarPath: string, deleteAfter: boolean): Promise<void> {
+    if (!this.instance || this.gsfBusy) return;
+    if (this.isInstanceRunning) {
+      this.onToast('请先停止当前设备，再导入已认证的 GSF ID');
+      return;
+    }
+    this.gsfBusy = true;
+    try {
+      const res: string = await native.importGsfIdentityAsync(this.filesDir, this.instance.dataSubdir, tarPath);
+      if (res.startsWith('OK:')) {
+        const importedId: string = res.substring(3);
+        this.gsfAndroidId = importedId;
+        this.onToast(`已成功导入认证 ID：${importedId}，启动设备后自动生效`);
+      } else {
+        this.onToast(`导入失败：${res.replace('ERR:', '')}`);
+      }
+    } catch (e) {
+      this.onToast(`导入异常：${String(e)}`);
+    } finally {
+      if (deleteAfter) {
+        try { fileIo.unlinkSync(tarPath); } catch (_e) {}
+      }
+      this.gsfBusy = false;
+    }
+  }
+
+  private async pickAndImportGsfIdentity(): Promise<void> {
+    if (!this.instance || this.gsfBusy) return;
+    if (this.isInstanceRunning) {
+      this.onToast('请先停止当前设备，再导入已认证的 GSF ID');
+      return;
+    }
+    try {
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+      const opts: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      opts.fileSuffixFilters = ['GSF 认证备份|.gz,.tar'];
+      const uris: string[] = await docPicker.select(opts);
+      if (!uris || uris.length === 0 || !uris[0]) {
+        return;
+      }
+      const srcUri: string = uris[0];
+      const tmpPath: string = `${this.filesDir}/tmp_gsf_import_${Date.now()}.tar.gz`;
+      const srcFile: fileIo.File = fileIo.openSync(srcUri, fileIo.OpenMode.READ_ONLY);
+      const dstFile: fileIo.File = fileIo.openSync(
+        tmpPath,
+        fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
+      );
+      const buf: ArrayBuffer = new ArrayBuffer(131072);
+      try {
+        let n: number = fileIo.readSync(srcFile.fd, buf);
+        while (n > 0) {
+          fileIo.writeSync(dstFile.fd, buf, { length: n });
+          n = fileIo.readSync(srcFile.fd, buf);
+        }
+      } finally {
+        try { fileIo.closeSync(dstFile); } catch (_e) {}
+        try { fileIo.closeSync(srcFile); } catch (_e) {}
+      }
+      await this.importGsfIdentityFromPath(tmpPath, true);
+    } catch (e) {
+      this.onToast(`选择备份文件失败：${String(e)}`);
+    }
+  }
+
+  private async deleteGsfBackupFile(fileName: string): Promise<void> {
+    if (this.gsfBusy) return;
+    const fullPath: string = `${this.backupDir}/${fileName}`;
+    try {
+      const ok: boolean = await native.deleteManagedPathAsync(fullPath);
+      this.refreshGsfBackups();
+      this.onToast(ok ? `已删除备份：${fileName}` : '删除备份失败');
+    } catch (e) {
+      this.onToast(`删除失败：${String(e)}`);
+    }
+  }
+
+  private copyToHostClipboard(txt: string, okToast: string): void {
+    try {
+      const sysPb: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+      const pd: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, txt);
+      sysPb.setData(pd).then(() => {
+        this.onToast(okToast);
+      }).catch(() => {
+        this.onToast('复制到剪贴板失败');
+      });
+    } catch (_e) {
+      this.onToast('复制到剪贴板失败');
     }
   }
 
@@ -277,6 +469,7 @@ export struct DeviceSettingsSheet {
       this.draftEnableAudio = true;
       this.draftEnableRoot = true;
       this.draftEnableGms = false;
+      this.draftGmsMode = 'none';
       this.draftKeepAlive = true;
       this.draftPreventSleep = false;
       this.draftAutoGamepad = true;
@@ -308,7 +501,8 @@ export struct DeviceSettingsSheet {
     next.dpi = this.draftDpi;
     next.enableAudio = this.draftEnableAudio;
     next.enableRoot = this.draftEnableRoot;
-    next.enableGms = this.draftEnableGms;
+    next.gmsMode = this.draftGmsMode;
+    next.enableGms = this.draftGmsMode !== 'none';
     next.keepAlive = this.draftKeepAlive;
     next.preventSleep = this.draftPreventSleep;
     next.autoGamepad = this.draftAutoGamepad;
@@ -785,7 +979,9 @@ export struct DeviceSettingsSheet {
           .layoutWeight(1)
 
           Column({ space: 2 }) {
-            Text(`${formatDiskSize(this.diskUsageMb)} / ${this.draftDiskLimitGb} GB`)
+            Text(this.loadingDisk && !this.diskMeasured
+              ? `计算中... / ${this.draftDiskLimitGb} GB`
+              : `${formatDiskSize(this.diskUsageMb)} / ${this.draftDiskLimitGb} GB`)
               .fontSize(FontSize.TITLE_MD)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('sys.color.font_emphasize'))
@@ -885,7 +1081,7 @@ export struct DeviceSettingsSheet {
             .opacity(this.isInstanceRunning ? 0.45 : 1.0)
             .hoverEffect(HoverEffect.Highlight)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-            .onClick(() => {
+            .onClick(async () => {
               if (!this.instance) return;
               if (this.isInstanceRunning) {
                 this.onToast('请先停止该设备后再执行磁盘清理');
@@ -893,13 +1089,13 @@ export struct DeviceSettingsSheet {
               }
               this.cleaningDisk = true;
               try {
-                const freed: number = native.cleanInstanceCache(this.filesDir, this.instance.dataSubdir);
+                const freed: number = await native.cleanInstanceCacheAsync(this.filesDir, this.instance.dataSubdir);
                 if (freed < 0) {
                   this.onToast('请先停止该设备后再执行磁盘清理');
                   return;
                 }
-                this.diskUsageMb = native.getInstanceDiskMb(this.filesDir, this.instance.dataSubdir);
                 this.onToast(`磁盘清理完成，释放 ${freed.toFixed(1)} MB`);
+                await this.refreshDiskUsageAsync();
               } catch (e) {
                 this.onToast(`清理失败：${String(e)}`);
               } finally {
@@ -1165,14 +1361,254 @@ export struct DeviceSettingsSheet {
   private otherTabBody() {
     Column({ space: Spacing.MD }) {
       Column({ space: Spacing.SM }) {
-        SettingsToggleRow({
-          title: '启用 Google 服务框架（GMS / Google Play）',
-          desc: this.diagStatus && this.diagStatus.gmsAvailable
-            ? '以只读 Overlay 层叠加 GMS Core 与 Play 商店（不修改 rootfs14，重启设备生效）'
-            : '未检测到 gms_layer14 扩展层，请先运行 scripts/prepare_gms_layer.py 准备镜像层',
-          checked: this.draftEnableGms,
-          onToggle: (v: boolean) => { this.draftEnableGms = v; }
-        })
+        Column({ space: Spacing.SM }) {
+          Row({ space: Spacing.SM }) {
+            Text('Google 服务框架（GMS / microG）')
+              .fontSize(FontSize.BODY_LG)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_primary'))
+              .layoutWeight(1)
+          }
+          .width('100%')
+
+          Flex({
+            wrap: FlexWrap.Wrap,
+            space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+          }) {
+            SettingsOptionPill({
+              label: '关闭（纯净）',
+              active: this.draftGmsMode === 'none',
+              onTap: () => {
+                this.animateOption(() => {
+                  this.draftGmsMode = 'none';
+                  this.draftEnableGms = false;
+                });
+              }
+            })
+            SettingsOptionPill({
+              label: this.diagStatus && this.diagStatus.microgAvailable ? '轻量 microG' : '轻量 microG（未下载）',
+              active: this.draftGmsMode === 'microg',
+              onTap: () => {
+                this.animateOption(() => {
+                  this.draftGmsMode = 'microg';
+                  this.draftEnableGms = true;
+                });
+                this.refreshLightState();
+              }
+            })
+            SettingsOptionPill({
+              label: this.diagStatus && this.diagStatus.gmsAvailable ? '完整 GMS（Play 商店）' : '完整 GMS（未下载）',
+              active: this.draftGmsMode === 'full',
+              onTap: () => {
+                this.animateOption(() => {
+                  this.draftGmsMode = 'full';
+                  this.draftEnableGms = true;
+                });
+                this.refreshLightState();
+                this.refreshGsfBackups();
+              }
+            })
+          }
+          .width('100%')
+
+          Text(this.draftGmsMode === 'full'
+            ? (this.diagStatus && this.diagStatus.gmsAvailable
+              ? '以只读 Overlay 层叠加官方 GMS Core 与 Play 商店（不修改 rootfs14，重启设备生效）'
+              : '尚未下载完整 GMS 扩展层，可在「新建设备 → 系统镜像与组件」中一键下载')
+            : (this.draftGmsMode === 'microg'
+              ? (this.diagStatus && this.diagStatus.microgAvailable
+                ? '轻量开源 microG 替代层，内存占用低且无需 Google 设备注册（重启设备生效）'
+                : '尚未下载 microG 扩展层，可在「新建设备 → 系统镜像与组件」中一键下载')
+              : '关闭 Google 服务框架，保持最低内存与后台耗电（重启设备生效）'))
+            .fontSize(FontSize.MICRO)
+            .fontColor($r('sys.color.font_tertiary'))
+            .width('100%')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        if (this.draftGmsMode === 'full') {
+          Column({ space: Spacing.SM }) {
+            Row({ space: Spacing.SM }) {
+              Text('Play 保护机制官方认证（GSF 设备 ID）')
+                .fontSize(FontSize.BODY_MD)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_primary'))
+                .layoutWeight(1)
+              Button('刷新', { type: ButtonType.Normal })
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_emphasize'))
+                .backgroundColor(Color.Transparent)
+                .height(26)
+                .padding({ left: Spacing.SM, right: Spacing.SM })
+                .onClick(() => {
+                  this.refreshLightState();
+                  this.refreshGsfBackups();
+                  this.onToast(this.gsfAndroidId.length > 0 ? '已刷新 GSF 设备 ID' : '尚未检测到 GSF 设备 ID');
+                })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Text(this.gsfAndroidId.length > 0
+              ? this.gsfAndroidId
+              : '尚未生成（开启 GMS 启动设备联网约 1 分钟后点击刷新，或直接导入已备份的认证 ID）')
+              .fontSize(FontSize.BODY_MD)
+              .fontColor(this.gsfAndroidId.length > 0
+                ? $r('sys.color.font_primary')
+                : $r('sys.color.font_tertiary'))
+              .copyOption(CopyOptions.LocalDevice)
+              .width('100%')
+              .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.SM, bottom: Spacing.SM })
+              .borderRadius(Radius.SM)
+              .backgroundColor($r('sys.color.comp_background_secondary'))
+
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              Button('一键官方认证向导', { type: ButtonType.Normal })
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_on_primary'))
+                .backgroundColor($r('sys.color.brand'))
+                .borderRadius(Radius.SM)
+                .height(30)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .onClick(() => {
+                  this.onOpenGmsRegister();
+                })
+
+              Button('复制 GSF ID', { type: ButtonType.Normal })
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_primary'))
+                .backgroundColor($r('sys.color.comp_background_secondary'))
+                .borderRadius(Radius.SM)
+                .height(30)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .enabled(this.gsfAndroidId.length > 0)
+                .opacity(this.gsfAndroidId.length > 0 ? 1.0 : 0.45)
+                .onClick(() => {
+                  if (this.gsfAndroidId.length > 0) {
+                    this.copyToHostClipboard(
+                      this.gsfAndroidId,
+                      '已复制 GSF ID，可在官方认证页粘贴注册'
+                    );
+                  }
+                })
+
+              Button(this.gsfBusy ? '处理中...' : '备份认证 ID', { type: ButtonType.Normal })
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_primary'))
+                .backgroundColor($r('sys.color.comp_background_secondary'))
+                .borderRadius(Radius.SM)
+                .height(30)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .enabled(!this.gsfBusy && this.gsfAndroidId.length > 0)
+                .opacity(!this.gsfBusy && this.gsfAndroidId.length > 0 ? 1.0 : 0.45)
+                .onClick(() => {
+                  this.exportGsfIdentity();
+                })
+
+              Button('从文件导入 ID', { type: ButtonType.Normal })
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_primary'))
+                .backgroundColor($r('sys.color.comp_background_secondary'))
+                .borderRadius(Radius.SM)
+                .height(30)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .enabled(!this.gsfBusy && !this.isInstanceRunning)
+                .opacity(!this.gsfBusy && !this.isInstanceRunning ? 1.0 : 0.45)
+                .onClick(() => {
+                  this.pickAndImportGsfIdentity();
+                })
+
+              if (this.isInstanceRunning) {
+                Button('刷新 Play 缓存', { type: ButtonType.Normal })
+                  .fontSize(FontSize.CAPTION)
+                  .fontColor($r('sys.color.font_primary'))
+                  .backgroundColor($r('sys.color.comp_background_secondary'))
+                  .borderRadius(Radius.SM)
+                  .height(30)
+                  .padding({ left: Spacing.MD, right: Spacing.MD })
+                  .onClick(() => {
+                    this.onResetGmsCache();
+                  })
+              }
+            }
+            .width('100%')
+
+            if (this.gsfBackups.length > 0) {
+              Column({ space: Spacing.XS }) {
+                Row({ space: Spacing.SM }) {
+                  Text(`本地已备份的认证 ID（${this.gsfBackups.length}）`)
+                    .fontSize(FontSize.MICRO)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('sys.color.font_secondary'))
+                    .layoutWeight(1)
+                  if (this.isInstanceRunning) {
+                    Text('停止设备后可一键导入')
+                      .fontSize(FontSize.MICRO)
+                      .fontColor($r('sys.color.warning'))
+                  }
+                }
+                .width('100%')
+
+                ForEach(this.gsfBackups, (fn: string) => {
+                  Row({ space: Spacing.SM }) {
+                    Text(this.formatGsfBackupLabel(fn))
+                      .fontSize(FontSize.CAPTION)
+                      .fontColor($r('sys.color.font_primary'))
+                      .layoutWeight(1)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+                    Button('导入', { type: ButtonType.Normal })
+                      .fontSize(FontSize.MICRO)
+                      .fontColor($r('sys.color.font_on_primary'))
+                      .backgroundColor($r('sys.color.brand'))
+                      .borderRadius(Radius.SM)
+                      .height(24)
+                      .padding({ left: Spacing.SM, right: Spacing.SM })
+                      .enabled(!this.gsfBusy && !this.isInstanceRunning)
+                      .opacity(!this.gsfBusy && !this.isInstanceRunning ? 1.0 : 0.4)
+                      .onClick(() => {
+                        this.importGsfIdentityFromPath(`${this.backupDir}/${fn}`, false);
+                      })
+
+                    Button('删除', { type: ButtonType.Normal })
+                      .fontSize(FontSize.MICRO)
+                      .fontColor($r('sys.color.warning'))
+                      .backgroundColor($r('sys.color.comp_background_secondary'))
+                      .borderRadius(Radius.SM)
+                      .height(24)
+                      .padding({ left: Spacing.SM, right: Spacing.SM })
+                      .enabled(!this.gsfBusy)
+                      .onClick(() => {
+                        this.deleteGsfBackupFile(fn);
+                      })
+                  }
+                  .width('100%')
+                  .padding({ left: Spacing.SM, right: Spacing.SM, top: Spacing.XS, bottom: Spacing.XS })
+                  .borderRadius(Radius.SM)
+                  .backgroundColor($r('sys.color.comp_background_secondary'))
+                  .alignItems(VerticalAlign.Center)
+                }, (fn: string) => `gsf_bak_${fn}`)
+              }
+              .width('100%')
+              .padding({ top: Spacing.XS })
+            }
+
+            Text('支持将已通过官方认证的 GSF 身份（Android ID 及配对密钥）完整备份为 .tar.gz 并在新设备或重装后一键恢复；备份仅限本人恢复自有设备，请勿多台设备并发共用同一 ID。')
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_tertiary'))
+              .lineHeight(17)
+              .width('100%')
+          }
+          .width('100%')
+          .padding(Spacing.MD)
+          .borderRadius(Radius.MD)
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
+        }
         Divider().color($r('sys.color.comp_divider')).opacity(0.35)
         SettingsToggleRow({
           title: '开启 ADB Root 权限',
@@ -1229,7 +1665,7 @@ export struct DeviceSettingsSheet {
           .hoverEffect(HoverEffect.Highlight)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
           .onClick(() => {
-            this.refreshDiagnosticsAndDisk();
+            this.refreshFullDiagAsync();
           })
       }
       .width('100%')
@@ -1282,7 +1718,9 @@ export struct DeviceSettingsSheet {
         Divider().color($r('sys.color.comp_divider')).opacity(0.3)
         SettingsDiagRow({
           label: '当前实例磁盘',
-          textVal: `${formatDiskSize(this.diskUsageMb)} / ${this.draftDiskLimitGb} GB`
+          textVal: this.loadingDisk && !this.diskMeasured
+            ? `计算中... / ${this.draftDiskLimitGb} GB`
+            : `${formatDiskSize(this.diskUsageMb)} / ${this.draftDiskLimitGb} GB`
         })
       }
       .width('100%')

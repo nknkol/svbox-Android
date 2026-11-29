@@ -74,7 +74,7 @@ export function argbToHex(argb: number): string {
 }
 
 export function applyImmersiveDecor(win: window.Window, heightVp: number, darkBg: boolean): number {
-  let rightAvoidVp: number = 152;
+  let rightAvoidVp: number = 124;
   try {
     win.setWindowDecorVisible(false);
   } catch (err) {
@@ -100,11 +100,115 @@ export function applyImmersiveDecor(win: window.Window, heightVp: number, darkBg
   try {
     const rect: window.TitleButtonRect = win.getTitleButtonRect();
     if (rect && rect.width > 0) {
-      rightAvoidVp = Math.max(152, Math.ceil(rect.width + rect.right + 14));
+      rightAvoidVp = Math.max(120, Math.ceil(rect.width + rect.right + 12));
     }
   } catch (_e) {
   }
   return rightAvoidVp;
+}
+
+export interface WindowSnapResult {
+  width: number;
+  height: number;
+  resized: boolean;
+}
+
+/**
+ * Snap a floating window with an immersive custom top toolbar (fixed height `barVp`)
+ * so the stage area below the toolbar matches `guestW : guestH` pixel-accurately with
+ * zero top/bottom or left/right black bars at any window size, and refresh
+ * `setContentAspectRatio` to match the new size's slope for smooth subsequent drags.
+ */
+export async function snapWindowToStageAspect(
+  win: window.Window,
+  guestW: number,
+  guestH: number,
+  barVp: number,
+  measuredChromePx?: number,
+  explicitTargetW?: number
+): Promise<WindowSnapResult> {
+  let curW: number = 0;
+  let curH: number = 0;
+  try {
+    const props: window.WindowProperties = win.getWindowProperties();
+    curW = props.windowRect.width;
+    curH = props.windowRect.height;
+  } catch (_e) {
+    return { width: 0, height: 0, resized: false };
+  }
+  try {
+    const status: window.WindowStatusType = win.getWindowStatus();
+    if (status !== window.WindowStatusType.FLOATING && status !== window.WindowStatusType.UNDEFINED) {
+      return { width: curW, height: curH, resized: false };
+    }
+  } catch (_e) {
+  }
+
+  let chromePx: number = Math.round(barVp * 2);
+  try {
+    chromePx = Math.round(win.getUIContext().vp2px(barVp));
+  } catch (_e) {
+  }
+  if (measuredChromePx !== undefined && measuredChromePx > 0 && measuredChromePx < 300) {
+    chromePx = Math.round(measuredChromePx);
+  }
+
+  let minW: number = 240;
+  let minH: number = 240;
+  let maxW: number = 0;
+  let maxH: number = 0;
+  try {
+    const limits: window.WindowLimits = win.getWindowLimits();
+    if (limits.minWidth !== undefined && limits.minWidth > 0) minW = limits.minWidth;
+    if (limits.minHeight !== undefined && limits.minHeight > 0) minH = limits.minHeight;
+    if (limits.maxWidth !== undefined && limits.maxWidth > 0) maxW = limits.maxWidth;
+    if (limits.maxHeight !== undefined && limits.maxHeight > 0) maxH = limits.maxHeight;
+  } catch (_e) {
+  }
+
+  const aspect: number = Math.max(1, guestW) / Math.max(1, guestH);
+  const baseW: number = (explicitTargetW !== undefined && explicitTargetW > 0) ? explicitTargetW : curW;
+  let targetW: number = Math.max(minW, Math.round(baseW));
+  let targetH: number = Math.round(targetW / aspect) + chromePx;
+
+  if (maxH > 0 && targetH > maxH) {
+    targetH = maxH;
+    targetW = Math.round(Math.max(1, targetH - chromePx) * aspect);
+  }
+  if (targetH < minH) {
+    targetH = minH;
+    targetW = Math.round(Math.max(1, targetH - chromePx) * aspect);
+  }
+  if (maxW > 0 && targetW > maxW) {
+    targetW = maxW;
+    targetH = Math.round(targetW / aspect) + chromePx;
+  }
+  if (targetW < minW) {
+    targetW = minW;
+    targetH = Math.round(targetW / aspect) + chromePx;
+  }
+  if (maxH > 0 && targetH > maxH) {
+    targetH = maxH;
+  }
+
+  const ratio: number = targetW / Math.max(1, targetH);
+  try {
+    await win.setContentAspectRatio(ratio, false, false);
+  } catch (_e) {
+  }
+
+  const needResize: boolean =
+    (explicitTargetW !== undefined && explicitTargetW > 0) ||
+    Math.abs(targetW - curW) >= 2 ||
+    Math.abs(targetH - curH) >= 2;
+  if (needResize) {
+    try {
+      await win.resize(targetW, targetH);
+      return { width: targetW, height: targetH, resized: true };
+    } catch (_e) {
+    }
+  }
+  return { width: curW, height: curH, resized: false };
 }
 
 export function updateDecorButtonTheme(win: window.Window | undefined, darkBg: boolean): void {

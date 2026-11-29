@@ -14,8 +14,10 @@ import {
   ResolutionPresetItem
 } from '../common/AppWindowPrefs';
 import {
+  CtrlVKeyTracker,
+  pasteFromCtrlV,
   pasteHostClipboardToAndroid,
-  syncHostClipboardToAndroid
+  pollSharedWmEvents
 } from '../common/InputBridgeHelper';
 import { hostImeManager } from '../common/HostImeController';
 import { supportsPcKeymap } from '../common/DeviceProfile';
@@ -35,7 +37,9 @@ import {
   argbToHex,
   getSlotWindow,
   isColorDark,
-  updateDecorButtonTheme
+  snapWindowToStageAspect,
+  updateDecorButtonTheme,
+  WindowSnapResult
 } from '../common/WindowHelper';
 
 const TAG: string = 'SvboxAppPage';
@@ -85,6 +89,11 @@ struct AppWindowPage {
 
   private bootPollTimer: number = -1;
   private resizeDebounceTimer: number = -1;
+  private compatSnapTimer: number = -1;
+  private compatSnapInFlight: boolean = false;
+  private compatIgnoreSnapUntilMs: number = 0;
+  private compatLastSnapW: number = 0;
+  private compatLastSnapH: number = 0;
   private resizeInFlight: boolean = false;
   private pendingResizeW: number = 0;
   private pendingResizeH: number = 0;
@@ -94,6 +103,7 @@ struct AppWindowPage {
   private iconApplied: boolean = false;
   private lastSampledArgb: number = 0;
   private curAppMeta: AndroidAppItem | undefined = undefined;
+  private ctrlVTracker: CtrlVKeyTracker = new CtrlVKeyTracker();
   private svboxPath: string = '/storage/Users/currentUser/Workspace/svbox/build/svbox';
   private androidDir: string = '/storage/Users/currentUser/Workspace/svbox-Android';
 
@@ -199,6 +209,9 @@ struct AppWindowPage {
   aboutToAppear(): void {
     this.loadPrefs();
     try {
+      native.setCtrlVHandler(this.displaySlot, (slot: number): void => {
+        pasteFromCtrlV(slot);
+      });
       native.setDisplayRefreshRate(this.displaySlot, this.curHz);
       if (supportsPcKeymap()) {
         const kmDir: string = this.sandboxFilesDir.length > 0
@@ -259,7 +272,13 @@ struct AppWindowPage {
       clearTimeout(this.resizeDebounceTimer);
       this.resizeDebounceTimer = -1;
     }
+    if (this.compatSnapTimer !== -1) {
+      clearTimeout(this.compatSnapTimer);
+      this.compatSnapTimer = -1;
+    }
     try {
+      this.ctrlVTracker.reset();
+      native.clearCtrlVHandler(this.displaySlot);
       native.setKeymapConfig(this.displaySlot, false, '');
     } catch (_e) {
     }
@@ -302,8 +321,22 @@ struct AppWindowPage {
       if (ds.topBarColor && ds.topBarColor !== 0) {
         this.applySampledTopColor(ds.topBarColor);
       }
+      pollSharedWmEvents();
     } catch (_e) {
     }
+  }
+
+  private measureCompatChromePx(): number | undefined {
+    if (this.winPxH <= 0 || this.stageVpH <= 100) return undefined;
+    try {
+      const stagePxH: number = Math.round(this.getUIContext().vp2px(this.stageVpH));
+      const diff: number = this.winPxH - stagePxH;
+      if (diff > 20 && diff < 260) {
+        return diff;
+      }
+    } catch (_e) {
+    }
+    return undefined;
   }
 
   private applyWindowAspectPolicy(needUpdateRect: boolean): void {
@@ -315,13 +348,20 @@ struct AppWindowPage {
       } catch (_e) {
       }
     } else {
-      const isLand: boolean = this.dispW > this.dispH;
-      // Include 38vp title bar (~64px at typical desktop scale) so XComponent fits edge-to-edge without black bars.
-      const ratio: number = isLand ? (this.dispW / (this.dispH + 64.0)) : (this.dispW / (this.dispH + 64.0));
-      try {
-        win.setContentAspectRatio(ratio, false, needUpdateRect).catch(() => {});
-      } catch (_e) {
-      }
+      this.compatIgnoreSnapUntilMs = Date.now() + 280;
+      snapWindowToStageAspect(
+        win,
+        this.dispW,
+        this.dispH,
+        38,
+        this.measureCompatChromePx(),
+        needUpdateRect ? (this.dispW > this.dispH ? 1480 : 760) : undefined
+      ).then((res: WindowSnapResult) => {
+        if (res.width > 0 && res.height > 0) {
+          this.compatLastSnapW = res.width;
+          this.compatLastSnapH = res.height;
+        }
+      }).catch(() => {});
     }
   }
 
@@ -357,12 +397,20 @@ struct AppWindowPage {
     this.pendingResizeW = 0;
     this.pendingResizeH = 0;
     if (win) {
-      try {
-        await win.resize(isLand ? 1480 : 860, isLand ? 940 : 1380);
-      } catch (_e) {
+      this.compatIgnoreSnapUntilMs = Date.now() + 320;
+      const res: WindowSnapResult = await snapWindowToStageAspect(
+        win,
+        preset.w,
+        preset.h,
+        38,
+        this.measureCompatChromePx(),
+        isLand ? 1480 : 760
+      );
+      if (res.width > 0 && res.height > 0) {
+        this.compatLastSnapW = res.width;
+        this.compatLastSnapH = res.height;
       }
     }
-    this.applyWindowAspectPolicy(true);
     this.persistPref();
     if (this.ready && this.displaySlot >= 1) {
       const dpi: number = computeDpiForSize(preset.w, preset.h);
@@ -375,10 +423,7 @@ struct AppWindowPage {
 
   private async handleToggleHostIme(): Promise<void> {
     if (!this.ready) return;
-    const attachedNow: boolean = await hostImeManager.toggleManualAttach(this.displaySlot);
-    if (attachedNow) {
-      syncHostClipboardToAndroid(false);
-    }
+    await hostImeManager.toggleManualAttach(this.displaySlot);
   }
 
   private async handlePasteClipboard(): Promise<void> {
@@ -434,9 +479,6 @@ struct AppWindowPage {
             this.showMacroPanel = !this.showMacroPanel;
           })
       }
-      MenuItem({ content: '粘贴鸿蒙剪贴板到此窗口' })
-        .enabled(this.ready)
-        .onClick(() => { this.handlePasteClipboard(); })
     }
   }
 
@@ -550,7 +592,52 @@ struct AppWindowPage {
 
   private onWindowSizeChanged(): void {
     this.persistPref();
-    this.scheduleAdaptiveResize();
+    if (this.winMode === 'adaptive') {
+      this.scheduleAdaptiveResize();
+    } else {
+      this.scheduleCompatAspectSnap();
+    }
+  }
+
+  private scheduleCompatAspectSnap(): void {
+    if (this.winMode === 'adaptive' || this.winPxW <= 100 || this.winPxH <= 100) return;
+    if (Date.now() < this.compatIgnoreSnapUntilMs) return;
+    if (Math.abs(this.winPxW - this.compatLastSnapW) <= 1 && Math.abs(this.winPxH - this.compatLastSnapH) <= 1) {
+      return;
+    }
+    if (this.compatSnapTimer !== -1) {
+      clearTimeout(this.compatSnapTimer);
+    }
+    this.compatSnapTimer = setTimeout(() => {
+      this.compatSnapTimer = -1;
+      this.runCompatAspectSnap();
+    }, 90);
+  }
+
+  private async runCompatAspectSnap(): Promise<void> {
+    if (this.compatSnapInFlight || this.winMode === 'adaptive') return;
+    const win: window.Window | undefined = getSlotWindow(this.displaySlot);
+    if (!win) return;
+    this.compatSnapInFlight = true;
+    try {
+      const res: WindowSnapResult = await snapWindowToStageAspect(
+        win,
+        this.dispW,
+        this.dispH,
+        38,
+        this.measureCompatChromePx()
+      );
+      if (res.width > 0 && res.height > 0) {
+        this.compatLastSnapW = res.width;
+        this.compatLastSnapH = res.height;
+        if (res.resized) {
+          this.compatIgnoreSnapUntilMs = Date.now() + 260;
+        }
+      }
+    } catch (_e) {
+    } finally {
+      this.compatSnapInFlight = false;
+    }
   }
 
   private scheduleAdaptiveResize(): void {
@@ -629,28 +716,34 @@ struct AppWindowPage {
     if (!this.stageReady || this.stageVpW <= 0 || this.stageVpH <= 0) {
       return 120;
     }
-    const scaleFactor: number = this.winMode === 'adaptive' ? 1.0 : 0.99;
-    const padW: number = Math.max(120, this.stageVpW * scaleFactor);
-    const padH: number = Math.max(120, this.stageVpH * scaleFactor);
+    const padW: number = Math.max(120, this.stageVpW);
+    const padH: number = Math.max(120, this.stageVpH);
     const aspect: number = this.dispW / Math.max(1, this.dispH);
-    if (padW / padH > aspect) {
-      return Math.max(120, Math.round(padH * aspect));
+    const stageAspect: number = padW / padH;
+    if (Math.abs(stageAspect - aspect) / aspect < 0.015) {
+      return padW;
     }
-    return Math.max(120, Math.round(padW));
+    if (stageAspect > aspect) {
+      return Math.max(120, padH * aspect);
+    }
+    return padW;
   }
 
   private computeFitHeight(): number {
     if (!this.stageReady || this.stageVpW <= 0 || this.stageVpH <= 0) {
       return 120;
     }
-    const scaleFactor: number = this.winMode === 'adaptive' ? 1.0 : 0.99;
-    const padW: number = Math.max(120, this.stageVpW * scaleFactor);
-    const padH: number = Math.max(120, this.stageVpH * scaleFactor);
+    const padW: number = Math.max(120, this.stageVpW);
+    const padH: number = Math.max(120, this.stageVpH);
     const aspect: number = this.dispW / Math.max(1, this.dispH);
-    if (padW / padH > aspect) {
-      return Math.max(120, Math.round(padH));
+    const stageAspect: number = padW / padH;
+    if (Math.abs(stageAspect - aspect) / aspect < 0.015) {
+      return padH;
     }
-    return Math.max(120, Math.round(padW / aspect));
+    if (stageAspect > aspect) {
+      return padH;
+    }
+    return Math.max(120, padW / aspect);
   }
 
   private getOverlayW(): number {
@@ -812,6 +905,23 @@ struct AppWindowPage {
           this.toggleOrientation();
         })
 
+        PasteButton({
+          icon: PasteIconStyle.LINES,
+          buttonType: ButtonType.Normal
+        })
+          .width(28)
+          .height(28)
+          .iconSize(16)
+          .iconColor('#F3F4F6')
+          .backgroundColor('#2B313D')
+          .borderRadius(6)
+          .enabled(this.ready)
+          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
+            if (result === PasteButtonOnClickResult.SUCCESS) {
+              this.handlePasteClipboard();
+            }
+          })
+
         // Overflow More menu (always accessible even at narrow window widths)
         if (!this.showModePillInBar() || !this.showMacroInBar()) {
           Button({ type: ButtonType.Normal }) {
@@ -852,6 +962,7 @@ struct AppWindowPage {
         })
           .focusable(true)
           .defaultFocus(true)
+          .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
           .width(this.winMode === 'adaptive' ? '100%' : this.computeFitWidth())
           .height(this.winMode === 'adaptive' ? '100%' : this.computeFitHeight())
           .backgroundColor('#000000')
@@ -959,5 +1070,6 @@ struct AppWindowPage {
     .width('100%')
     .height('100%')
     .backgroundColor(this.topBarHex)
+    .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
   }
 }

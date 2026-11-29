@@ -26,6 +26,8 @@ public:
                       int32_t height);
 
     std::string Stop();
+    void FastKillForExit();
+    int32_t ReapOrphans(const std::string& sandboxFilesDir = "");
 
     void SetResourceConfig(const std::string& profile,
                            const std::string& customCpuset,
@@ -40,7 +42,8 @@ public:
                            const std::string& brand,
                            const std::string& model,
                            int32_t adbPort,
-                           bool enableGms = false);
+                           bool enableGms = false,
+                           const std::string& gmsMode = "");
     std::string ActiveInstanceId() const;
     std::string DataSubdir() const;
     std::string ShareHostDir() const;
@@ -66,6 +69,16 @@ public:
     std::string TrimMemory();
     bool RunGuestCmd(const std::string& shCmd, const std::string& outPath);
     std::string InstallApkSync(const std::string& guestApkPath);
+    std::string GetGsfAndroidId(const std::string& filesDir, const std::string& dataSubdir) const;
+    std::string ResetGmsPlayCacheSync();
+    std::string ExportGsfIdentitySync(const std::string& filesDir,
+                                      const std::string& dataSubdir,
+                                      const std::string& outTarPath) const;
+    std::string ImportGsfIdentitySync(const std::string& filesDir,
+                                      const std::string& dataSubdir,
+                                      const std::string& inTarPath) const;
+    std::string AssembleGmsLayerSync(const std::string& stagingDir,
+                                     const std::string& outDir) const;
     bool DumpProcs(const std::string& outPath);
 
     // Multi-window / WM Agent RPC & slot management
@@ -102,7 +115,9 @@ public:
     uint32_t MemLimitMb() const { return memLimitMb_.load(); }
     uint32_t DiskLimitGb() const { return diskLimitGb_.load(); }
     bool IsGmsEnabled() const { return enableGms_.load(); }
+    std::string GmsMode() const;
     bool IsGmsAvailable() const;
+    bool IsMicrogAvailable() const;
     SchedQos::Telemetry GetTelemetry(bool allowRefresh = true);
 
 private:
@@ -110,6 +125,9 @@ private:
     void PulseGuestRefreshRate();
     void FlushGuestStateBeforeStop();
     void ReapBootAnimation();
+    void StartOrphanReaper(const std::string& pgidFile);
+    void StopOrphanReaper(bool cleanShutdown);
+    void RecordSpawnedPgidLocked(pid_t pid);
     void BootWorker(std::string mode, int32_t width, int32_t height);
     void LmkdLoop(std::string sockPath);
     void LogdwLoop(std::string sockPath, std::string outPath);
@@ -126,6 +144,8 @@ private:
 
     mutable std::mutex mu_;
     std::mutex procMu_;
+    std::mutex stopMu_;
+    std::mutex wmEventThreadMu_;
     std::atomic<bool> running_{false};
     std::atomic<bool> paused_{false};
     std::string status_ = "Idle";
@@ -142,6 +162,7 @@ private:
     std::atomic<bool> enableAudio_{true};
     std::atomic<bool> enableRoot_{true};
     std::atomic<bool> enableGms_{false};
+    std::string gmsMode_ = "none";
     std::atomic<int32_t> adbPort_{5555};
     std::string customCpuset_;
     std::string activeCpuset_;
@@ -178,6 +199,7 @@ private:
     std::string rootUpper_;
     std::string injectLayer_;
     std::string gmsLayerDir_;
+    std::string microgLayerDir_;
     std::string shareHostDir_;
     std::string svboxPath_;
     std::string netSockPath_;
@@ -192,6 +214,10 @@ private:
 
     std::atomic<bool> wmAgentReady_{false};
     std::atomic<pid_t> bootanimPid_{-1};
+    std::atomic<pid_t> zygotePid_{-1};
+    int reaperWriteFd_ = -1;
+    pid_t reaperPid_ = -1;
+    std::string pgidFilePath_;
     std::atomic<uint32_t> visibleDisplayMask_{0};
     std::atomic<uint32_t> activeDisplayMask_{0};
     std::atomic<uint64_t> hideSeq_{0};

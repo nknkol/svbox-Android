@@ -164,6 +164,13 @@ export default class EntryAbility extends UIAbility {
     AppStorage.setOrCreate<number>('launchSeq', 0);
     const isDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     AppStorage.setOrCreate<boolean>('isDarkMode', isDark);
+    try {
+      const reaped: number = native.reapOrphans(this.context.filesDir);
+      if (reaped > 0) {
+        hilog.warn(0x0000, TAG, 'EntryAbility onCreate: reaped %{public}d orphan container processes', reaped);
+      }
+    } catch (_e) {
+    }
     this.applyWant(want, false);
   }
 
@@ -187,9 +194,13 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
-    hilog.info(0x0000, TAG, 'EntryAbility onDestroy -> stopping container cleanly');
+    hilog.warn(0x0000, TAG, 'EntryAbility onDestroy -> fast-killing container and exiting process cleanly');
     try {
-      native.stopContainer();
+      native.fastKillContainer();
+    } catch (_e) {
+    }
+    try {
+      this.context.getApplicationContext().killAllProcesses(true).catch(() => {});
     } catch (_e) {
     }
   }

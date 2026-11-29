@@ -32,12 +32,33 @@ export function normalizeDiskLimitGb(gb: number | undefined): number {
   return 64;
 }
 
+export function normalizeBaseImageId(id: string | undefined): string {
+  if (id === 'aosp14_play' || id === 'redroid14') {
+    return id;
+  }
+  return 'redroid14';
+}
+
+export function normalizeGmsMode(mode: string | undefined, legacyEnableGms?: boolean): string {
+  if (mode === 'none' || mode === 'microg' || mode === 'full') {
+    return mode;
+  }
+  return legacyEnableGms === true ? 'full' : 'none';
+}
+
+export function formatGmsModeLabel(mode: string): string {
+  if (mode === 'full') return '完整 GMS';
+  if (mode === 'microg') return '轻量 microG';
+  return '未启用';
+}
+
 export interface DeviceInstance {
   id: string;
   index: number;
   name: string;
   deviceType: string;      // 'phone' | 'tablet'
   androidVersion: string;  // 'Android 14'
+  baseImageId: string;     // 'redroid14' | 'aosp14_play'
   dataSubdir: string;      // 'userdata14' for #0, 'instances/inst_xxx' for others
   runMode: string;         // 'emulator' | 'multiwindow'
   resolutionKey: string;
@@ -56,6 +77,7 @@ export interface DeviceInstance {
   enableAudio: boolean;
   enableRoot: boolean;
   enableGms: boolean;
+  gmsMode: string;         // 'none' | 'microg' | 'full'
   keepAlive: boolean;
   preventSleep: boolean;
   autoGamepad: boolean;
@@ -69,6 +91,8 @@ export interface DeviceInstance {
 export interface CreateInstanceOptions {
   deviceType: string;      // 'phone' | 'tablet'
   androidVersion: string;  // 'Android 14'
+  baseImageId?: string;    // 'redroid14' | 'aosp14_play'
+  gmsMode?: string;        // 'none' | 'microg' | 'full'
   count: number;           // 1..5
   scenario: string;        // 'normal' | 'extreme' | 'performance'
   compactDisk: boolean;
@@ -107,12 +131,14 @@ export function defaultGlobalSettings(): GlobalSettings {
 }
 
 export function cloneInstanceRecord(src: DeviceInstance): DeviceInstance {
+  const resolvedGmsMode: string = normalizeGmsMode(src.gmsMode, src.enableGms);
   return {
     id: src.id,
     index: src.index,
     name: src.name,
     deviceType: src.deviceType,
     androidVersion: src.androidVersion,
+    baseImageId: normalizeBaseImageId(src.baseImageId),
     dataSubdir: src.dataSubdir,
     runMode: src.runMode,
     resolutionKey: src.resolutionKey,
@@ -130,7 +156,8 @@ export function cloneInstanceRecord(src: DeviceInstance): DeviceInstance {
     compactDisk: src.compactDisk,
     enableAudio: src.enableAudio,
     enableRoot: src.enableRoot,
-    enableGms: src.enableGms === true,
+    enableGms: resolvedGmsMode !== 'none',
+    gmsMode: resolvedGmsMode,
     keepAlive: src.keepAlive,
     preventSleep: src.preventSleep,
     autoGamepad: src.autoGamepad,
@@ -200,6 +227,7 @@ class InstanceManagerStore {
       name: 'Android 14 · 默认设备',
       deviceType: isTablet ? 'tablet' : 'phone',
       androidVersion: 'Android 14',
+      baseImageId: 'redroid14',
       dataSubdir: 'userdata14',
       runMode: legacy.runMode === 'emulator' ? 'emulator' : 'multiwindow',
       resolutionKey: preset.key,
@@ -218,6 +246,7 @@ class InstanceManagerStore {
       enableAudio: true,
       enableRoot: true,
       enableGms: false,
+      gmsMode: 'none',
       keepAlive: true,
       preventSleep: false,
       autoGamepad: true,
@@ -346,6 +375,9 @@ class InstanceManagerStore {
       ? opts.namePrefix.trim()
       : (isTablet ? 'Android 14 · 平板设备' : 'Android 14 · 手机设备');
 
+    const baseImageId: string = normalizeBaseImageId(opts.baseImageId);
+    const resolvedGmsMode: string = normalizeGmsMode(opts.gmsMode, false);
+
     for (let i: number = 0; i < total; i++) {
       const idx: number = this.nextIndex;
       this.nextIndex += 1;
@@ -357,6 +389,7 @@ class InstanceManagerStore {
         name: total > 1 ? `${baseName} #${idx}` : `${baseName} ${idx}`,
         deviceType: opts.deviceType,
         androidVersion: opts.androidVersion,
+        baseImageId: baseImageId,
         dataSubdir: `instances/${id}`,
         runMode: opts.runMode,
         resolutionKey: resKey,
@@ -374,7 +407,8 @@ class InstanceManagerStore {
         compactDisk: opts.compactDisk,
         enableAudio: true,
         enableRoot: true,
-        enableGms: false,
+        enableGms: resolvedGmsMode !== 'none',
+        gmsMode: resolvedGmsMode,
         keepAlive: true,
         preventSleep: false,
         autoGamepad: true,
