@@ -29,6 +29,7 @@ export default class EntryAbility extends UIAbility {
     const rawMemMb: Object | undefined = want.parameters ? want.parameters['memLimitMb'] : undefined;
     const rawGms: Object | undefined = want.parameters ? want.parameters['enableGms'] : undefined;
     const rawForm: Object | undefined = want.parameters ? want.parameters['deviceForm'] : undefined;
+    const rawInstId: Object | undefined = want.parameters ? want.parameters['instanceId'] : undefined;
     const autoStr: string = typeof rawAuto === 'string' ? rawAuto : '';
     const uiModeStr: string = typeof rawUiMode === 'string' ? rawUiMode : '';
     const gpuStr: string = typeof rawGpu === 'string' ? rawGpu : '';
@@ -46,8 +47,12 @@ export default class EntryAbility extends UIAbility {
     const memMbStr: string = typeof rawMemMb === 'string' ? rawMemMb : (typeof rawMemMb === 'number' ? String(rawMemMb) : '');
     const gmsStr: string = typeof rawGms === 'string' ? rawGms : (typeof rawGms === 'boolean' ? String(rawGms) : '');
     const formStr: string = typeof rawForm === 'string' ? rawForm : '';
+    const instIdStr: string = typeof rawInstId === 'string' ? rawInstId : '';
     if (formStr === 'pc' || formStr === 'tablet' || formStr === 'phone' || formStr === 'mobile') {
       AppStorage.setOrCreate<string>('deviceFormOverride', formStr);
+    }
+    if (instIdStr.length > 0) {
+      AppStorage.setOrCreate<string>('requestedInstanceId', instIdStr);
     }
 
     if (setHzStr.length > 0 && autoStr.length === 0) {

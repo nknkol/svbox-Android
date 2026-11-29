@@ -225,7 +225,13 @@ struct Index {
     this.lastLaunchSeq = AppStorage.get<number>('launchSeq') ?? 0;
     this.refreshPinnedShortcuts();
 
-    const primary: DeviceInstance | undefined = this.getInstanceById('inst_0') ?? this.instances[0];
+    const reqInstId: string | undefined = AppStorage.get<string>('requestedInstanceId');
+    const primary: DeviceInstance | undefined =
+      (reqInstId && reqInstId.length > 0 ? this.getInstanceById(reqInstId) : undefined) ??
+      this.getInstanceById('inst_0') ?? this.instances[0];
+    if (reqInstId && reqInstId.length > 0) {
+      AppStorage.setOrCreate<string>('requestedInstanceId', '');
+    }
     this.loadOfflineAppsForInstance(primary);
     if (primary) {
       let dirty: boolean = false;
@@ -339,7 +345,13 @@ struct Index {
       const seq: number = AppStorage.get<number>('launchSeq') ?? 0;
       if (seq > this.lastLaunchSeq) {
         this.lastLaunchSeq = seq;
-        const target: DeviceInstance | undefined = this.getInstanceById(this.activeInstanceId) ?? this.instances[0];
+        const reqInstId: string | undefined = AppStorage.get<string>('requestedInstanceId');
+        if (reqInstId && reqInstId.length > 0) {
+          AppStorage.setOrCreate<string>('requestedInstanceId', '');
+        }
+        const target: DeviceInstance | undefined =
+          (reqInstId && reqInstId.length > 0 ? this.getInstanceById(reqInstId) : undefined) ??
+          this.getInstanceById(this.activeInstanceId) ?? this.instances[0];
         if (target) {
           const reqGpu: string | undefined = AppStorage.get<string>('gpuMode');
           if (reqGpu === 'swiftshader' || reqGpu === 'gles' || reqGpu === 'vulkan') {

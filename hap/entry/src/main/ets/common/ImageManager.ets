@@ -232,18 +232,15 @@ class ImageManagerService {
       const managedDir: string = `${filesDir}/images/redroid14`;
       const managedRootfs: string = `${managedDir}/rootfs`;
       const legacySandbox: string = `${filesDir}/rootfs14`;
-      const legacyRepo: string = `${androidDir}/rootfs14`;
       const archivePath: string = `${filesDir}/image_cache/redroid14_64only_layer0.tar.gz`;
       let installedPath: string = '';
       let canDelete: boolean = false;
-      if (pathExistsSync(`${managedRootfs}/system/build.prop`)) {
+      if (pathExistsSync(`${managedRootfs}/system/build.prop`) &&
+          pathExistsSync(`${managedDir}/.ready`)) {
         installedPath = managedDir;
         canDelete = true;
       } else if (pathExistsSync(`${legacySandbox}/system/build.prop`)) {
         installedPath = legacySandbox;
-        canDelete = false;
-      } else if (pathExistsSync(`${legacyRepo}/system/build.prop`)) {
-        installedPath = legacyRepo;
         canDelete = false;
       }
       const hasArchive: boolean = pathExistsSync(archivePath);
@@ -267,16 +264,14 @@ class ImageManagerService {
     if (itemId === 'redroid14_3264') {
       const managedDir: string = `${filesDir}/images/redroid14_3264`;
       const managedRootfs: string = `${managedDir}/rootfs`;
-      const legacyRepo: string = `${androidDir}/rootfs14_3264`;
       const archivePath: string = `${filesDir}/image_cache/redroid14_3264_layer0.tar.gz`;
       let installedPath: string = '';
       let canDelete: boolean = false;
-      if (pathExistsSync(`${managedRootfs}/system/build.prop`)) {
+      if (pathExistsSync(`${managedRootfs}/system/build.prop`) &&
+          pathExistsSync(`${managedRootfs}/system/bin/app_process32`) &&
+          pathExistsSync(`${managedDir}/.ready`)) {
         installedPath = managedDir;
         canDelete = true;
-      } else if (pathExistsSync(`${legacyRepo}/system/build.prop`)) {
-        installedPath = legacyRepo;
-        canDelete = false;
       }
       const hasArchive: boolean = pathExistsSync(archivePath);
       const installedMb: number = installedPath.length > 0
@@ -540,6 +535,7 @@ class ImageManagerService {
     archiveName: string,
     label: string,
     filesDir: string,
+    localTarGzPath: string,
     keepArchive: boolean,
     onProgress: (p: ImageDownloadProgress) => void
   ): Promise<string> {
@@ -547,8 +543,15 @@ class ImageManagerService {
     const outDir: string = `${filesDir}/images/${itemId}`;
     const rootfsDir: string = `${outDir}/rootfs`;
     let totalBytes: number = estBytes;
+    let srcArchivePath: string = archivePath;
+    let usingExternalSeed: boolean = false;
 
-    if (!pathExistsSync(archivePath) || fileSizeSync(archivePath) < 10 * 1024 * 1024) {
+    if (localTarGzPath.length > 0 && pathExistsSync(localTarGzPath) &&
+        fileSizeSync(localTarGzPath) >= 10 * 1024 * 1024) {
+      srcArchivePath = localTarGzPath;
+      usingExternalSeed = true;
+      totalBytes = fileSizeSync(localTarGzPath);
+    } else if (!pathExistsSync(archivePath) || fileSizeSync(archivePath) < 10 * 1024 * 1024) {
       onProgress({
         itemId: itemId,
         phase: 'downloading',
@@ -648,25 +651,27 @@ class ImageManagerService {
     await native.deleteManagedPathAsync(outDir);
     native.ensureDir(rootfsDir);
 
-    const extRes: string = await native.extractTarGzAsync(archivePath, rootfsDir);
+    const extRes: string = await native.extractTarGzAsync(srcArchivePath, rootfsDir);
     if (!extRes.startsWith('OK')) {
       return extRes;
     }
     // Extract any secondary layers if present
-    for (let i: number = 1; i < 8; i++) {
-      const extraLayer: string = `${filesDir}/image_cache/${itemId}_layer${i}.tar.gz`;
-      if (!pathExistsSync(extraLayer)) break;
-      const r2: string = await native.extractTarGzAsync(extraLayer, rootfsDir);
-      if (!r2.startsWith('OK')) {
-        return r2;
-      }
-      if (!keepArchive) {
-        await native.deleteManagedPathAsync(extraLayer);
+    if (!usingExternalSeed) {
+      for (let i: number = 1; i < 8; i++) {
+        const extraLayer: string = `${filesDir}/image_cache/${itemId}_layer${i}.tar.gz`;
+        if (!pathExistsSync(extraLayer)) break;
+        const r2: string = await native.extractTarGzAsync(extraLayer, rootfsDir);
+        if (!r2.startsWith('OK')) {
+          return r2;
+        }
+        if (!keepArchive) {
+          await native.deleteManagedPathAsync(extraLayer);
+        }
       }
     }
 
     writeTextFileSync(`${outDir}/.ready`, `image=${repo}:${tag}\n`);
-    if (!keepArchive) {
+    if (!keepArchive && !usingExternalSeed) {
       await native.deleteManagedPathAsync(archivePath);
     }
 
@@ -676,7 +681,9 @@ class ImageManagerService {
       percent: 100,
       receivedMb: totalBytes / (1024 * 1024),
       totalMb: totalBytes / (1024 * 1024),
-      detail: keepArchive ? `${label} 已就绪（已保留安装包）` : `${label} 已就绪（已清理安装包）`,
+      detail: usingExternalSeed
+        ? `${label} 已从本地镜像包导入沙盒`
+        : (keepArchive ? `${label} 已就绪（已保留安装包）` : `${label} 已就绪（已清理安装包）`),
     });
     return 'OK';
   }
@@ -704,6 +711,7 @@ class ImageManagerService {
           'redroid14_64only_layer0.tar.gz',
           'Redroid 14（纯 64 位）',
           filesDir,
+          '',
           keepArchive,
           onProgress
         );
@@ -718,6 +726,7 @@ class ImageManagerService {
           'redroid14_3264_layer0.tar.gz',
           'Redroid 14（支持 32/64 位）',
           filesDir,
+          `${androidDir}/rootfs14_3264.tar.gz`,
           keepArchive,
           onProgress
         );

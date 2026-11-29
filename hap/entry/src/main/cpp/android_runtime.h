@@ -212,6 +212,7 @@ private:
     std::string netSockPath_;
     std::string procCmdline_;
     std::string audioHalPath_;
+    std::string audioHal32Path_;
     std::string audioSvcPath_;
     std::string cameraSvcPath_;
     std::string sensorsSvcPath_;

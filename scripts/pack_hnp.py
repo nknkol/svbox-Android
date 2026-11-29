@@ -38,6 +38,7 @@ def main() -> None:
         (os.path.join(repo, "propd", "svbox-propd"), "svbox_0.1.0/bin/svbox-propd"),
         (os.path.join(repo, "netd", "svbox-netd"), "svbox_0.1.0/bin/svbox-netd"),
         (os.path.join(repo, "audio_hal", "audio.primary.svbox.so"), "svbox_0.1.0/bin/audio.primary.svbox.so"),
+        (os.path.join(repo, "audio_hal", "audio.primary.svbox.32.so"), "svbox_0.1.0/bin/audio.primary.svbox.32.so"),
         (os.path.join(repo, "audio_hal", "svbox-audio-service"), "svbox_0.1.0/bin/svbox-audio-service"),
         (os.path.join(repo, "camera_stub", "svbox-cameraserver"), "svbox_0.1.0/bin/svbox-cameraserver"),
         (os.path.join(repo, "sensors_hal", "svbox-sensors-service"), "svbox_0.1.0/bin/svbox-sensors-service"),
