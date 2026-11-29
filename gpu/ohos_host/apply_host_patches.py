@@ -530,6 +530,9 @@ def main() -> None:
         "    if (m_lastPostedColorBuffer && sInitialized.load(std::memory_order_relaxed)) {",
         "bool FrameBuffer::repost(bool needLockAndBind) {\n"
         "    GL_LOG(\"Reposting framebuffer.\");\n"
+        "    if (!m_subWin || !m_displayVisible.load(std::memory_order_acquire)) {\n"
+        "        return false;\n"
+        "    }\n"
         "    if (m_lastPostedColorBuffer && sInitialized.load(std::memory_order_relaxed)) {",
         "FrameBuffer::repost present last posted cb in Vulkan mode too",
     )
@@ -772,6 +775,8 @@ def main() -> None:
         "#ifdef __OHOS__\n"
         "#include <vulkan/vulkan_ohos.h>\n"
         "#include <native_buffer/native_buffer.h>\n"
+        "#include <chrono>\n"
+        "#include \"ohos_hang_tracker.h\"\n"
         "#endif",
         "VkCommonOperations.cpp OHOS headers",
     )
@@ -1044,7 +1049,10 @@ def main() -> None:
         "        mPendingQsri.erase(it);\n"
         "    }\n"
         "    if (fut.valid()) {\n"
-        "        fut.wait();\n"
+        "        svbox_hang::StageScope ohosQsriStage(\"wait:pendingQsri\");\n"
+        "        if (fut.wait_for(std::chrono::milliseconds(1000)) != std::future_status::ready) {\n"
+        "            ERR(\"waitColorBufferPendingQsri(cb=%u): timed out after 1000ms; recovering\", colorBuffer);\n"
+        "        }\n"
         "    }\n"
         "}\n"
         "#endif  // __OHOS__\n\n"
@@ -1295,6 +1303,7 @@ def main() -> None:
         "            static_cast<OHNativeWindowBuffer*>(m_ohosNativeWindowBuffer));\n"
         "    }\n"
         "    m_eglImage = image;\n"
+        "    m_sync = nullptr;\n"
         "    m_ohosNativeWindowBuffer = nwb;\n"
         "    m_importedMemory = true;\n"
         "    m_needFboReattach = true;\n"
@@ -1461,13 +1470,11 @@ def main() -> None:
     )
     patch_file(
         fb_cpp,
-        "bool FrameBuffer::bindColorBufferToTexture(HandleType p_colorbuffer) {\n"
-        "    AutoLock mutex(m_lock);",
+        "bool FrameBuffer::bindColorBufferToTexture(HandleType p_colorbuffer) {",
         "bool FrameBuffer::bindColorBufferToTexture(HandleType p_colorbuffer) {\n"
         "#ifdef __OHOS__\n"
         "    if (m_emulationVk) m_emulationVk->waitColorBufferPendingQsri(p_colorbuffer);\n"
-        "#endif\n"
-        "    AutoLock mutex(m_lock);",
+        "#endif",
         "FrameBuffer::bindColorBufferToTexture wait pending QSRI",
     )
     patch_file(
@@ -2181,8 +2188,9 @@ def main() -> None:
     patch_file(
         vkdec,
         "#include <functional>\n#include <optional>\n#include <unordered_map>\n",
-        "#include <functional>\n#include <optional>\n#include <thread>\n#include <unordered_map>\n",
-        "VkDecoder include <thread> for ARM64 seqno backoff",
+        "#include <functional>\n#include <optional>\n#include <thread>\n#include <unordered_map>\n"
+        "#ifdef __OHOS__\n#include \"ohos_hang_tracker.h\"\n#endif\n",
+        "VkDecoder include <thread> and ohos_hang_tracker.h",
     )
     patch_file(
         vkdec,
@@ -2194,6 +2202,10 @@ def main() -> None:
         "#endif\n"
         "                    }\n",
         "                    uint32_t seqnoSpins = 0;\n"
+        "#ifdef __OHOS__\n"
+        "                    svbox_hang_set_op(opcode);\n"
+        "                    svbox_hang::StageScope ohosSeqStage(\"wait:vkSeqno\");\n"
+        "#endif\n"
         "                    while ((seqno - seqnoPtr->load(std::memory_order_seq_cst) != 1)) {\n"
         "#if (defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64)))\n"
         "                        _mm_pause();\n"
@@ -2359,6 +2371,1868 @@ def main() -> None:
         "        decColorBufferRefCountLocked(p_colorbuffer);\n"
         "    }\n",
         "FrameBuffer.cpp postImpl decRefCount when hidden",
+    )
+
+    # 27. Harden DisplayVk / SwapChainStateVk / PostWorkerVk / FrameBuffer::repost
+    #     against close/stop races (SEGV_MAPERR in SWAPCHAIN::AcquireNextImageKHR)
+    #     and OHOS surface-loss aborts/hangs.
+    dvk_h = os.path.join(gfx, "host/vulkan/DisplayVk.h")
+    patch_file(
+        dvk_h,
+        "#include <deque>",
+        "#include <atomic>\n#include <deque>",
+        "DisplayVk.h include atomic",
+    )
+    patch_file(
+        dvk_h,
+        "    std::unique_ptr<SwapChainStateVk> m_swapChainStateVk;\n"
+        "    bool m_needToRecreateSwapChain = true;",
+        "    std::unique_ptr<SwapChainStateVk> m_swapChainStateVk;\n"
+        "    std::atomic<bool> m_needToRecreateSwapChain{true};",
+        "DisplayVk.h atomic m_needToRecreateSwapChain",
+    )
+    dvk_cpp = os.path.join(gfx, "host/vulkan/DisplayVk.cpp")
+    patch_file(
+        dvk_cpp,
+        "#include \"vulkan/vk_enum_string_helper.h\"",
+        "#include \"vulkan/vk_enum_string_helper.h\"\n"
+        "#ifdef __OHOS__\n"
+        "#include \"ohos_hang_tracker.h\"\n"
+        "#endif",
+        "DisplayVk.cpp include ohos_hang_tracker",
+    )
+    patch_file(
+        dvk_cpp,
+        "void DisplayVk::drainQueues() {\n"
+        "    {\n"
+        "        android::base::AutoLock lock(*m_swapChainVkQueueLock);\n"
+        "        VK_CHECK(vk_util::waitForVkQueueIdleWithRetry(m_vk, m_swapChainVkQueue));\n"
+        "    }\n"
+        "    // We don't assume all VkCommandBuffer submitted to m_compositorVkQueueLock is always followed\n"
+        "    // by another operation on the m_swapChainVkQueue. Therefore, only waiting for the\n"
+        "    // m_swapChainVkQueue is not enough to guarantee all resources used are free to be destroyed.\n"
+        "    {\n"
+        "        android::base::AutoLock lock(*m_compositorVkQueueLock);\n"
+        "        VK_CHECK(vk_util::waitForVkQueueIdleWithRetry(m_vk, m_compositorVkQueue));\n"
+        "    }\n"
+        "}",
+        "void DisplayVk::drainQueues() {\n"
+        "    {\n"
+        "        android::base::AutoLock lock(*m_swapChainVkQueueLock);\n"
+        "        VkResult res = vk_util::waitForVkQueueIdleWithRetry(m_vk, m_swapChainVkQueue);\n"
+        "        if (res != VK_SUCCESS) {\n"
+        "            ERR(\"DisplayVk::drainQueues swapChainQueue idle failed: %s\", string_VkResult(res));\n"
+        "        }\n"
+        "    }\n"
+        "    // We don't assume all VkCommandBuffer submitted to m_compositorVkQueueLock is always followed\n"
+        "    // by another operation on the m_swapChainVkQueue. Therefore, only waiting for the\n"
+        "    // m_swapChainVkQueue is not enough to guarantee all resources used are free to be destroyed.\n"
+        "    {\n"
+        "        android::base::AutoLock lock(*m_compositorVkQueueLock);\n"
+        "        VkResult res = vk_util::waitForVkQueueIdleWithRetry(m_vk, m_compositorVkQueue);\n"
+        "        if (res != VK_SUCCESS) {\n"
+        "            ERR(\"DisplayVk::drainQueues compositorQueue idle failed: %s\", string_VkResult(res));\n"
+        "        }\n"
+        "    }\n"
+        "}",
+        "DisplayVk::drainQueues non-abort",
+    )
+    patch_file(
+        dvk_cpp,
+        "void DisplayVk::bindToSurfaceImpl(gfxstream::DisplaySurface* surface) {\n"
+        "    m_needToRecreateSwapChain = true;\n"
+        "}\n\n"
+        "void DisplayVk::surfaceUpdated(gfxstream::DisplaySurface* surface) {\n"
+        "    m_needToRecreateSwapChain = true;\n"
+        "}",
+        "void DisplayVk::bindToSurfaceImpl(gfxstream::DisplaySurface* surface) {\n"
+        "    m_needToRecreateSwapChain.store(true, std::memory_order_release);\n"
+        "}\n\n"
+        "void DisplayVk::surfaceUpdated(gfxstream::DisplaySurface* surface) {\n"
+        "    m_needToRecreateSwapChain.store(true, std::memory_order_release);\n"
+        "}",
+        "DisplayVk::bindToSurfaceImpl atomic m_needToRecreateSwapChain",
+    )
+    patch_file(
+        dvk_cpp,
+        "    m_swapChainStateVk.reset();\n"
+        "    m_needToRecreateSwapChain = true;\n"
+        "}",
+        "    m_swapChainStateVk.reset();\n"
+        "    m_needToRecreateSwapChain.store(true, std::memory_order_release);\n"
+        "}",
+        "DisplayVk::destroySwapchain atomic m_needToRecreateSwapChain",
+    )
+    patch_file(
+        dvk_cpp,
+        "    const auto* surface = getBoundSurface();\n"
+        "    if (!surface) {\n"
+        "        GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))\n"
+        "            << \"DisplayVk can't create VkSwapchainKHR without a VkSurfaceKHR\";\n"
+        "    }\n"
+        "    const auto* surfaceVk = static_cast<const DisplaySurfaceVk*>(surface->getImpl());\n\n"
+        "    if (!SwapChainStateVk::validateQueueFamilyProperties(\n"
+        "            m_vk, m_vkPhysicalDevice, surfaceVk->getSurface(), m_swapChainQueueFamilyIndex)) {\n"
+        "        GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))\n"
+        "            << \"DisplayVk can't create VkSwapchainKHR with given VkDevice and VkSurfaceKHR.\";\n"
+        "    }",
+        "    const auto* surface = getBoundSurface();\n"
+        "    if (!surface) {\n"
+        "        ERR(\"DisplayVk can't create VkSwapchainKHR without a VkSurfaceKHR\");\n"
+        "        return false;\n"
+        "    }\n"
+        "    const auto* surfaceVk = static_cast<const DisplaySurfaceVk*>(surface->getImpl());\n"
+        "    if (!surfaceVk) {\n"
+        "        ERR(\"DisplayVk::recreateSwapchain: null DisplaySurfaceVk impl\");\n"
+        "        return false;\n"
+        "    }\n\n"
+        "    if (!SwapChainStateVk::validateQueueFamilyProperties(\n"
+        "            m_vk, m_vkPhysicalDevice, surfaceVk->getSurface(), m_swapChainQueueFamilyIndex)) {\n"
+        "        ERR(\"DisplayVk can't create VkSwapchainKHR with given VkDevice and VkSurfaceKHR.\");\n"
+        "        return false;\n"
+        "    }",
+        "DisplayVk::recreateSwapchain non-abort surface checks",
+    )
+    patch_file(
+        dvk_cpp,
+        "    if (!(formatProps.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {\n"
+        "        GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))\n"
+        "            << \"DisplayVk: The image format chosen for present VkImage can't be used as the color \"\n"
+        "               \"attachment, and therefore can't be used as the render target of CompositorVk.\";\n"
+        "    }",
+        "    if (!(formatProps.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {\n"
+        "        ERR(\"DisplayVk: The image format chosen for present VkImage can't be used as the color \"\n"
+        "            \"attachment.\");\n"
+        "        return false;\n"
+        "    }",
+        "DisplayVk::recreateSwapchain non-abort format check",
+    )
+    patch_file(
+        dvk_cpp,
+        "    m_inFlightFrameIndex = 0;\n"
+        "    m_needToRecreateSwapChain = false;\n"
+        "    return true;",
+        "    m_inFlightFrameIndex = 0;\n"
+        "    m_needToRecreateSwapChain.store(false, std::memory_order_release);\n"
+        "    return true;",
+        "DisplayVk::recreateSwapchain atomic clear",
+    )
+    patch_file(
+        dvk_cpp,
+        "    const auto* surface = getBoundSurface();\n"
+        "    if (!surface) {\n"
+        "        ERR(\"Trying to present to non-existing surface!\");",
+        "    if (!sourceImageInfo) {\n"
+        "        ERR(\"DisplayVk::post called with null sourceImageInfo\");\n"
+        "        return PostResult{\n"
+        "            .success = true,\n"
+        "            .postCompletedWaitable = completedFuture,\n"
+        "        };\n"
+        "    }\n\n"
+        "    // Serialize against DisplaySurfaceUser::bindToSurface / unbindFromSurface so\n"
+        "    // removeSubWindow() can never destroy VkSwapchainKHR/VkSurfaceKHR/OHNativeWindow\n"
+        "    // while PostWorker is mid-vkAcquireNextImageKHR or vkQueuePresentKHR.\n"
+        "    android::base::AutoLock surfaceLock(mMutex);\n\n"
+        "    const auto* surface = getBoundSurface();\n"
+        "    if (!surface) {",
+        "DisplayVk::post serialize against unbindFromSurface with mMutex",
+    )
+    patch_file(
+        dvk_cpp,
+        "    if (m_needToRecreateSwapChain) {\n"
+        "        INFO(\"Recreating swapchain...\");\n\n"
+        "        constexpr const int kMaxRecreateSwapchainRetries = 8;\n"
+        "        int retriesRemaining = kMaxRecreateSwapchainRetries;\n"
+        "        while (retriesRemaining >= 0 && !recreateSwapchain()) {\n"
+        "            std::this_thread::sleep_for(std::chrono::milliseconds(1));\n"
+        "            --retriesRemaining;\n"
+        "            INFO(\"Swapchain recreation failed, retrying...\");\n"
+        "        }\n\n"
+        "        if (retriesRemaining < 0) {\n"
+        "            GFXSTREAM_ABORT(FatalError(ABORT_REASON_OTHER))\n"
+        "                << \"Failed to create Swapchain.\"\n"
+        "                << \" w:\" << surface->getWidth() << \" h:\" << surface->getHeight();\n"
+        "        }\n\n"
+        "        INFO(\"Recreating swapchain completed.\");\n"
+        "    }\n\n"
+        "    auto result = postImpl(sourceImageInfo);\n"
+        "    if (!result.success) {\n"
+        "        m_needToRecreateSwapChain = true;\n"
+        "    }",
+        "    if (m_needToRecreateSwapChain.load(std::memory_order_acquire)) {\n"
+        "        INFO(\"Recreating swapchain...\");\n\n"
+        "        constexpr const int kMaxRecreateSwapchainRetries = 4;\n"
+        "        int retriesRemaining = kMaxRecreateSwapchainRetries;\n"
+        "        while (retriesRemaining >= 0 && !recreateSwapchain()) {\n"
+        "            std::this_thread::sleep_for(std::chrono::milliseconds(1));\n"
+        "            --retriesRemaining;\n"
+        "            INFO(\"Swapchain recreation failed, retrying...\");\n"
+        "        }\n\n"
+        "        if (retriesRemaining < 0) {\n"
+        "            ERR(\"Failed to recreate Swapchain (w:%u h:%u) — surface closing or lost, skipping frame.\",\n"
+        "                surface->getWidth(), surface->getHeight());\n"
+        "            m_needToRecreateSwapChain.store(true, std::memory_order_release);\n"
+        "            return PostResult{\n"
+        "                .success = true,\n"
+        "                .postCompletedWaitable = completedFuture,\n"
+        "            };\n"
+        "        }\n\n"
+        "        INFO(\"Recreating swapchain completed.\");\n"
+        "    }\n\n"
+        "    auto result = postImpl(sourceImageInfo);\n"
+        "    if (!result.success) {\n"
+        "        m_needToRecreateSwapChain.store(true, std::memory_order_release);\n"
+        "    }",
+        "DisplayVk::post non-abort recreateSwapchain",
+    )
+    patch_file(
+        dvk_cpp,
+        "    const auto* surface = getBoundSurface();\n"
+        "    if (!m_swapChainStateVk || !surface) {\n"
+        "        ERR(\"Cannot post ColorBuffer: No surface bound.\");\n"
+        "        return PostResult{true, std::move(completedFuture)};\n"
+        "    }",
+        "    const auto* surface = getBoundSurface();\n"
+        "    if (!m_swapChainStateVk || m_swapChainStateVk->getSwapChain() == VK_NULL_HANDLE || !surface) {\n"
+        "        ERR(\"Cannot post ColorBuffer: No surface bound.\");\n"
+        "        return PostResult{true, std::move(completedFuture)};\n"
+        "    }",
+        "DisplayVk::postImpl check VK_NULL_HANDLE swapchain",
+    )
+    patch_file(
+        dvk_cpp,
+        "    if (m_freePostResources.empty()) {\n"
+        "        for (auto& postResourceFutureOpt : m_postResourceFutures) {\n"
+        "            if (!postResourceFutureOpt.has_value()) {\n"
+        "                continue;\n"
+        "            }\n"
+        "            m_freePostResources.emplace_back(postResourceFutureOpt.value().get());\n"
+        "            postResourceFutureOpt = std::nullopt;\n"
+        "            break;\n"
+        "        }\n"
+        "    }\n"
+        "    std::shared_ptr<PostResource> postResource = m_freePostResources.front();\n"
+        "    m_freePostResources.pop_front();\n\n"
+        "    VkSemaphore imageReadySem = postResource->m_swapchainImageAcquireSemaphore;\n\n"
+        "    uint32_t imageIndex;\n"
+        "    VkResult acquireRes =\n"
+        "        m_vk.vkAcquireNextImageKHR(m_vkDevice, m_swapChainStateVk->getSwapChain(), UINT64_MAX,\n"
+        "                                   imageReadySem, VK_NULL_HANDLE, &imageIndex);\n"
+        "    if (shouldRecreateSwapchain(acquireRes)) {\n"
+        "        return PostResult{false, std::shared_future<void>()};\n"
+        "    }\n"
+        "    VK_CHECK(acquireRes);",
+        "    if (m_freePostResources.empty()) {\n"
+        "#ifdef __OHOS__\n"
+        "        svbox_hang::StageScope ohosWaitRes(\"wait:postResourceFuture\");\n"
+        "#endif\n"
+        "        for (auto& postResourceFutureOpt : m_postResourceFutures) {\n"
+        "            if (!postResourceFutureOpt.has_value()) {\n"
+        "                continue;\n"
+        "            }\n"
+        "            m_freePostResources.emplace_back(postResourceFutureOpt.value().get());\n"
+        "            postResourceFutureOpt = std::nullopt;\n"
+        "            break;\n"
+        "        }\n"
+        "    }\n"
+        "    if (m_freePostResources.empty()) {\n"
+        "        ERR(\"DisplayVk::postImpl: no free PostResource available; recreating swapchain.\");\n"
+        "        m_needToRecreateSwapChain.store(true, std::memory_order_release);\n"
+        "        return PostResult{true, std::move(completedFuture)};\n"
+        "    }\n"
+        "    std::shared_ptr<PostResource> postResource = m_freePostResources.front();\n"
+        "    m_freePostResources.pop_front();\n\n"
+        "    VkSemaphore imageReadySem = postResource->m_swapchainImageAcquireSemaphore;\n\n"
+        "    uint32_t imageIndex = 0;\n"
+        "#ifdef __OHOS__\n"
+        "    constexpr uint64_t kAcquireTimeoutNs = 200ULL * 1000ULL * 1000ULL;\n"
+        "    svbox_hang_set_stage(\"in:vkAcquireNextImage\");\n"
+        "#else\n"
+        "    constexpr uint64_t kAcquireTimeoutNs = UINT64_MAX;\n"
+        "#endif\n"
+        "    VkResult acquireRes =\n"
+        "        m_vk.vkAcquireNextImageKHR(m_vkDevice, m_swapChainStateVk->getSwapChain(), kAcquireTimeoutNs,\n"
+        "                                   imageReadySem, VK_NULL_HANDLE, &imageIndex);\n"
+        "#ifdef __OHOS__\n"
+        "    svbox_hang_set_stage(nullptr);\n"
+        "#endif\n"
+        "    if (acquireRes == VK_TIMEOUT || acquireRes == VK_NOT_READY) {\n"
+        "        m_freePostResources.push_front(std::move(postResource));\n"
+        "        return PostResult{true, std::move(completedFuture)};\n"
+        "    }\n"
+        "    if (shouldRecreateSwapchain(acquireRes)) {\n"
+        "        m_freePostResources.push_front(std::move(postResource));\n"
+        "        return PostResult{false, std::shared_future<void>()};\n"
+        "    }\n"
+        "    if (acquireRes != VK_SUCCESS) {\n"
+        "        m_freePostResources.push_front(std::move(postResource));\n"
+        "        ERR(\"DisplayVk::postImpl: vkAcquireNextImageKHR failed (%s); skipping frame.\",\n"
+        "            string_VkResult(acquireRes));\n"
+        "        m_needToRecreateSwapChain.store(true, std::memory_order_release);\n"
+        "        return PostResult{true, std::move(completedFuture)};\n"
+        "    }\n"
+        "    if (imageIndex >= m_postResourceFutures.size()) {\n"
+        "        m_freePostResources.push_front(std::move(postResource));\n"
+        "        ERR(\"DisplayVk::postImpl: imageIndex=%u out of range (%zu).\",\n"
+        "            imageIndex, m_postResourceFutures.size());\n"
+        "        m_needToRecreateSwapChain.store(true, std::memory_order_release);\n"
+        "        return PostResult{true, std::move(completedFuture)};\n"
+        "    }",
+        "DisplayVk::postImpl bounded acquireNextImageKHR and non-abort error handling",
+    )
+    patch_file(
+        dvk_cpp,
+        "    {\n"
+        "        android::base::AutoLock lock(*m_compositorVkQueueLock);\n"
+        "        VK_CHECK(m_vk.vkQueueSubmit(m_compositorVkQueue, 1, &submitInfo, postCompleteFence));\n"
+        "    }",
+        "    {\n"
+        "#ifdef __OHOS__\n"
+        "        svbox_hang::StageScope ohosSubStage(\"in:vkQueueSubmit(post)\");\n"
+        "#endif\n"
+        "        android::base::AutoLock lock(*m_compositorVkQueueLock);\n"
+        "        VK_CHECK(m_vk.vkQueueSubmit(m_compositorVkQueue, 1, &submitInfo, postCompleteFence));\n"
+        "    }",
+        "DisplayVk::postImpl hang stage vkQueueSubmit",
+    )
+    patch_file(
+        dvk_cpp,
+        "    VkResult presentRes;\n"
+        "    {\n"
+        "        android::base::AutoLock lock(*m_swapChainVkQueueLock);\n"
+        "        presentRes = m_vk.vkQueuePresentKHR(m_swapChainVkQueue, &presentInfo);\n"
+        "    }\n"
+        "    if (shouldRecreateSwapchain(presentRes)) {\n"
+        "        postResourceFuture.wait();\n"
+        "        return PostResult{false, std::shared_future<void>()};\n"
+        "    }\n"
+        "    VK_CHECK(presentRes);",
+        "    VkResult presentRes;\n"
+        "    {\n"
+        "#ifdef __OHOS__\n"
+        "        svbox_hang::StageScope ohosPresStage(\"in:vkQueuePresent\");\n"
+        "#endif\n"
+        "        android::base::AutoLock lock(*m_swapChainVkQueueLock);\n"
+        "        presentRes = m_vk.vkQueuePresentKHR(m_swapChainVkQueue, &presentInfo);\n"
+        "    }\n"
+        "    if (shouldRecreateSwapchain(presentRes)) {\n"
+        "        postResourceFuture.wait();\n"
+        "        return PostResult{false, std::shared_future<void>()};\n"
+        "    }\n"
+        "    if (presentRes != VK_SUCCESS) {\n"
+        "        postResourceFuture.wait();\n"
+        "        ERR(\"DisplayVk::postImpl: vkQueuePresentKHR failed (%s); skipping frame.\",\n"
+        "            string_VkResult(presentRes));\n"
+        "        m_needToRecreateSwapChain.store(true, std::memory_order_release);\n"
+        "        return PostResult{true, std::move(completedFuture)};\n"
+        "    }",
+        "DisplayVk::postImpl hang stage and non-abort vkQueuePresentKHR",
+    )
+    patch_file(
+        sc_cpp,
+        "VkResult SwapChainStateVk::initSwapChainStateVk(const VkSwapchainCreateInfoKHR& swapChainCi) {\n"
+        "    VkResult res = m_vk.vkCreateSwapchainKHR(m_vkDevice, &swapChainCi, nullptr, &m_vkSwapChain);\n"
+        "    if (res == VK_ERROR_INITIALIZATION_FAILED) return res;\n"
+        "    VK_CHECK(res);\n"
+        "    uint32_t imageCount = 0;\n"
+        "    VK_CHECK(m_vk.vkGetSwapchainImagesKHR(m_vkDevice, m_vkSwapChain, &imageCount, nullptr));\n"
+        "    m_vkImageExtent = swapChainCi.imageExtent;\n"
+        "    m_vkImages.resize(imageCount);\n"
+        "    VK_CHECK(\n"
+        "        m_vk.vkGetSwapchainImagesKHR(m_vkDevice, m_vkSwapChain, &imageCount, m_vkImages.data()));",
+        "VkResult SwapChainStateVk::initSwapChainStateVk(const VkSwapchainCreateInfoKHR& swapChainCi) {\n"
+        "    VkResult res = m_vk.vkCreateSwapchainKHR(m_vkDevice, &swapChainCi, nullptr, &m_vkSwapChain);\n"
+        "    if (res != VK_SUCCESS) {\n"
+        "        ERR(\"SwapChainStateVk: vkCreateSwapchainKHR failed (%s)\", string_VkResult(res));\n"
+        "        m_vkSwapChain = VK_NULL_HANDLE;\n"
+        "        return res;\n"
+        "    }\n"
+        "    uint32_t imageCount = 0;\n"
+        "    res = m_vk.vkGetSwapchainImagesKHR(m_vkDevice, m_vkSwapChain, &imageCount, nullptr);\n"
+        "    if (res != VK_SUCCESS || imageCount == 0) {\n"
+        "        ERR(\"SwapChainStateVk: vkGetSwapchainImagesKHR(count) failed (%s)\", string_VkResult(res));\n"
+        "        return res != VK_SUCCESS ? res : VK_ERROR_INITIALIZATION_FAILED;\n"
+        "    }\n"
+        "    m_vkImageExtent = swapChainCi.imageExtent;\n"
+        "    m_vkImages.resize(imageCount);\n"
+        "    res = m_vk.vkGetSwapchainImagesKHR(m_vkDevice, m_vkSwapChain, &imageCount, m_vkImages.data());\n"
+        "    if (res != VK_SUCCESS) {\n"
+        "        ERR(\"SwapChainStateVk: vkGetSwapchainImagesKHR(data) failed (%s)\", string_VkResult(res));\n"
+        "        return res;\n"
+        "    }",
+        "SwapChainStateVk::initSwapChainStateVk non-abort",
+    )
+    patch_file(
+        sc_cpp,
+        "    VkBool32 presentSupport = VK_FALSE;\n"
+        "    VK_CHECK(vk.vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, queueFamilyIndex, surface,\n"
+        "                                                     &presentSupport));\n"
+        "    return presentSupport;",
+        "    VkBool32 presentSupport = VK_FALSE;\n"
+        "    VkResult res = vk.vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, queueFamilyIndex,\n"
+        "                                                           surface, &presentSupport);\n"
+        "    if (res != VK_SUCCESS) {\n"
+        "        ERR(\"SwapChainStateVk: vkGetPhysicalDeviceSurfaceSupportKHR failed (%s)\",\n"
+        "            string_VkResult(res));\n"
+        "        return false;\n"
+        "    }\n"
+        "    return presentSupport;",
+        "SwapChainStateVk::validateQueueFamilyProperties non-abort",
+    )
+    patch_file(
+        sc_cpp,
+        "    uint32_t formatCount = 0;\n"
+        "    VK_CHECK(\n"
+        "        vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &formatCount, nullptr));\n"
+        "    std::vector<VkSurfaceFormatKHR> formats(formatCount);\n"
+        "    VkResult res = vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &formatCount,\n"
+        "                                                           formats.data());",
+        "    uint32_t formatCount = 0;\n"
+        "    VkResult res =\n"
+        "        vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &formatCount, nullptr);\n"
+        "    if (res != VK_SUCCESS || formatCount == 0) {\n"
+        "        ERR(\"SwapChainStateVk: vkGetPhysicalDeviceSurfaceFormatsKHR(count) failed (%s)\",\n"
+        "            string_VkResult(res));\n"
+        "        return std::nullopt;\n"
+        "    }\n"
+        "    std::vector<VkSurfaceFormatKHR> formats(formatCount);\n"
+        "    res = vk.vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &formatCount,\n"
+        "                                                  formats.data());",
+        "SwapChainStateVk::createSwapChainCi non-abort surface formats",
+    )
+    patch_file(
+        sc_cpp,
+        "        INFO(\n"
+        "            \"VK_INCOMPLETE still returned by vkGetPhysicalDeviceSurfaceFormatsKHR with retry. A \"\n"
+        "            \"possible driver bug.\");\n"
+        "    } else {\n"
+        "        VK_CHECK(res);\n"
+        "    }",
+        "        INFO(\n"
+        "            \"VK_INCOMPLETE still returned by vkGetPhysicalDeviceSurfaceFormatsKHR with retry. A \"\n"
+        "            \"possible driver bug.\");\n"
+        "    } else if (res != VK_SUCCESS) {\n"
+        "        ERR(\"SwapChainStateVk: vkGetPhysicalDeviceSurfaceFormatsKHR failed (%s)\",\n"
+        "            string_VkResult(res));\n"
+        "        return std::nullopt;\n"
+        "    }",
+        "SwapChainStateVk::createSwapChainCi non-abort surface formats retry",
+    )
+    patch_file(
+        sc_cpp,
+        "    uint32_t presentModeCount = 0;\n"
+        "    VK_CHECK(vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface,\n"
+        "                                                          &presentModeCount, nullptr));\n"
+        "    std::vector<VkPresentModeKHR> presentModes_(presentModeCount);\n"
+        "    VK_CHECK(vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface,\n"
+        "                                                          &presentModeCount, presentModes_.data()));",
+        "    uint32_t presentModeCount = 0;\n"
+        "    res = vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface,\n"
+        "                                                       &presentModeCount, nullptr);\n"
+        "    if (res != VK_SUCCESS || presentModeCount == 0) {\n"
+        "        ERR(\"SwapChainStateVk: vkGetPhysicalDeviceSurfacePresentModesKHR(count) failed (%s)\",\n"
+        "            string_VkResult(res));\n"
+        "        return std::nullopt;\n"
+        "    }\n"
+        "    std::vector<VkPresentModeKHR> presentModes_(presentModeCount);\n"
+        "    res = vk.vkGetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface,\n"
+        "                                                       &presentModeCount, presentModes_.data());\n"
+        "    if (res != VK_SUCCESS && res != VK_INCOMPLETE) {\n"
+        "        ERR(\"SwapChainStateVk: vkGetPhysicalDeviceSurfacePresentModesKHR failed (%s)\",\n"
+        "            string_VkResult(res));\n"
+        "        return std::nullopt;\n"
+        "    }",
+        "SwapChainStateVk::createSwapChainCi non-abort present modes",
+    )
+    patch_file(
+        sc_cpp,
+        "    VkSurfaceCapabilitiesKHR surfaceCaps;\n"
+        "    VK_CHECK(vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &surfaceCaps));",
+        "    VkSurfaceCapabilitiesKHR surfaceCaps;\n"
+        "    res = vk.vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &surfaceCaps);\n"
+        "    if (res != VK_SUCCESS) {\n"
+        "        ERR(\"SwapChainStateVk: vkGetPhysicalDeviceSurfaceCapabilitiesKHR failed (%s)\",\n"
+        "            string_VkResult(res));\n"
+        "        return std::nullopt;\n"
+        "    }",
+        "SwapChainStateVk::createSwapChainCi non-abort surface capabilities",
+    )
+    pwvk_cpp = os.path.join(gfx, "host/vulkan/PostWorkerVk.cpp")
+    patch_file(
+        pwvk_cpp,
+        "        const auto imageInfo = mFb->borrowColorBufferForDisplay(cb->getHndl());\n"
+        "        auto result = m_displayVk->post(imageInfo.get());",
+        "        const auto imageInfo = mFb->borrowColorBufferForDisplay(cb->getHndl());\n"
+        "        if (!imageInfo) {\n"
+        "            return completedFuture;\n"
+        "        }\n"
+        "        auto result = m_displayVk->post(imageInfo.get());",
+        "PostWorkerVk null-check borrowed imageInfo",
+    )
+
+    # 28. Maleoon 916 glFinish/GLsync hang prevention + EglImage::syncMutex race fix
+    #     + FrameBuffer m_contextStructureLock / cleanupProcGLObjects global deadlock fix.
+    tr_ifaces = os.path.join(gfx, "host/gl/glestranslator/GLcommon/include/GLcommon/TranslatorIfaces.h")
+    patch_file(
+        tr_ifaces,
+        "#include <memory>\n#include <unordered_map>\n#include <functional>",
+        "#include <memory>\n#include <mutex>\n#include <unordered_map>\n#include <functional>",
+        "TranslatorIfaces.h include mutex",
+    )
+    patch_file(
+        tr_ifaces,
+        "    bool needRestore;\n    GLsync sync;\n};",
+        "    bool needRestore;\n    GLsync sync;\n    mutable std::mutex syncMutex;\n};",
+        "TranslatorIfaces.h EglImage::syncMutex",
+    )
+
+    egl_imp = os.path.join(gfx, "host/gl/glestranslator/EGL/EglImp.cpp")
+    patch_file(
+        egl_imp,
+        "    if (img->sync) {\n"
+        "        iface->deleteSync((GLsync)img->sync);\n"
+        "        img->sync = nullptr;\n"
+        "    }\n\n"
+        "    if (img->isNative && !img->isImported) {",
+        "    {\n"
+        "        std::lock_guard<std::mutex> syncLk(img->syncMutex);\n"
+        "        if (img->sync) {\n"
+        "            iface->deleteSync((GLsync)img->sync);\n"
+        "            img->sync = nullptr;\n"
+        "        }\n"
+        "    }\n\n"
+        "    if (img->isNative && !img->isImported) {",
+        "EglImp eglDestroyImageKHR protect img->sync",
+    )
+    patch_file(
+        egl_imp,
+        "    if (img->sync) {\n"
+        "        iface->deleteSync((GLsync)img->sync);\n"
+        "        img->sync = nullptr;\n"
+        "    }\n\n"
+        "    GLsync res = iface->fenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);\n"
+        "    iface->flush();\n"
+        "    img->sync = res;\n"
+        "    return (void*)res;",
+        "    GLsync res = iface->fenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);\n"
+        "    iface->flush();\n"
+        "    {\n"
+        "        std::lock_guard<std::mutex> syncLk(img->syncMutex);\n"
+        "        if (img->sync) {\n"
+        "            iface->deleteSync((GLsync)img->sync);\n"
+        "        }\n"
+        "        img->sync = res;\n"
+        "    }\n"
+        "    return (void*)res;",
+        "EglImp eglSetImageFenceANDROID protect img->sync",
+    )
+
+    patch_file(
+        egl_imp,
+        "    const GLESiface* iface = g_eglInfo->getIface(GLES_2_0);\n"
+        "    GLsync res = iface->fenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);\n"
+        "    return (EGLSyncKHR)res;\n"
+        "}\n\n"
+        "EGLAPI EGLint EGLAPIENTRY eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags, EGLTimeKHR timeout) {\n"
+        "    MEM_TRACE(\"EMUGL\");\n"
+        "    android::base::AutoLock mutex(*graphicsDriverLock());\n"
+        "    if (!g_eglInfo->isEgl2EglSyncSafeToUse()) {\n"
+        "        return EGL_CONDITION_SATISFIED_KHR;\n"
+        "    }",
+        "    const GLESiface* iface = g_eglInfo->getIface(GLES_2_0);\n"
+        "    GLsync res = iface->fenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);\n"
+        "#ifdef __OHOS__\n"
+        "    if (res) {\n"
+        "        iface->flush();\n"
+        "    }\n"
+        "#endif\n"
+        "    return (EGLSyncKHR)res;\n"
+        "}\n\n"
+        "EGLAPI EGLint EGLAPIENTRY eglClientWaitSyncKHR(EGLDisplay dpy, EGLSyncKHR sync, EGLint flags, EGLTimeKHR timeout) {\n"
+        "    MEM_TRACE(\"EMUGL\");\n"
+        "#ifndef __OHOS__\n"
+        "    // Do NOT hold the global graphicsDriverLock across a blocking GPU fence wait:\n"
+        "    // on OHOS Maleoon 916, holding graphicsDriverLock during eglClientWaitSyncKHR\n"
+        "    // freezes every eglMakeCurrent / eglCreateContext / eglSwapBuffers across\n"
+        "    // SurfaceFlinger, system_server (causing Watchdog kill), and all apps.\n"
+        "    android::base::AutoLock mutex(*graphicsDriverLock());\n"
+        "#endif\n"
+        "    if (!g_eglInfo->isEgl2EglSyncSafeToUse()) {\n"
+        "        return EGL_CONDITION_SATISFIED_KHR;\n"
+        "    }",
+        "EglImp OHOS flush eglCreateSyncKHR and do not hold graphicsDriverLock in eglClientWaitSyncKHR",
+    )
+
+    gles2_imp = os.path.join(gfx, "host/gl/glestranslator/GLES_V2/GLESv2Imp.cpp")
+    patch_file(
+        gles2_imp,
+        "GL_APICALL void  GL_APIENTRY glFinish(void){\n"
+        "    GET_CTX();\n"
+        "    ctx->dispatcher().glFinish();\n"
+        "}",
+        "GL_APICALL void  GL_APIENTRY glFinish(void){\n"
+        "    GET_CTX_V2();\n"
+        "#ifdef __OHOS__\n"
+        "    // Maleoon 916 (libhvgr_v210.so) glFinish() can block indefinitely in sem_timedwait\n"
+        "    // on a stalled context during WebView/surface teardown. A fence sync + flush +\n"
+        "    // bounded glClientWaitSync provides identical completion semantics (~0.15ms normal)\n"
+        "    // while guaranteeing bounded recovery instead of hanging the RenderThread forever.\n"
+        "    if (ctx->dispatcher().glFenceSync && ctx->dispatcher().glClientWaitSync &&\n"
+        "        ctx->dispatcher().glDeleteSync) {\n"
+        "        GLsync fence = ctx->dispatcher().glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);\n"
+        "        if (fence) {\n"
+        "            ctx->dispatcher().glFlush();\n"
+        "            GLenum waitRes = ctx->dispatcher().glClientWaitSync(\n"
+        "                fence, GL_SYNC_FLUSH_COMMANDS_BIT, 250000000ULL);\n"
+        "            ctx->dispatcher().glDeleteSync(fence);\n"
+        "            if (waitRes == GL_TIMEOUT_EXPIRED || waitRes == GL_WAIT_FAILED) {\n"
+        "                GLenum resetSt = ctx->dispatcher().glGetGraphicsResetStatusEXT\n"
+        "                    ? ctx->dispatcher().glGetGraphicsResetStatusEXT()\n"
+        "                    : 0;\n"
+        "                GLuint curProg = ctx->getCurrentProgram();\n"
+        "                GLuint drawFbo = ctx->getFramebufferBinding(GL_DRAW_FRAMEBUFFER);\n"
+        "                GLuint readFbo = ctx->getFramebufferBinding(GL_READ_FRAMEBUFFER);\n"
+        "                ERR(\"GLESv2 glFinish: Maleoon fence wait returned 0x%x after 250ms; resetStatus=0x%x curProg=%u drawFbo=%u readFbo=%u\",\n"
+        "                    static_cast<unsigned>(waitRes), static_cast<unsigned>(resetSt),\n"
+        "                    curProg, drawFbo, readFbo);\n"
+        "                uint32_t lastProg = svbox_hang_dump_thread_history(\"GLESv2::glFinish-timeout\");\n"
+        "                static std::atomic<int> sShaderDumps{0};\n"
+        "                if (ctx->shareGroup().get() && sShaderDumps.fetch_add(1) < 2) {\n"
+        "                    uint32_t progs[18] = {};\n"
+        "                    size_t nProgs = svbox_hang_collect_gl_progs(progs, 16);\n"
+        "                    auto appendUnique = [&](uint32_t p) {\n"
+        "                        if (!p || nProgs >= 18) return;\n"
+        "                        for (size_t j = 0; j < nProgs; ++j) {\n"
+        "                            if (progs[j] == p) return;\n"
+        "                        }\n"
+        "                        progs[nProgs++] = p;\n"
+        "                    };\n"
+        "                    appendUnique(lastProg);\n"
+        "                    appendUnique(curProg);\n"
+        "                    const char* dumpPath = std::getenv(\"SVBOX_HUNG_SHADER_DUMP\");\n"
+        "                    FILE* fp = (dumpPath && dumpPath[0]) ? std::fopen(dumpPath, \"a\") : nullptr;\n"
+        "                    if (fp) {\n"
+        "                        std::fprintf(fp, \"\\n=== GLESv2::glFinish timeout curProg=%u drawFbo=%u readFbo=%u progs=%zu ===\\n\",\n"
+        "                                     curProg, drawFbo, readFbo, nProgs);\n"
+        "                        for (size_t pi = 0; pi < nProgs; ++pi) {\n"
+        "                            GLuint targetProg = progs[pi];\n"
+        "                            ObjectDataPtr pObj = ctx->shareGroup()->getObjectDataPtr(\n"
+        "                                NamedObjectType::SHADER_OR_PROGRAM, targetProg);\n"
+        "                            if (!pObj.get() || pObj->getDataType() != PROGRAM_DATA) continue;\n"
+        "                            ProgramData* pData = static_cast<ProgramData*>(pObj.get());\n"
+        "                            GLuint shIds[2] = { pData->getAttachedVertexShader(),\n"
+        "                                                pData->getAttachedFragmentShader() };\n"
+        "                            const char* shTags[2] = { \"VS\", \"FS\" };\n"
+        "                            for (int si = 0; si < 2; ++si) {\n"
+        "                                if (!shIds[si]) continue;\n"
+        "                                ObjectDataPtr sObj = ctx->shareGroup()->getObjectDataPtr(\n"
+        "                                    NamedObjectType::SHADER_OR_PROGRAM, shIds[si]);\n"
+        "                                if (!sObj.get() || sObj->getDataType() != SHADER_DATA) continue;\n"
+        "                                const std::string& src =\n"
+        "                                    static_cast<ShaderParser*>(sObj.get())->getOriginalSrc();\n"
+        "                                std::fprintf(fp, \"--- prog=%u %s(id=%u len=%zu) ---\\n%s\\n\",\n"
+        "                                             targetProg, shTags[si], shIds[si], src.size(), src.c_str());\n"
+        "                            }\n"
+        "                        }\n"
+        "                        std::fflush(fp);\n"
+        "                        std::fclose(fp);\n"
+        "                        ERR(\"[GL-SHADER] dumped %zu programs to %s\", nProgs, dumpPath);\n"
+        "                    }\n"
+        "                }\n"
+        "            }\n"
+        "            return;\n"
+        "        }\n"
+        "    }\n"
+        "#endif\n"
+        "    ctx->dispatcher().glFinish();\n"
+        "}",
+        "GLESv2Imp OHOS bounded fence glFinish",
+    )
+    patch_file(
+        gles2_imp,
+        "                if (img->sync) {\n"
+        "                    // insert gpu side fence to make sure we are done with any blit ops.\n"
+        "                    ctx->dispatcher().glWaitSync(img->sync, 0, GL_TIMEOUT_IGNORED);\n"
+        "                }",
+        "                {\n"
+        "                    std::lock_guard<std::mutex> syncLk(img->syncMutex);\n"
+        "                    if (img->sync) {\n"
+        "                        // insert gpu side fence to make sure we are done with any blit ops.\n"
+        "                        ctx->dispatcher().glWaitSync(img->sync, 0, GL_TIMEOUT_IGNORED);\n"
+        "                    }\n"
+        "                }",
+        "GLESv2Imp native glEGLImageTargetTexture2DOES syncMutex",
+    )
+    patch_file(
+        gles2_imp,
+        "            if (img->sync) {\n"
+        "                // insert gpu side fence to make sure we are done with any blit ops.\n"
+        "                ctx->dispatcher().glWaitSync(img->sync, 0, GL_TIMEOUT_IGNORED);\n"
+        "            }",
+        "            {\n"
+        "                std::lock_guard<std::mutex> syncLk(img->syncMutex);\n"
+        "                if (img->sync) {\n"
+        "                    // insert gpu side fence to make sure we are done with any blit ops.\n"
+        "                    ctx->dispatcher().glWaitSync(img->sync, 0, GL_TIMEOUT_IGNORED);\n"
+        "                }\n"
+        "            }",
+        "GLESv2Imp non-native glEGLImageTargetTexture2DOES syncMutex",
+    )
+
+    gles1_imp = os.path.join(gfx, "host/gl/glestranslator/GLES_CM/GLEScmImp.cpp")
+    patch_file(
+        gles1_imp,
+        "GL_API void GL_APIENTRY  glFinish( void) {\n"
+        "    GET_CTX()\n"
+        "    GLES_CM_TRACE()\n"
+        "    ctx->dispatcher().glFinish();\n"
+        "}",
+        "GL_API void GL_APIENTRY  glFinish( void) {\n"
+        "    GET_CTX()\n"
+        "    GLES_CM_TRACE()\n"
+        "#ifdef __OHOS__\n"
+        "    if (ctx->dispatcher().glFenceSync && ctx->dispatcher().glClientWaitSync &&\n"
+        "        ctx->dispatcher().glDeleteSync) {\n"
+        "        GLsync fence = ctx->dispatcher().glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);\n"
+        "        if (fence) {\n"
+        "            ctx->dispatcher().glFlush();\n"
+        "            GLenum waitRes = ctx->dispatcher().glClientWaitSync(\n"
+        "                fence, GL_SYNC_FLUSH_COMMANDS_BIT, 250000000ULL);\n"
+        "            ctx->dispatcher().glDeleteSync(fence);\n"
+        "            if (waitRes == GL_TIMEOUT_EXPIRED || waitRes == GL_WAIT_FAILED) {\n"
+        "                ERR(\"GLESv1 glFinish: Maleoon fence wait returned 0x%x after 250ms; recovering\",\n"
+        "                    static_cast<unsigned>(waitRes));\n"
+        "            }\n"
+        "            return;\n"
+        "        }\n"
+        "    }\n"
+        "#endif\n"
+        "    ctx->dispatcher().glFinish();\n"
+        "}",
+        "GLEScmImp OHOS bounded fence glFinish",
+    )
+    patch_file(
+        gles1_imp,
+        "            if (img->sync) {\n"
+        "                // insert gpu side fence to make sure we are done with any blit ops.\n"
+        "                ctx->dispatcher().glWaitSync(img->sync, 0, GL_TIMEOUT_IGNORED);\n"
+        "            }",
+        "            {\n"
+        "                std::lock_guard<std::mutex> syncLk(img->syncMutex);\n"
+        "                if (img->sync) {\n"
+        "                    // insert gpu side fence to make sure we are done with any blit ops.\n"
+        "                    ctx->dispatcher().glWaitSync(img->sync, 0, GL_TIMEOUT_IGNORED);\n"
+        "                }\n"
+        "            }",
+        "GLEScmImp glEGLImageTargetTexture2DOES syncMutex",
+    )
+
+    gles30_imp = os.path.join(gfx, "host/gl/glestranslator/GLES_V2/GLESv30Imp.cpp")
+    patch_file(
+        gles30_imp,
+        "static GLenum internal_glClientWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeout) {\n"
+        "    GET_CTX_V2_RET(GL_WAIT_FAILED);\n"
+        "    if (!ctx->dispatcher().glFenceSync) {\n"
+        "        return GL_ALREADY_SIGNALED;\n"
+        "    }\n"
+        "    GLenum glClientWaitSyncRET = ctx->dispatcher().glClientWaitSync(wait_on, flags, timeout);\n"
+        "    return glClientWaitSyncRET;\n"
+        "}",
+        "static GLenum internal_glClientWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeout) {\n"
+        "    GET_CTX_V2_RET(GL_WAIT_FAILED);\n"
+        "    if (!ctx->dispatcher().glFenceSync) {\n"
+        "        return GL_ALREADY_SIGNALED;\n"
+        "    }\n"
+        "#ifdef __OHOS__\n"
+        "    // Cap multi-second/infinite waits on Maleoon 916 for BOTH glClientWaitSync and\n"
+        "    // eglClientWaitSyncKHR (which calls internal_glClientWaitSync directly via GLESiface).\n"
+        "    const bool infiniteWait = (timeout == GL_TIMEOUT_IGNORED || timeout > 10000000000ULL);\n"
+        "    const GLuint64 cappedTimeout = (timeout > 1000000000ULL) ? 1000000000ULL : timeout;\n"
+        "    GLenum glClientWaitSyncRET = ctx->dispatcher().glClientWaitSync(wait_on, flags, cappedTimeout);\n"
+        "    if (glClientWaitSyncRET == GL_TIMEOUT_EXPIRED && cappedTimeout >= 1000000000ULL) {\n"
+        "        ERR(\"internal_glClientWaitSync: Maleoon sync %p timed out after 1000ms (origTimeout=%llu); recovering\",\n"
+        "            wait_on, static_cast<unsigned long long>(timeout));\n"
+        "        if (infiniteWait) {\n"
+        "            return GL_CONDITION_SATISFIED;\n"
+        "        }\n"
+        "    }\n"
+        "    return glClientWaitSyncRET;\n"
+        "#else\n"
+        "    GLenum glClientWaitSyncRET = ctx->dispatcher().glClientWaitSync(wait_on, flags, timeout);\n"
+        "    return glClientWaitSyncRET;\n"
+        "#endif\n"
+        "}",
+        "GLESv30Imp OHOS cap internal_glClientWaitSync timeout and log via ERR",
+    )
+    patch_file(
+        gles30_imp,
+        "GL_APICALL GLsync GL_APIENTRY glFenceSync(GLenum condition, GLbitfield flags) {\n"
+        "    GET_CTX_V2_RET(0);\n\n"
+        "    android::base::AutoLock lock(sSyncs()->lock());\n"
+        "    GLsync hostSync = internal_glFenceSync(condition, flags);\n"
+        "    GLsync guestSync = sSyncs()->create(hostSync);\n"
+        "    return guestSync;\n"
+        "}\n\n"
+        "GL_APICALL GLenum GL_APIENTRY glClientWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeout) {\n"
+        "    GET_CTX_V2_RET(GL_WAIT_FAILED);\n"
+        "    GLint err = GL_NO_ERROR;\n\n"
+        "    android::base::AutoLock lock(sSyncs()->lock());\n"
+        "    GLsync hostSync = sSyncs()->lookupWithError(wait_on, &err);\n"
+        "    RET_AND_SET_ERROR_IF(err != GL_NO_ERROR, err, GL_WAIT_FAILED);\n"
+        "    return internal_glClientWaitSync(hostSync, flags, timeout);\n"
+        "}",
+        "GL_APICALL GLsync GL_APIENTRY glFenceSync(GLenum condition, GLbitfield flags) {\n"
+        "    GET_CTX_V2_RET(0);\n\n"
+        "    GLsync hostSync = internal_glFenceSync(condition, flags);\n"
+        "#ifdef __OHOS__\n"
+        "    // Ensure the sync command is visible in the GPU stream before another\n"
+        "    // RenderThread can call glWaitSync/glClientWaitSync on it across contexts.\n"
+        "    if (hostSync) {\n"
+        "        ctx->dispatcher().glFlush();\n"
+        "    }\n"
+        "#endif\n"
+        "    android::base::AutoLock lock(sSyncs()->lock());\n"
+        "    GLsync guestSync = sSyncs()->create(hostSync);\n"
+        "    return guestSync;\n"
+        "}\n\n"
+        "GL_APICALL GLenum GL_APIENTRY glClientWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeout) {\n"
+        "    GET_CTX_V2_RET(GL_WAIT_FAILED);\n"
+        "    GLint err = GL_NO_ERROR;\n\n"
+        "    GLsync hostSync = nullptr;\n"
+        "    {\n"
+        "        android::base::AutoLock lock(sSyncs()->lock());\n"
+        "        hostSync = sSyncs()->lookupWithError(wait_on, &err);\n"
+        "    }\n"
+        "    RET_AND_SET_ERROR_IF(err != GL_NO_ERROR, err, GL_WAIT_FAILED);\n"
+        "    return internal_glClientWaitSync(hostSync, flags, timeout);\n"
+        "}",
+        "GLESv30Imp OHOS flush glFenceSync and unlock glClientWaitSync",
+    )
+
+    rc_impl = os.path.join(gfx, "host/RenderChannelImpl.cpp")
+    patch_file(
+        rc_impl,
+        "RenderChannelImpl::~RenderChannelImpl() {\n"
+        "    // Make sure the render thread is stopped before the channel is gone.\n"
+        "    mRenderThread->waitForFinished();\n"
+        "    {\n"
+        "        AutoLock lock(*graphicsDriverLock());\n"
+        "        mRenderThread->sendExitSignal();\n"
+        "        mRenderThread->wait();\n"
+        "    }\n"
+        "}",
+        "RenderChannelImpl::~RenderChannelImpl() {\n"
+        "    // Make sure the render thread is stopped before the channel is gone.\n"
+        "    mRenderThread->waitForFinished();\n"
+        "    {\n"
+        "#ifndef __OHOS__\n"
+        "        AutoLock lock(*graphicsDriverLock());\n"
+        "#endif\n"
+        "        mRenderThread->sendExitSignal();\n"
+        "        mRenderThread->wait();\n"
+        "    }\n"
+        "}",
+        "RenderChannelImpl OHOS skip graphicsDriverLock during RenderThread join",
+    )
+
+    fb_h = os.path.join(gfx, "host/FrameBuffer.h")
+    patch_file(
+        fb_h,
+        "    void lockContextStructureRead() { m_contextStructureLock.lockRead(); }\n"
+        "    void unlockContextStructureRead() { m_contextStructureLock.unlockRead(); }",
+        "#ifdef __OHOS__\n"
+        "    // m_contextStructureLock is a 2016 Linux NVIDIA Quadro K2200 GLX workaround.\n"
+        "    // All m_contexts accesses already hold FrameBuffer::m_lock; taking a global rwlock\n"
+        "    // read-lock across GLES decoding turns any single slow/stalled app RenderThread into\n"
+        "    // a global FrameBuffer::m_lock deadlock freezing SurfaceFlinger and all apps.\n"
+        "    void lockContextStructureRead() {}\n"
+        "    void unlockContextStructureRead() {}\n"
+        "#else\n"
+        "    void lockContextStructureRead() { m_contextStructureLock.lockRead(); }\n"
+        "    void unlockContextStructureRead() { m_contextStructureLock.unlockRead(); }\n"
+        "#endif",
+        "FrameBuffer.h OHOS disable NVIDIA GLX m_contextStructureLock read lock",
+    )
+    patch_file(
+        fb_cpp,
+        "void FrameBuffer::cleanupProcGLObjects(uint64_t puid) {\n"
+        "    bool renderThreadWithThisPuidExists = false;\n\n"
+        "    do {\n"
+        "        renderThreadWithThisPuidExists = false;\n"
+        "        RenderThreadInfo::forAllRenderThreadInfos(\n"
+        "            [puid, &renderThreadWithThisPuidExists](RenderThreadInfo* i) {\n"
+        "            if (i->m_puid == puid) {\n"
+        "                renderThreadWithThisPuidExists = true;\n"
+        "            }\n"
+        "        });\n"
+        "        android::base::sleepUs(10000);\n"
+        "    } while (renderThreadWithThisPuidExists);",
+        "void FrameBuffer::cleanupProcGLObjects(uint64_t puid) {\n"
+        "#ifdef __OHOS__\n"
+        "    svbox_hang_thread_set_info(\"ProcessCleanup\", puid);\n"
+        "    svbox_hang::Scope ohosCleanScope(\"cleanup\", static_cast<uint32_t>(puid));\n"
+        "#endif\n"
+        "    bool renderThreadWithThisPuidExists = false;\n"
+        "#ifdef __OHOS__\n"
+        "    int waitIters = 0;\n"
+        "    constexpr int kMaxWaitIters = 500; // 5s upper bound so one stuck thread never starves cleanup\n"
+        "#endif\n\n"
+        "    do {\n"
+        "        renderThreadWithThisPuidExists = false;\n"
+        "        RenderThreadInfo::forAllRenderThreadInfos(\n"
+        "            [puid, &renderThreadWithThisPuidExists](RenderThreadInfo* i) {\n"
+        "            if (i->m_puid == puid) {\n"
+        "                renderThreadWithThisPuidExists = true;\n"
+        "            }\n"
+        "        });\n"
+        "#ifdef __OHOS__\n"
+        "        if (renderThreadWithThisPuidExists && ++waitIters >= kMaxWaitIters) {\n"
+        "            ERR(\"cleanupProcGLObjects(puid=%llu): timed out waiting for RenderThread after 5s; deferring cleanup\",\n"
+        "                static_cast<unsigned long long>(puid));\n"
+        "            return;\n"
+        "        }\n"
+        "#endif\n"
+        "        android::base::sleepUs(10000);\n"
+        "    } while (renderThreadWithThisPuidExists);",
+        "FrameBuffer.cpp OHOS bound cleanupProcGLObjects wait loop",
+    )
+    # Guard all 4 m_contextStructureLock write locks in FrameBuffer.cpp with #ifndef __OHOS__
+    with open(fb_cpp, "r", encoding="utf-8") as f:
+        fb_src = f.read()
+    old_wl = "    android::base::AutoWriteLock contextLock(m_contextStructureLock);"
+    new_wl = "#ifndef __OHOS__\n    android::base::AutoWriteLock contextLock(m_contextStructureLock);\n#endif"
+    if new_wl not in fb_src and old_wl in fb_src:
+        fb_src = fb_src.replace(old_wl, new_wl)
+        with open(fb_cpp, "w", encoding="utf-8") as f:
+            f.write(fb_src)
+        print("[patch] applied: FrameBuffer.cpp OHOS skip NVIDIA GLX m_contextStructureLock write locks")
+    else:
+        print("[patch] already applied: FrameBuffer.cpp OHOS skip NVIDIA GLX m_contextStructureLock write locks")
+
+    # 29. Maleoon 916 WebView/2FA freeze root fix + video/RGB888 upload fix + GL/Vk sync safety:
+    #     - Disable GL_EXT_shader_framebuffer_fetch on __OHOS__ (triggers Maleoon 916 GPU hang
+    #       in Chromium/Skia WebView shaders during Google 2FA).
+    #     - ColorBufferGl::subUpdateFromFrameworkFormat: do not reformat imported OH_NativeBuffer
+    #       EGLImages; expand 3-byte RGB888 -> 4-byte RGBA8888 (A=255) for RGBA8 EGLImage backings;
+    #       log glTexSubImage2D errors via ERR().
+    #     - ColorBufferGl::waitSync + eglWaitImageFenceANDROID: look up EglImage handle under
+    #       img->syncMutex instead of passing raw unowned GLsync pointer (prevents UAF).
+    #     - FrameBuffer::decColorBufferRefCountLocked: destroy ColorBuffer after releasing map lock.
+    #     - VkCommonOperations::teardownVkColorBufferLocked: bounded fence wait instead of unbounded
+    #       vkQueueWaitIdle.
+    #     - GLESv30Imp: guard null hostSync in internal_glWaitSync and release sSyncs()->lock()
+    #       before internal_glWaitSync; log GLESv2 glCompileShader failures via ERR().
+    gles_ctx = os.path.join(gfx, "host/gl/glestranslator/GLcommon/GLEScontext.cpp")
+    patch_file(
+        gles_ctx,
+        "    // b/203446380\n"
+        "    // Does not really work on hardware GPUs\n"
+        "    if (strstr(cstring,\"GL_EXT_shader_framebuffer_fetch\")!=NULL\n"
+        "            && isGles2Gles()) {\n"
+        "        glSupport.ext_GL_EXT_shader_framebuffer_fetch = true;\n"
+        "    }",
+        "    // b/203446380\n"
+        "    // Does not really work on hardware GPUs\n"
+        "#ifndef __OHOS__\n"
+        "    if (strstr(cstring,\"GL_EXT_shader_framebuffer_fetch\")!=NULL\n"
+        "            && isGles2Gles()) {\n"
+        "        glSupport.ext_GL_EXT_shader_framebuffer_fetch = true;\n"
+        "    }\n"
+        "#endif",
+        "GLEScontext OHOS disable GL_EXT_shader_framebuffer_fetch",
+    )
+
+    cb_gl_cpp = os.path.join(gfx, "host/gl/ColorBufferGl.cpp")
+    patch_file(
+        cb_gl_cpp,
+        "    if (m_needFormatCheck) {\n"
+        "        if (p_type != m_type || p_format != m_format) {\n"
+        "            reformat((GLint)p_format, p_type);\n"
+        "        }\n"
+        "        m_needFormatCheck = false;\n"
+        "    }",
+        "    if (m_needFormatCheck) {\n"
+        "        if (!m_importedMemory && (p_type != m_type || p_format != m_format)) {\n"
+        "            reformat((GLint)p_format, p_type);\n"
+        "        }\n"
+        "        m_needFormatCheck = false;\n"
+        "    }",
+        "ColorBufferGl::subUpdate skip reformat on imported OH_NativeBuffer",
+    )
+    patch_file(
+        cb_gl_cpp,
+        "    } else {\n"
+        "        s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);\n"
+        "        s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);\n\n"
+        "        s_gles2.glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, p_unsizedFormat,\n"
+        "                                p_type, pixels);\n"
+        "    }",
+        "    } else {\n"
+        "        if (width <= 0 || height <= 0 || !pixels) {\n"
+        "            return true;\n"
+        "        }\n"
+        "        s_gles2.glBindTexture(GL_TEXTURE_2D, m_tex);\n"
+        "        s_gles2.glPixelStorei(GL_UNPACK_ALIGNMENT, 1);\n\n"
+        "#ifdef __OHOS__\n"
+        "        // On OHOS Vulkan mode, VkEmulation backs GL_RGB/GL_RGB8 ColorBuffers with\n"
+        "        // VK_FORMAT_R8G8B8A8_UNORM OH_NativeBuffer (imported via EGL_NATIVE_BUFFER_OHOS).\n"
+        "        // OpenGL ES 3.0 rejects glTexSubImage2D(..., GL_RGB, GL_UNSIGNED_BYTE, ...) on\n"
+        "        // an RGBA8 EGLImage with GL_INVALID_OPERATION (silently dropping every video\n"
+        "        // frame into all-black pixels). Expand 3-byte RGB888 to 4-byte RGBA8888 (A=255).\n"
+        "        const bool ohosRgbIntoRgbaBacking =\n"
+        "            m_importedMemory &&\n"
+        "            (m_internalFormat == GL_RGB || m_sizedInternalFormat == GL_RGB8) &&\n"
+        "            (p_unsizedFormat == GL_RGB) &&\n"
+        "            (p_type == GL_UNSIGNED_BYTE);\n"
+        "        if (ohosRgbIntoRgbaBacking) {\n"
+        "            const size_t pixelCount = static_cast<size_t>(width) * static_cast<size_t>(height);\n"
+        "            std::vector<uint8_t> rgbaBuf(pixelCount * 4);\n"
+        "            const uint8_t* src = static_cast<const uint8_t*>(pixels);\n"
+        "            uint8_t* dst = rgbaBuf.data();\n"
+        "            for (size_t i = 0; i < pixelCount; ++i) {\n"
+        "                dst[0] = src[0];\n"
+        "                dst[1] = src[1];\n"
+        "                dst[2] = src[2];\n"
+        "                dst[3] = 255;\n"
+        "                src += 3;\n"
+        "                dst += 4;\n"
+        "            }\n"
+        "            s_gles2.glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, GL_RGBA,\n"
+        "                                    GL_UNSIGNED_BYTE, rgbaBuf.data());\n"
+        "        } else\n"
+        "#endif\n"
+        "        {\n"
+        "            s_gles2.glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, width, height, p_unsizedFormat,\n"
+        "                                    p_type, pixels);\n"
+        "        }\n"
+        "#ifdef __OHOS__\n"
+        "        GLenum uploadErr = s_gles2.glGetError();\n"
+        "        if (uploadErr != GL_NO_ERROR) {\n"
+        "            static int sUploadErrLogs = 0;\n"
+        "            if (sUploadErrLogs < 8) {\n"
+        "                ++sUploadErrLogs;\n"
+        "                ERR(\"ColorBufferGl::subUpdate(hndl=%u): glTexSubImage2D err=0x%x \"\n"
+        "                    \"imported=%d intFmt=0x%x sizedFmt=0x%x pFmt=0x%x pType=0x%x rect=(%d,%d %dx%d)\",\n"
+        "                    mHndl, uploadErr, m_importedMemory ? 1 : 0, m_internalFormat,\n"
+        "                    m_sizedInternalFormat, p_unsizedFormat, p_type, x, y, width, height);\n"
+        "            }\n"
+        "        }\n"
+        "#endif\n"
+        "    }",
+        "ColorBufferGl::subUpdate OHOS RGB888->RGBA8888 expansion and error logging",
+    )
+    patch_file(
+        cb_gl_cpp,
+        "void ColorBufferGl::waitSync(bool debug) {\n"
+        "    if (debug) fprintf(stderr, \"%s: %u sync %p\\n\", __func__, getHndl(), m_sync);\n"
+        "    if (m_sync) {\n"
+        "        s_egl.eglWaitImageFenceANDROID(m_display, m_sync);\n"
+        "    }\n"
+        "}",
+        "void ColorBufferGl::waitSync(bool debug) {\n"
+        "    if (debug) fprintf(stderr, \"%s: %u sync %p\\n\", __func__, getHndl(), m_sync);\n"
+        "#ifdef __OHOS__\n"
+        "    // Pass the EGLImage handle rather than the raw unowned GLsync pointer so\n"
+        "    // eglWaitImageFenceANDROID can lock img->syncMutex safely (avoiding UAF\n"
+        "    // when another thread replaces/deletes img->sync).\n"
+        "    if (m_eglImage) {\n"
+        "        s_egl.eglWaitImageFenceANDROID(m_display, (void*)m_eglImage);\n"
+        "    }\n"
+        "#else\n"
+        "    if (m_sync) {\n"
+        "        s_egl.eglWaitImageFenceANDROID(m_display, m_sync);\n"
+        "    }\n"
+        "#endif\n"
+        "}",
+        "ColorBufferGl::waitSync pass m_eglImage handle under syncMutex",
+    )
+    patch_file(
+        egl_imp,
+        "EGLAPI void EGLAPIENTRY eglWaitImageFenceANDROID(EGLDisplay dpy, void* fence) {\n"
+        "    MEM_TRACE(\"EMUGL\");\n"
+        "    const GLESiface* iface = g_eglInfo->getIface(GLES_2_0);\n"
+        "    iface->waitSync((GLsync)fence, 0, -1);\n"
+        "}",
+        "EGLAPI void EGLAPIENTRY eglWaitImageFenceANDROID(EGLDisplay dpy, void* fence) {\n"
+        "    MEM_TRACE(\"EMUGL\");\n"
+        "    const GLESiface* iface = g_eglInfo->getIface(GLES_2_0);\n"
+        "#ifdef __OHOS__\n"
+        "    unsigned int imagehndl = SafeUIntFromPointer(fence);\n"
+        "    ImagePtr img = getEGLImage(imagehndl);\n"
+        "    if (!img) return;\n"
+        "    std::lock_guard<std::mutex> syncLk(img->syncMutex);\n"
+        "    if (img->sync) {\n"
+        "        iface->waitSync((GLsync)img->sync, 0, -1);\n"
+        "    }\n"
+        "#else\n"
+        "    iface->waitSync((GLsync)fence, 0, -1);\n"
+        "#endif\n"
+        "}",
+        "EglImp eglWaitImageFenceANDROID lookup EGLImage under syncMutex",
+    )
+    patch_file(
+        fb_cpp,
+        "bool FrameBuffer::decColorBufferRefCountLocked(HandleType p_colorbuffer) {\n"
+        "    AutoLock colorBufferMapLock(m_colorBufferMapLock);\n"
+        "    const auto& it = m_colorbuffers.find(p_colorbuffer);\n"
+        "    if (it != m_colorbuffers.end()) {\n"
+        "        it->second.refcount -= 1;\n"
+        "        if (it->second.refcount == 0) {\n"
+        "            m_colorbuffers.erase(p_colorbuffer);\n"
+        "            return true;\n"
+        "        }\n"
+        "    }\n"
+        "    return false;\n"
+        "}",
+        "bool FrameBuffer::decColorBufferRefCountLocked(HandleType p_colorbuffer) {\n"
+        "    ColorBufferPtr deadCb;\n"
+        "    {\n"
+        "        AutoLock colorBufferMapLock(m_colorBufferMapLock);\n"
+        "        const auto& it = m_colorbuffers.find(p_colorbuffer);\n"
+        "        if (it != m_colorbuffers.end()) {\n"
+        "            it->second.refcount -= 1;\n"
+        "            if (it->second.refcount == 0) {\n"
+        "                deadCb = std::move(it->second.cb);\n"
+        "                m_colorbuffers.erase(it);\n"
+        "                // Destroy deadCb after releasing m_colorBufferMapLock.\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "    return deadCb != nullptr;\n"
+        "}",
+        "FrameBuffer::decColorBufferRefCountLocked destroy deadCb outside map lock",
+    )
+    patch_file(
+        vkops,
+        "    if (infoPtr->initialized) {\n"
+        "        auto& info = *infoPtr;\n"
+        "        {\n"
+        "            android::base::AutoLock queueLock(*mQueueLock);\n"
+        "            VK_CHECK(vk->vkQueueWaitIdle(mQueue));\n"
+        "        }",
+        "    if (infoPtr->initialized) {\n"
+        "        auto& info = *infoPtr;\n"
+        "#ifdef __OHOS__\n"
+        "        {\n"
+        "            svbox_hang::StageScope ohosTdStage(\"in:teardownVkCB(wait)\");\n"
+        "            VkFenceCreateInfo fenceCi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};\n"
+        "            VkFence waitFence = VK_NULL_HANDLE;\n"
+        "            if (vk->vkCreateFence(mDevice, &fenceCi, nullptr, &waitFence) == VK_SUCCESS) {\n"
+        "                VkResult subRes;\n"
+        "                {\n"
+        "                    android::base::AutoLock queueLock(*mQueueLock);\n"
+        "                    subRes = vk->vkQueueSubmit(mQueue, 0, nullptr, waitFence);\n"
+        "                }\n"
+        "                if (subRes == VK_SUCCESS) {\n"
+        "                    VkResult waitRes =\n"
+        "                        vk->vkWaitForFences(mDevice, 1, &waitFence, VK_TRUE, 1500000000ULL);\n"
+        "                    if (waitRes == VK_SUCCESS) {\n"
+        "                        vk->vkDestroyFence(mDevice, waitFence, nullptr);\n"
+        "                    } else {\n"
+        "                        ERR(\"teardownVkColorBufferLocked(cb=%u): Maleoon queue wait returned %d after 1500ms; recovering\",\n"
+        "                            colorBufferHandle, static_cast<int>(waitRes));\n"
+        "                    }\n"
+        "                } else {\n"
+        "                    vk->vkDestroyFence(mDevice, waitFence, nullptr);\n"
+        "                }\n"
+        "            }\n"
+        "        }\n"
+        "#else\n"
+        "        {\n"
+        "            android::base::AutoLock queueLock(*mQueueLock);\n"
+        "            VK_CHECK(vk->vkQueueWaitIdle(mQueue));\n"
+        "        }\n"
+        "#endif",
+        "VkCommonOperations::teardownVkColorBufferLocked bounded fence wait on OHOS",
+    )
+    patch_file(
+        gles30_imp,
+        "static void internal_glWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeout) {\n"
+        "    GET_CTX_V2();\n"
+        "    if (!ctx->dispatcher().glFenceSync) {\n"
+        "        return;\n"
+        "    }",
+        "static void internal_glWaitSync(GLsync wait_on, GLbitfield flags, GLuint64 timeout) {\n"
+        "    GET_CTX_V2();\n"
+        "    if (!ctx->dispatcher().glFenceSync || !wait_on) {\n"
+        "        return;\n"
+        "    }",
+        "GLESv30Imp internal_glWaitSync null guard",
+    )
+    patch_file(
+        gles30_imp,
+        "    android::base::AutoLock lock(sSyncs()->lock());\n"
+        "    GLsync hostSync = sSyncs()->lookupWithError(wait_on, &err);\n"
+        "    SET_ERROR_IF(err != GL_NO_ERROR, err);\n"
+        "    internal_glWaitSync(hostSync, flags, timeout);",
+        "    GLsync hostSync = nullptr;\n"
+        "    {\n"
+        "        android::base::AutoLock lock(sSyncs()->lock());\n"
+        "        hostSync = sSyncs()->lookupWithError(wait_on, &err);\n"
+        "    }\n"
+        "    SET_ERROR_IF(err != GL_NO_ERROR, err);\n"
+        "    internal_glWaitSync(hostSync, flags, timeout);",
+        "GLESv30Imp glWaitSync release sSyncs lock before wait",
+    )
+    patch_file(
+        gles2_imp,
+        "            ctx->dispatcher().glGetShaderiv(globalShaderName,GL_COMPILE_STATUS,&compileStatus);\n"
+        "            sp->setCompileStatus(compileStatus == GL_FALSE ? false : true);\n"
+        "        } else {",
+        "            ctx->dispatcher().glGetShaderiv(globalShaderName,GL_COMPILE_STATUS,&compileStatus);\n"
+        "            sp->setCompileStatus(compileStatus == GL_FALSE ? false : true);\n"
+        "#ifdef __OHOS__\n"
+        "            if (compileStatus == GL_FALSE) {\n"
+        "                static int sCompileFailLogs = 0;\n"
+        "                if (sCompileFailLogs < 10) {\n"
+        "                    ++sCompileFailLogs;\n"
+        "                    ERR(\"GLESv2 glCompileShader FAILED (shader=%u host=%u): %.320s\",\n"
+        "                        shader, globalShaderName, infoLog ? infoLog : \"\");\n"
+        "                }\n"
+        "            }\n"
+        "#endif\n"
+        "        } else {",
+        "GLESv2Imp log shader compile failures via ERR",
+    )
+
+    # 30. Lightweight lock-free hang-tracker instrumentation across gfxstream host threads
+    #     (RenderThread, PostWorker, SyncThread, ProcessCleanup, FrameBuffer, EglImp,
+    #     GLESv2/v30, VkDecoder, VkDecoderGlobalState, gles2_dec, renderControl_dec).
+    patch_file(
+        fb_cpp,
+        "#include \"vulkan/VkDecoderGlobalState.h\"\n",
+        "#include \"vulkan/VkDecoderGlobalState.h\"\n"
+        "#ifdef __OHOS__\n"
+        "#include \"ohos_hang_tracker.h\"\n"
+        "#define OHOS_FB_LOCK(var, site) \\\n"
+        "    svbox_hang_set_stage(\"wait:fbLock/\" site); \\\n"
+        "    AutoLock var(m_lock); \\\n"
+        "    svbox_hang::LockOwnerScope var##_owner(svbox_hang::kFrameBufferLock, site); \\\n"
+        "    svbox_hang::StageScope var##_stage(\"in:fb/\" site)\n"
+        "#else\n"
+        "#define OHOS_FB_LOCK(var, site) AutoLock var(m_lock)\n"
+        "#endif\n",
+        "FrameBuffer.cpp include ohos_hang_tracker and OHOS_FB_LOCK",
+    )
+    patch_file(
+        fb_cpp,
+        "WorkerProcessingResult FrameBuffer::postWorkerFunc(Post& post) {\n"
+        "    auto annotations = std::make_unique<EventHangMetadata::HangAnnotations>();",
+        "WorkerProcessingResult FrameBuffer::postWorkerFunc(Post& post) {\n"
+        "#ifdef __OHOS__\n"
+        "    svbox_hang_thread_set_info(\"PostWorker\", 0);\n"
+        "    svbox_hang::Scope ohosPostScope(\"post\", static_cast<uint32_t>(post.cmd));\n"
+        "#endif\n"
+        "    auto annotations = std::make_unique<EventHangMetadata::HangAnnotations>();",
+        "FrameBuffer::postWorkerFunc hang scope",
+    )
+    patch_file(
+        fb_cpp,
+        "                                          GLenum p_internalFormat,\n"
+        "                                          FrameworkFormat p_frameworkFormat) {\n\n"
+        "    AutoLock mutex(m_lock);\n"
+        "    sweepColorBuffersLocked();\n"
+        "    AutoLock colorBufferMapLock(m_colorBufferMapLock);",
+        "                                          GLenum p_internalFormat,\n"
+        "                                          FrameworkFormat p_frameworkFormat) {\n\n"
+        "    OHOS_FB_LOCK(mutex, \"createCB\");\n"
+        "    sweepColorBuffersLocked();\n"
+        "    AutoLock colorBufferMapLock(m_colorBufferMapLock);",
+        "FrameBuffer::createColorBuffer OHOS_FB_LOCK",
+    )
+    patch_file(
+        fb_cpp,
+        "                                                      FrameworkFormat p_frameworkFormat,\n"
+        "                                                      HandleType handle) {\n"
+        "    {\n"
+        "        AutoLock mutex(m_lock);\n"
+        "        sweepColorBuffersLocked();\n\n"
+        "        AutoLock colorBufferMapLock(m_colorBufferMapLock);",
+        "                                                      FrameworkFormat p_frameworkFormat,\n"
+        "                                                      HandleType handle) {\n"
+        "    {\n"
+        "        OHOS_FB_LOCK(mutex, \"createCBHandle\");\n"
+        "        sweepColorBuffersLocked();\n\n"
+        "        AutoLock colorBufferMapLock(m_colorBufferMapLock);",
+        "FrameBuffer::createColorBufferWithHandle OHOS_FB_LOCK",
+    )
+    patch_file(
+        fb_cpp,
+        "    if (posted.CallbackScheduledOrFired()) {\n"
+        "        completeFuture.wait();\n"
+        "    }",
+        "    if (posted.CallbackScheduledOrFired()) {\n"
+        "#ifdef __OHOS__\n"
+        "        svbox_hang::StageScope ohosWaitPost(\"wait:postImplSync\");\n"
+        "#endif\n"
+        "        completeFuture.wait();\n"
+        "    }",
+        "FrameBuffer::postImplSync hang stage",
+    )
+    patch_file(
+        fb_cpp,
+        "void FrameBuffer::destroyEmulatedEglContext(HandleType contextHandle) {\n"
+        "    AutoLock mutex(m_lock);\n"
+        "    sweepColorBuffersLocked();",
+        "void FrameBuffer::destroyEmulatedEglContext(HandleType contextHandle) {\n"
+        "    OHOS_FB_LOCK(mutex, \"destroyCtx\");\n"
+        "    sweepColorBuffersLocked();",
+        "FrameBuffer::destroyEmulatedEglContext OHOS_FB_LOCK",
+    )
+    patch_file(
+        fb_cpp,
+        "bool FrameBuffer::flushEmulatedEglWindowSurfaceColorBuffer(HandleType p_surface) {\n"
+        "    AutoLock mutex(m_lock);\n\n"
+        "    auto it = m_windows.find(p_surface);",
+        "bool FrameBuffer::flushEmulatedEglWindowSurfaceColorBuffer(HandleType p_surface) {\n"
+        "    OHOS_FB_LOCK(mutex, \"flushWinCB\");\n\n"
+        "    auto it = m_windows.find(p_surface);",
+        "FrameBuffer::flushEmulatedEglWindowSurfaceColorBuffer OHOS_FB_LOCK",
+    )
+    patch_file(
+        fb_cpp,
+        "bool FrameBuffer::bindColorBufferToTexture(HandleType p_colorbuffer) {\n"
+        "#ifdef __OHOS__\n"
+        "    if (m_emulationVk) m_emulationVk->waitColorBufferPendingQsri(p_colorbuffer);\n"
+        "#endif\n"
+        "    AutoLock mutex(m_lock);",
+        "bool FrameBuffer::bindColorBufferToTexture(HandleType p_colorbuffer) {\n"
+        "#ifdef __OHOS__\n"
+        "    if (m_emulationVk) m_emulationVk->waitColorBufferPendingQsri(p_colorbuffer);\n"
+        "#endif\n"
+        "    OHOS_FB_LOCK(mutex, \"bindCBToTex\");",
+        "FrameBuffer::bindColorBufferToTexture OHOS_FB_LOCK",
+    )
+    patch_file(
+        fb_cpp,
+        "    if (m_shuttingDown) {\n"
+        "        return false;\n"
+        "    }\n\n"
+        "    AutoLock mutex(m_lock);\n\n"
+        "    EmulatedEglWindowSurfacePtr draw, read;",
+        "    if (m_shuttingDown) {\n"
+        "        return false;\n"
+        "    }\n\n"
+        "    OHOS_FB_LOCK(mutex, \"bindContext\");\n\n"
+        "    EmulatedEglWindowSurfacePtr draw, read;",
+        "FrameBuffer::bindContext OHOS_FB_LOCK",
+    )
+
+    rc_cpp = os.path.join(gfx, "host/RenderControl.cpp")
+    patch_file(
+        rc_cpp,
+        "#include \"vulkan/VkDecoderGlobalState.h\"\n",
+        "#include \"vulkan/VkDecoderGlobalState.h\"\n"
+        "#ifdef __OHOS__\n"
+        "#include \"ohos_hang_tracker.h\"\n"
+        "#endif\n",
+        "RenderControl.cpp include ohos_hang_tracker",
+    )
+    patch_file(
+        rc_cpp,
+        "static int rcFlushWindowColorBuffer(uint32_t windowSurface)\n"
+        "{\n"
+        "    GRSYNC_DPRINT(\"waiting for gralloc cb lock\");\n"
+        "    GrallocSyncPostLock lock(*sGrallocSync());\n"
+        "    GRSYNC_DPRINT(\"lock gralloc cb lock {\");",
+        "static int rcFlushWindowColorBuffer(uint32_t windowSurface)\n"
+        "{\n"
+        "    GRSYNC_DPRINT(\"waiting for gralloc cb lock\");\n"
+        "#ifdef __OHOS__\n"
+        "    svbox_hang_set_stage(\"wait:GrallocSync\");\n"
+        "#endif\n"
+        "    GrallocSyncPostLock lock(*sGrallocSync());\n"
+        "#ifdef __OHOS__\n"
+        "    svbox_hang::LockOwnerScope ohosGrallocOwner(svbox_hang::kGrallocSyncLock, \"rcFlushWindowCB\");\n"
+        "    svbox_hang::StageScope ohosGrallocStage(\"in:rcFlushWindowCB\");\n"
+        "#endif\n"
+        "    GRSYNC_DPRINT(\"lock gralloc cb lock {\");",
+        "RenderControl rcFlushWindowColorBuffer hang tracking",
+    )
+
+    rt_cpp = os.path.join(gfx, "host/RenderThread.cpp")
+    patch_file(
+        rt_cpp,
+        "#ifndef _WIN32\n#include <unistd.h>\n#endif\n",
+        "#ifndef _WIN32\n#include <unistd.h>\n#endif\n"
+        "#ifdef __OHOS__\n"
+        "#include \"ohos_hang_tracker.h\"\n"
+        "#endif\n",
+        "RenderThread.cpp include ohos_hang_tracker",
+    )
+    patch_file(
+        rt_cpp,
+        "                processResources = FrameBuffer::getFB()->getProcessResources(tInfo->m_puid);\n"
+        "            }\n\n"
+        "            progress = false;",
+        "                processResources = FrameBuffer::getFB()->getProcessResources(tInfo->m_puid);\n"
+        "            }\n\n"
+        "#ifdef __OHOS__\n"
+        "            svbox_hang_thread_set_info(contextName ? contextName : \"RenderThread\", tInfo->m_puid);\n"
+        "            uint32_t ohosFirstOp = (readBuf.validData() >= 4) ? *(uint32_t*)readBuf.buf() : 0;\n"
+        "#endif\n"
+        "            progress = false;",
+        "RenderThread.cpp set hang thread info",
+    )
+    patch_file(
+        rt_cpp,
+        "                    .metricsLogger = &metricsLogger,\n"
+        "                };\n"
+        "                last = tInfo->m_vkInfo->m_vkDec.decode(readBuf.buf(), readBuf.validData(), ioStream,",
+        "                    .metricsLogger = &metricsLogger,\n"
+        "                };\n"
+        "#ifdef __OHOS__\n"
+        "                svbox_hang::Scope ohosVkScope(\"vk\", ohosFirstOp);\n"
+        "#endif\n"
+        "                last = tInfo->m_vkInfo->m_vkDec.decode(readBuf.buf(), readBuf.validData(), ioStream,",
+        "RenderThread.cpp vk hang scope",
+    )
+    patch_file(
+        rt_cpp,
+        "            if (tInfo->m_glInfo) {\n"
+        "                {\n"
+        "                    last = tInfo->m_glInfo->m_glDec.decode(\n"
+        "                            readBuf.buf(), readBuf.validData(), ioStream, &checksumCalc);",
+        "            if (tInfo->m_glInfo) {\n"
+        "                {\n"
+        "#ifdef __OHOS__\n"
+        "                    uint32_t op1 = (readBuf.validData() >= 4) ? *(uint32_t*)readBuf.buf() : 0;\n"
+        "                    svbox_hang::Scope ohosGl1Scope(\"gles1\", op1);\n"
+        "#endif\n"
+        "                    last = tInfo->m_glInfo->m_glDec.decode(\n"
+        "                            readBuf.buf(), readBuf.validData(), ioStream, &checksumCalc);",
+        "RenderThread.cpp gles1 hang scope",
+    )
+    patch_file(
+        rt_cpp,
+        "                // decoder\n"
+        "                //\n"
+        "                {\n"
+        "                    last = tInfo->m_glInfo->m_gl2Dec.decode(readBuf.buf(), readBuf.validData(),",
+        "                // decoder\n"
+        "                //\n"
+        "                {\n"
+        "#ifdef __OHOS__\n"
+        "                    uint32_t op2 = (readBuf.validData() >= 4) ? *(uint32_t*)readBuf.buf() : 0;\n"
+        "                    svbox_hang::Scope ohosGl2Scope(\"gles2\", op2);\n"
+        "#endif\n"
+        "                    last = tInfo->m_glInfo->m_gl2Dec.decode(readBuf.buf(), readBuf.validData(),",
+        "RenderThread.cpp gles2 hang scope",
+    )
+    patch_file(
+        rt_cpp,
+        "#if GFXSTREAM_ENABLE_HOST_GLES\n"
+        "            {\n"
+        "                last = tInfo->m_rcDec.decode(readBuf.buf(), readBuf.validData(),",
+        "#if GFXSTREAM_ENABLE_HOST_GLES\n"
+        "            {\n"
+        "#ifdef __OHOS__\n"
+        "                uint32_t opRc = (readBuf.validData() >= 4) ? *(uint32_t*)readBuf.buf() : 0;\n"
+        "                svbox_hang::Scope ohosRcScope(\"rc\", opRc);\n"
+        "#endif\n"
+        "                last = tInfo->m_rcDec.decode(readBuf.buf(), readBuf.validData(),",
+        "RenderThread.cpp rc hang scope",
+    )
+    patch_file(
+        rt_cpp,
+        "    if (dumpFP) {\n"
+        "        fclose(dumpFP);\n"
+        "    }\n\n"
+        "#if GFXSTREAM_ENABLE_HOST_GLES\n"
+        "    if (tInfo->m_glInfo) {\n"
+        "        FrameBuffer::getFB()->drainGlRenderThreadResources();\n"
+        "    }\n"
+        "#endif\n\n"
+        "    setFinished();\n"
+        "    // Since we now control when the thread exits, we must make sure the RenderThreadInfo is\n"
+        "    // destroyed after the RenderThread is finished, as the RenderThreadInfo cleanup thread is\n"
+        "    // waiting on the object to be destroyed.\n"
+        "    tInfo.reset();\n"
+        "    waitForExitSignal();",
+        "    if (dumpFP) {\n"
+        "        fclose(dumpFP);\n"
+        "    }\n\n"
+        "#ifdef __OHOS__\n"
+        "    {\n"
+        "        svbox_hang::Scope ohosTearScope(\"teardown\", 0);\n"
+        "#endif\n"
+        "#if GFXSTREAM_ENABLE_HOST_GLES\n"
+        "    if (tInfo->m_glInfo) {\n"
+        "        FrameBuffer::getFB()->drainGlRenderThreadResources();\n"
+        "    }\n"
+        "#endif\n\n"
+        "    setFinished();\n"
+        "    // Since we now control when the thread exits, we must make sure the RenderThreadInfo is\n"
+        "    // destroyed after the RenderThread is finished, as the RenderThreadInfo cleanup thread is\n"
+        "    // waiting on the object to be destroyed.\n"
+        "    tInfo.reset();\n"
+        "#ifdef __OHOS__\n"
+        "    }\n"
+        "    svbox_hang_thread_unregister();\n"
+        "#endif\n"
+        "    waitForExitSignal();",
+        "RenderThread.cpp teardown hang scope and unregister",
+    )
+
+    sync_cpp = os.path.join(gfx, "host/SyncThread.cpp")
+    patch_file(
+        sync_cpp,
+        "#include \"host-common/sync_device.h\"\n",
+        "#include \"host-common/sync_device.h\"\n"
+        "#ifdef __OHOS__\n"
+        "#include \"ohos_hang_tracker.h\"\n"
+        "#endif\n",
+        "SyncThread.cpp include ohos_hang_tracker",
+    )
+    patch_file(
+        sync_cpp,
+        "                        .setAnnotations(std::move(syncThreadData))\n"
+        "                        .build();\n"
+        "    command.mTask(workerId);",
+        "                        .setAnnotations(std::move(syncThreadData))\n"
+        "                        .build();\n"
+        "#ifdef __OHOS__\n"
+        "    svbox_hang_thread_set_info(\"SyncThread\", workerId);\n"
+        "    svbox_hang::Scope ohosSyncScope(\"sync\", static_cast<uint32_t>(workerId));\n"
+        "    svbox_hang::StageScope ohosSyncStage(command.mDescription.c_str());\n"
+        "#endif\n"
+        "    command.mTask(workerId);",
+        "SyncThread.cpp hang scope",
+    )
+
+    gles2_dec = os.path.join(gfx, "host/gl/gles2_dec/gles2_dec.cpp")
+    patch_file(
+        gles2_dec,
+        "#include <stdio.h>\n",
+        "#include <stdio.h>\n"
+        "#ifdef __OHOS__\n"
+        "#include \"ohos_hang_tracker.h\"\n"
+        "#endif\n",
+        "gles2_dec.cpp include ohos_hang_tracker",
+    )
+    patch_file(
+        gles2_dec,
+        "\t\tif (end - ptr < packetLen) return ptr - (unsigned char*)buf;\n"
+        "\t\tswitch(opcode) {\n"
+        "\t\tcase OP_glActiveTexture: {",
+        "\t\tif (end - ptr < packetLen) return ptr - (unsigned char*)buf;\n"
+        "#ifdef __OHOS__\n"
+        "\t\tsvbox_hang_set_op(opcode);\n"
+        "#endif\n"
+        "\t\tswitch(opcode) {\n"
+        "\t\tcase OP_glActiveTexture: {",
+        "gles2_dec.cpp svbox_hang_set_op",
+    )
+
+    rc_dec = os.path.join(gfx, "host/renderControl_dec/renderControl_dec.cpp")
+    patch_file(
+        rc_dec,
+        "#include <stdio.h>\n",
+        "#include <stdio.h>\n"
+        "#ifdef __OHOS__\n"
+        "#include \"ohos_hang_tracker.h\"\n"
+        "#endif\n",
+        "renderControl_dec.cpp include ohos_hang_tracker",
+    )
+    patch_file(
+        rc_dec,
+        "        const bool useChecksum = checksumSize > 0;\n"
+        "\t\tswitch(opcode) {\n"
+        "\t\tcase OP_rcGetRendererVersion: {",
+        "        const bool useChecksum = checksumSize > 0;\n"
+        "#ifdef __OHOS__\n"
+        "\t\tsvbox_hang_set_op(opcode);\n"
+        "#endif\n"
+        "\t\tswitch(opcode) {\n"
+        "\t\tcase OP_rcGetRendererVersion: {",
+        "renderControl_dec.cpp svbox_hang_set_op",
+    )
+
+    patch_file(
+        egl_imp,
+        "using emugl::FatalError;\n"
+        "using gfxstream::graphicsDriverLock;\n",
+        "using emugl::FatalError;\n"
+        "using gfxstream::graphicsDriverLock;\n\n"
+        "#ifdef __OHOS__\n"
+        "#include \"ohos_hang_tracker.h\"\n"
+        "#define OHOS_DRV_LOCK(var, site) \\\n"
+        "    svbox_hang_set_stage(\"wait:drvLock/\" site); \\\n"
+        "    android::base::AutoLock var(*graphicsDriverLock()); \\\n"
+        "    svbox_hang::LockOwnerScope var##_owner(svbox_hang::kGraphicsDriverLock, site); \\\n"
+        "    svbox_hang::StageScope var##_stage(\"in:\" site)\n"
+        "#else\n"
+        "#define OHOS_DRV_LOCK(var, site) android::base::AutoLock var(*graphicsDriverLock())\n"
+        "#endif\n",
+        "EglImp.cpp define OHOS_DRV_LOCK",
+    )
+    patch_file(
+        egl_imp,
+        "    android::base::AutoLock mutex(*graphicsDriverLock());\n\n"
+        "    ContextPtr ctx(new EglContext(dpy, shareGroupId, cfg,",
+        "    OHOS_DRV_LOCK(mutex, \"eglCreateContext\");\n\n"
+        "    ContextPtr ctx(new EglContext(dpy, shareGroupId, cfg,",
+        "EglImp eglCreateContext OHOS_DRV_LOCK",
+    )
+    patch_file(
+        egl_imp,
+        "    android::base::AutoLock mutex(*graphicsDriverLock());\n"
+        "    dpy->removeContext(context);",
+        "    OHOS_DRV_LOCK(mutex, \"eglDestroyContext\");\n"
+        "    dpy->removeContext(context);",
+        "EglImp eglDestroyContext OHOS_DRV_LOCK",
+    )
+    patch_file(
+        egl_imp,
+        "           g_eglInfo->getIface(prevCtx->version())->flush();\n"
+        "           android::base::AutoLock mutex(*graphicsDriverLock());\n"
+        "           if(!dpy->nativeType()->makeCurrent(NULL,NULL,NULL)) {",
+        "           g_eglInfo->getIface(prevCtx->version())->flush();\n"
+        "           OHOS_DRV_LOCK(mutex, \"eglMakeCurrent(null)\");\n"
+        "           if(!dpy->nativeType()->makeCurrent(NULL,NULL,NULL)) {",
+        "EglImp eglMakeCurrent(null) OHOS_DRV_LOCK",
+    )
+    patch_file(
+        egl_imp,
+        "        {\n"
+        "            android::base::AutoLock mutex(*graphicsDriverLock());\n"
+        "            if (!dpy->nativeType()->makeCurrent(",
+        "        {\n"
+        "            OHOS_DRV_LOCK(mutex, \"eglMakeCurrent(bind)\");\n"
+        "            if (!dpy->nativeType()->makeCurrent(",
+        "EglImp eglMakeCurrent(bind) OHOS_DRV_LOCK",
+    )
+    patch_file(
+        egl_imp,
+        "    {\n"
+        "        android::base::AutoLock mutex(*graphicsDriverLock());\n"
+        "        dpy->nativeType()->swapBuffers(Srfc->native());\n"
+        "    }",
+        "    {\n"
+        "        OHOS_DRV_LOCK(mutex, \"eglSwapBuffers\");\n"
+        "        dpy->nativeType()->swapBuffers(Srfc->native());\n"
+        "    }",
+        "EglImp eglSwapBuffers OHOS_DRV_LOCK",
+    )
+    patch_file(
+        egl_imp,
+        "EGLAPI EGLContext EGLAPIENTRY eglGetCurrentContext(void) {\n"
+        "    MEM_TRACE(\"EMUGL\");\n"
+        "    android::base::AutoLock mutex(*graphicsDriverLock());",
+        "EGLAPI EGLContext EGLAPIENTRY eglGetCurrentContext(void) {\n"
+        "    MEM_TRACE(\"EMUGL\");\n"
+        "    OHOS_DRV_LOCK(mutex, \"eglGetCurrentContext\");",
+        "EglImp eglGetCurrentContext OHOS_DRV_LOCK",
+    )
+    patch_file(
+        egl_imp,
+        "EGLAPI EGLSurface EGLAPIENTRY eglGetCurrentSurface(EGLint readdraw) {\n"
+        "    MEM_TRACE(\"EMUGL\");\n"
+        "    android::base::AutoLock mutex(*graphicsDriverLock());",
+        "EGLAPI EGLSurface EGLAPIENTRY eglGetCurrentSurface(EGLint readdraw) {\n"
+        "    MEM_TRACE(\"EMUGL\");\n"
+        "    OHOS_DRV_LOCK(mutex, \"eglGetCurrentSurface\");",
+        "EglImp eglGetCurrentSurface OHOS_DRV_LOCK",
+    )
+
+    patch_file(
+        gles2_imp,
+        "#include \"host-common/logging.h\"\n",
+        "#include \"host-common/logging.h\"\n"
+        "#ifdef __OHOS__\n"
+        "#include <cstdlib>\n"
+        "#include \"ohos_hang_tracker.h\"\n"
+        "#endif\n",
+        "GLESv2Imp.cpp include ohos_hang_tracker",
+    )
+    patch_file(
+        gles2_imp,
+        "    if (isDefaultFBO) {\n"
+        "       globalFrameBufferName = ctx->getDefaultFBOGlobalName();\n"
+        "       ctx->dispatcher().glBindFramebuffer(target, globalFrameBufferName);",
+        "    if (isDefaultFBO) {\n"
+        "       globalFrameBufferName = ctx->getDefaultFBOGlobalName();\n"
+        "#ifdef __OHOS__\n"
+        "       svbox_hang_record_gl(\"bindFBO\", ctx->getCurrentProgram(), 0, target, globalFrameBufferName, 0);\n"
+        "       svbox_hang::StageScope ohosFboStage(\"in:nativeBindFBO(def)\");\n"
+        "#endif\n"
+        "       ctx->dispatcher().glBindFramebuffer(target, globalFrameBufferName);",
+        "GLESv2Imp glBindFramebuffer(def) hang record",
+    )
+    patch_file(
+        gles2_imp,
+        "            fbObj->setBoundAtLeastOnce();\n"
+        "        }\n"
+        "        ctx->dispatcher().glBindFramebuffer(target,globalFrameBufferName);",
+        "            fbObj->setBoundAtLeastOnce();\n"
+        "        }\n"
+        "#ifdef __OHOS__\n"
+        "        svbox_hang_record_gl(\"bindFBO\", ctx->getCurrentProgram(), framebuffer, target, globalFrameBufferName, 0);\n"
+        "        svbox_hang::StageScope ohosFboStage(\"in:nativeBindFBO\");\n"
+        "#endif\n"
+        "        ctx->dispatcher().glBindFramebuffer(target,globalFrameBufferName);",
+        "GLESv2Imp glBindFramebuffer hang record",
+    )
+    patch_file(
+        gles2_imp,
+        "    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)\n"
+        "    SET_ERROR_IF(!GLESv2Validate::drawMode(mode),GL_INVALID_ENUM);\n\n"
+        "    if (ctx->vertexAttributesBufferBacked()) {",
+        "    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)\n"
+        "    SET_ERROR_IF(!GLESv2Validate::drawMode(mode),GL_INVALID_ENUM);\n\n"
+        "#ifdef __OHOS__\n"
+        "    svbox_hang_record_gl(\"drawArr\", ctx->getCurrentProgram(),\n"
+        "                         ctx->getFramebufferBinding(GL_DRAW_FRAMEBUFFER),\n"
+        "                         mode, static_cast<uint32_t>(first), static_cast<uint32_t>(count));\n"
+        "#endif\n"
+        "    if (ctx->vertexAttributesBufferBacked()) {",
+        "GLESv2Imp glDrawArrays hang record",
+    )
+    patch_file(
+        gles2_imp,
+        "    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)\n"
+        "    SET_ERROR_IF(!(GLESv2Validate::drawMode(mode) && GLESv2Validate::drawType(type)),GL_INVALID_ENUM);\n\n"
+        "    if (ctx->isBindedBuffer(GL_ELEMENT_ARRAY_BUFFER) &&",
+        "    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)\n"
+        "    SET_ERROR_IF(!(GLESv2Validate::drawMode(mode) && GLESv2Validate::drawType(type)),GL_INVALID_ENUM);\n\n"
+        "#ifdef __OHOS__\n"
+        "    svbox_hang_record_gl(\"drawElem\", ctx->getCurrentProgram(),\n"
+        "                         ctx->getFramebufferBinding(GL_DRAW_FRAMEBUFFER),\n"
+        "                         mode, static_cast<uint32_t>(count), static_cast<uint32_t>(type));\n"
+        "#endif\n"
+        "    if (ctx->isBindedBuffer(GL_ELEMENT_ARRAY_BUFFER) &&",
+        "GLESv2Imp glDrawElements hang record",
+    )
+    patch_file(
+        gles30_imp,
+        "    GET_CTX_V2();\n"
+        "    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)\n"
+        "    SET_ERROR_IF(!(GLESv2Validate::drawMode(mode)),GL_INVALID_ENUM);\n"
+        "    if (ctx->vertexAttributesBufferBacked()) {\n"
+        "        s_glDrawPre(ctx, mode);\n"
+        "        ctx->dispatcher().glDrawArraysInstanced(mode, first, count, primcount);",
+        "    GET_CTX_V2();\n"
+        "    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)\n"
+        "    SET_ERROR_IF(!(GLESv2Validate::drawMode(mode)),GL_INVALID_ENUM);\n"
+        "#ifdef __OHOS__\n"
+        "    svbox_hang_record_gl(\"drawArrInst\", ctx->getCurrentProgram(),\n"
+        "                         ctx->getFramebufferBinding(GL_DRAW_FRAMEBUFFER),\n"
+        "                         mode, static_cast<uint32_t>(count), static_cast<uint32_t>(primcount));\n"
+        "#endif\n"
+        "    if (ctx->vertexAttributesBufferBacked()) {\n"
+        "        s_glDrawPre(ctx, mode);\n"
+        "        ctx->dispatcher().glDrawArraysInstanced(mode, first, count, primcount);",
+        "GLESv30Imp glDrawArraysInstanced hang record",
+    )
+    patch_file(
+        gles30_imp,
+        "    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)\n"
+        "    SET_ERROR_IF(!(GLESv2Validate::drawMode(mode) && GLESv2Validate::drawType(type)),GL_INVALID_ENUM);\n\n"
+        "    if (ctx->isBindedBuffer(GL_ELEMENT_ARRAY_BUFFER) &&\n"
+        "        ctx->vertexAttributesBufferBacked()) {\n"
+        "        s_glDrawPre(ctx, mode, type);\n"
+        "        ctx->dispatcher().glDrawElementsInstanced(",
+        "    SET_ERROR_IF(count < 0,GL_INVALID_VALUE)\n"
+        "    SET_ERROR_IF(!(GLESv2Validate::drawMode(mode) && GLESv2Validate::drawType(type)),GL_INVALID_ENUM);\n\n"
+        "#ifdef __OHOS__\n"
+        "    svbox_hang_record_gl(\"drawElemInst\", ctx->getCurrentProgram(),\n"
+        "                         ctx->getFramebufferBinding(GL_DRAW_FRAMEBUFFER),\n"
+        "                         mode, static_cast<uint32_t>(count), static_cast<uint32_t>(primcount));\n"
+        "#endif\n"
+        "    if (ctx->isBindedBuffer(GL_ELEMENT_ARRAY_BUFFER) &&\n"
+        "        ctx->vertexAttributesBufferBacked()) {\n"
+        "        s_glDrawPre(ctx, mode, type);\n"
+        "        ctx->dispatcher().glDrawElementsInstanced(",
+        "GLESv30Imp glDrawElementsInstanced hang record",
+    )
+    patch_file(
+        gles30_imp,
+        "GL_APICALL void GL_APIENTRY glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter) {\n"
+        "    GET_CTX_V2();\n"
+        "    ctx->dispatcher().glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);\n"
+        "}",
+        "GL_APICALL void GL_APIENTRY glBlitFramebuffer(GLint srcX0, GLint srcY0, GLint srcX1, GLint srcY1, GLint dstX0, GLint dstY0, GLint dstX1, GLint dstY1, GLbitfield mask, GLenum filter) {\n"
+        "    GET_CTX_V2();\n"
+        "#ifdef __OHOS__\n"
+        "    svbox_hang_record_gl(\"blitFBO\", ctx->getCurrentProgram(),\n"
+        "                         ctx->getFramebufferBinding(GL_DRAW_FRAMEBUFFER),\n"
+        "                         ctx->getFramebufferBinding(GL_READ_FRAMEBUFFER),\n"
+        "                         static_cast<uint32_t>(dstX1 - dstX0), static_cast<uint32_t>(dstY1 - dstY0));\n"
+        "#endif\n"
+        "    ctx->dispatcher().glBlitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter);\n"
+        "}",
+        "GLESv30Imp glBlitFramebuffer hang record",
+    )
+    patch_file(
+        vkdec,
+        "                .setAnnotations(std::move(executionData))\n"
+        "                .build();\n\n"
+        "        switch (opcode) {\n"
+        "#ifdef VK_VERSION_1_0\n"
+        "            case OP_vkCreateInstance: {",
+        "                .setAnnotations(std::move(executionData))\n"
+        "                .build();\n\n"
+        "#ifdef __OHOS__\n"
+        "        svbox_hang_set_op(opcode);\n"
+        "#endif\n"
+        "        switch (opcode) {\n"
+        "#ifdef VK_VERSION_1_0\n"
+        "            case OP_vkCreateInstance: {",
+        "VkDecoder.cpp svbox_hang_set_op",
+    )
+
+    vkdg = os.path.join(gfx, "host/vulkan/VkDecoderGlobalState.cpp")
+    patch_file(
+        vkdg,
+        "#ifndef _WIN32\n#include <unistd.h>\n#endif\n",
+        "#ifndef _WIN32\n#include <unistd.h>\n#endif\n"
+        "#ifdef __OHOS__\n"
+        "#include \"ohos_hang_tracker.h\"\n"
+        "#endif\n",
+        "VkDecoderGlobalState.cpp include ohos_hang_tracker",
+    )
+    patch_file(
+        vkdg,
+        "        // Run the underlying API call.\n"
+        "        {\n"
+        "            AutoLock lock(*graphicsDriverLock());\n"
+        "            m_vk->vkDestroyDevice(device, pAllocator);\n"
+        "        }",
+        "        // Run the underlying API call.\n"
+        "        {\n"
+        "#ifdef __OHOS__\n"
+        "            svbox_hang_set_stage(\"wait:drvLock/vkDestroyDevice\");\n"
+        "#endif\n"
+        "            AutoLock lock(*graphicsDriverLock());\n"
+        "#ifdef __OHOS__\n"
+        "            svbox_hang::LockOwnerScope ohosDrvOwner(svbox_hang::kGraphicsDriverLock, \"vkDestroyDevice\");\n"
+        "            svbox_hang::StageScope ohosDrvStage(\"in:vkDestroyDevice\");\n"
+        "#endif\n"
+        "            m_vk->vkDestroyDevice(device, pAllocator);\n"
+        "        }",
+        "VkDecoderGlobalState vkDestroyDevice hang tracking",
+    )
+    patch_file(
+        vkdg,
+        "        // TODO(b/397501277): wait state checks cause test failures on old API levels\n"
+        "        return waitForFences(device, vk, fenceCount, pFences, waitAll, timeout, false);",
+        "        // TODO(b/397501277): wait state checks cause test failures on old API levels\n"
+        "#ifdef __OHOS__\n"
+        "        svbox_hang::StageScope ohosWaitFences(\"in:vkWaitForFences\");\n"
+        "#endif\n"
+        "        return waitForFences(device, vk, fenceCount, pFences, waitAll, timeout, false);",
+        "VkDecoderGlobalState vkWaitForFences hang stage",
+    )
+    patch_file(
+        vkdg,
+        "        std::lock_guard<std::mutex> queueLock(*queueMutex);\n"
+        "        return vk->vkQueueWaitIdle(queue);",
+        "        std::lock_guard<std::mutex> queueLock(*queueMutex);\n"
+        "#ifdef __OHOS__\n"
+        "        svbox_hang::StageScope ohosQueueIdle(\"in:vkQueueWaitIdle\");\n"
+        "#endif\n"
+        "        return vk->vkQueueWaitIdle(queue);",
+        "VkDecoderGlobalState vkQueueWaitIdle hang stage",
     )
 
 

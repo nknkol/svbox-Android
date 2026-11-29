@@ -12,6 +12,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(GPU_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set(AEMU_ROOT "${GPU_ROOT}/third_party/aemu")
 set(GFX_ROOT "${GPU_ROOT}/third_party/gfxstream")
+include_directories("${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_compile_definitions(
     __OHOS__=1
@@ -372,6 +373,7 @@ add_library(gfxstream_host SHARED
     "${GFX_ROOT}/host/GraphicsDriverLock.cpp"
     "${GFX_ROOT}/host/render_api.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/NativeSubWindow_ohos.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ohos_hang_tracker.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/svbox_gfxstream_capi.cpp"
 )
 target_include_directories(gfxstream_host PRIVATE

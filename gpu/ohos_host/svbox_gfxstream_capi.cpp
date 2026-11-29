@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "svbox_gfxstream_capi.h"
+#include "ohos_hang_tracker.h"
 
 #include "DisplaySurface.h"
 #include "FrameBuffer.h"
@@ -134,6 +135,11 @@ struct SecondaryDisplaySlot {
     int32_t fbW = 0;
     int32_t fbH = 0;
     uint32_t lastCb = 0;
+    std::atomic<bool> attachedAtomic{false};
+    std::atomic<int32_t> fbWAtomic{0};
+    std::atomic<int32_t> fbHAtomic{0};
+    std::atomic<uint32_t> lastCbAtomic{0};
+    std::atomic<int64_t> lastFrameMsAtomic{0};
     std::atomic<bool> visible{true};
     std::atomic<uint64_t> framesPosted{0};
     std::atomic<int32_t> fps{0};
@@ -152,15 +158,15 @@ struct PresentPacket {
 
 struct HostState {
     std::mutex mu;
-    bool initialized = false;
-    int mode = SVBOX_GFX_MODE_SWIFTSHADER;
-    int32_t fbW = 720;
-    int32_t fbH = 1280;
+    std::atomic<bool> initialized{false};
+    std::atomic<int> mode{SVBOX_GFX_MODE_SWIFTSHADER};
+    std::atomic<int32_t> fbW{720};
+    std::atomic<int32_t> fbH{1280};
     int32_t surfaceW = 720;
     int32_t surfaceH = 1280;
     int32_t vsyncHz = 60;
     OHNativeWindow* window = nullptr;
-    bool windowAttached = false;
+    std::atomic<bool> windowAttached{false};
     std::atomic<bool> visible{true};
     std::atomic<bool> stop{false};
 
@@ -184,6 +190,7 @@ struct HostState {
 
     std::atomic<uint64_t> nextPuid{1};
     std::atomic<int> activeChannels{0};
+    std::atomic<int> reapingChannels{0};
     std::atomic<int> activeProcesses{0};
     std::atomic<uint64_t> framesPosted{0};
     std::atomic<int32_t> fps{0};
@@ -192,6 +199,7 @@ struct HostState {
     std::chrono::steady_clock::time_point fpsWindowStart;
     int32_t fpsFrames = 0;
 
+    std::mutex metaMu;
     std::string vendor;
     std::string rendererStr;
     std::string version;
@@ -360,7 +368,19 @@ void ServerLoop() {
                 c.channel->setDirectWriteCallback(nullptr);
                 c.channel->setEventCallback([](RenderChannel::State) {});
                 c.channel->stop();
-                c.channel.reset();
+                if (st.stop.load()) {
+                    c.channel.reset();
+                } else {
+                    // Never block the single gfx-epoll thread in ~RenderChannelImpl()
+                    // (which joins RenderThread): offload teardown so one slow client
+                    // exit can never stall SurfaceFlinger / system_server / other apps.
+                    RenderChannelPtr dead = std::move(c.channel);
+                    st.reapingChannels.fetch_add(1, std::memory_order_acq_rel);
+                    std::thread([dead = std::move(dead), &st]() mutable {
+                        dead.reset();
+                        st.reapingChannels.fetch_sub(1, std::memory_order_acq_rel);
+                    }).detach();
+                }
             }
             st.activeChannels.fetch_sub(1);
         } else if (c.kind == ConnKind::ProcessPipe) {
@@ -613,6 +633,7 @@ void ServerLoop() {
 }
 
 void DetachSecondarySlotLocked(SecondaryDisplaySlot& slot) {
+    slot.attachedAtomic.store(false, std::memory_order_release);
     if (slot.displayVk) {
         slot.displayVk->drainQueues();
         slot.displayVk->unbindFromSurface();
@@ -684,6 +705,7 @@ bool AttachSecondarySlotLocked(SecondaryDisplaySlot& slot, int32_t displaySlot,
     slot.subWin = subWin;
     slot.displaySurface = std::move(surface);
     slot.displayVk = std::move(dispVk);
+    slot.attachedAtomic.store(true, std::memory_order_release);
     slot.surfaceW = surfW;
     slot.surfaceH = surfH;
     slot.bufW = targetW;
@@ -763,9 +785,9 @@ int svbox_gfx_init(int32_t width, int32_t height, int mode, const char* sockPath
     HostState& st = State();
     std::lock_guard<std::mutex> lk(st.mu);
 
-    st.mode = mode;
-    st.fbW = width;
-    st.fbH = height;
+    st.mode.store(mode, std::memory_order_release);
+    st.fbW.store(width, std::memory_order_release);
+    st.fbH.store(height, std::memory_order_release);
     st.sockPath = sockPath;
     st.stop.store(false);
     st.framesPosted.store(0);
@@ -838,9 +860,12 @@ int svbox_gfx_init(int32_t width, int32_t height, int mode, const char* sockPath
     st.renderer->setDisplayActiveConfig(0);
 
     auto hw = st.renderer->getHardwareStrings();
-    st.vendor = hw.vendor;
-    st.rendererStr = hw.renderer;
-    st.version = hw.version;
+    {
+        std::lock_guard<std::mutex> mlk(st.metaMu);
+        st.vendor = hw.vendor;
+        st.rendererStr = hw.renderer;
+        st.version = hw.version;
+    }
 
     st.fbListener = [&st](const FrameBufferChangeEvent evt) {
         if (evt.change != FrameBufferChange::FrameReady) return;
@@ -911,7 +936,7 @@ int svbox_gfx_init(int32_t width, int32_t height, int mode, const char* sockPath
 
     st.listenFd = sfd;
     st.wakeFd = efd;
-    st.initialized = true;
+    st.initialized.store(true, std::memory_order_release);
 
     // Secondary-display zero-copy present server on <sockPath>.present (or <sockPath>_present for abstract)
     st.presentSockPath = isAbstract ? (std::string(sockPath) + "_present") : (std::string(sockPath) + ".present");
@@ -944,10 +969,13 @@ int svbox_gfx_init(int32_t width, int32_t height, int mode, const char* sockPath
     // If a window was already registered before init, attach it now.
     // Match native buffer geometry to guest fbW x fbH (1:1 pixel match, OHOS RenderService scales cleanly).
     if (st.window) {
-        st.windowAttached = st.renderer->showOpenGLSubwindow(
-            st.window, 0, 0, st.fbW, st.fbH, st.fbW, st.fbH, 1.0f, 0.0f, false, false);
+        const int32_t w = st.fbW.load(std::memory_order_acquire);
+        const int32_t h = st.fbH.load(std::memory_order_acquire);
+        const bool attached = st.renderer->showOpenGLSubwindow(
+            st.window, 0, 0, w, h, w, h, 1.0f, 0.0f, false, false);
+        st.windowAttached.store(attached, std::memory_order_release);
         GFX_LOGI("Attached pre-existing OHNativeWindow %p (%dx%d) -> %d",
-                 st.window, st.fbW, st.fbH, st.windowAttached ? 1 : 0);
+                 st.window, w, h, attached ? 1 : 0);
     }
     for (int i = 1; i < SVBOX_GFX_MAX_DISPLAYS; ++i) {
         std::lock_guard<std::mutex> slk(st.secondary[i].mu);
@@ -957,6 +985,7 @@ int svbox_gfx_init(int32_t width, int32_t height, int mode, const char* sockPath
         }
     }
 
+    svbox_hang_watchdog_start();
     st.serverThread = std::thread(ServerLoop);
     GFX_LOGI("gfxstream host ready: %s / %s / %s (mode=%d, sock=%s)",
              st.vendor.c_str(), st.rendererStr.c_str(), st.version.c_str(), mode, sockPath);
@@ -969,23 +998,34 @@ int svbox_gfx_set_window(void* ohNativeWindow, int32_t surfaceW, int32_t surface
     st.window = static_cast<OHNativeWindow*>(ohNativeWindow);
     if (surfaceW > 0) st.surfaceW = surfaceW;
     if (surfaceH > 0) st.surfaceH = surfaceH;
-    if (!st.initialized || !st.renderer || !st.window) {
+    if (!st.initialized.load(std::memory_order_acquire) || !st.renderer || !st.window) {
         return 0;
     }
+    const int32_t w = st.fbW.load(std::memory_order_acquire);
+    const int32_t h = st.fbH.load(std::memory_order_acquire);
     bool ok = st.renderer->showOpenGLSubwindow(
-        st.window, 0, 0, st.fbW, st.fbH, st.fbW, st.fbH, 1.0f, 0.0f, st.windowAttached, false);
-    st.windowAttached = ok;
+        st.window, 0, 0, w, h, w, h, 1.0f, 0.0f, st.windowAttached.load(std::memory_order_acquire), false);
+    st.windowAttached.store(ok, std::memory_order_release);
+    if (ok) {
+        if (auto* fb = gfxstream::FrameBuffer::getFB()) {
+            fb->setDisplayVisible(st.visible.load(std::memory_order_acquire));
+        }
+    }
     GFX_LOGI("svbox_gfx_set_window(%p, fb=%dx%d surf=%dx%d) -> %d",
-             ohNativeWindow, st.fbW, st.fbH, surfaceW, surfaceH, ok ? 1 : 0);
+             ohNativeWindow, w, h, surfaceW, surfaceH, ok ? 1 : 0);
     return ok ? 0 : -1;
 }
 
 void svbox_gfx_clear_window(void) {
+    if (auto* fb = gfxstream::FrameBuffer::getFB()) {
+        fb->setDisplayVisible(false);
+    }
     HostState& st = State();
     std::lock_guard<std::mutex> lk(st.mu);
-    if (st.initialized && st.renderer && st.windowAttached) {
+    if (st.initialized.load(std::memory_order_acquire) && st.renderer &&
+        st.windowAttached.load(std::memory_order_acquire)) {
         st.renderer->destroyOpenGLSubwindow();
-        st.windowAttached = false;
+        st.windowAttached.store(false, std::memory_order_release);
     }
     st.window = nullptr;
 }
@@ -1005,7 +1045,10 @@ int svbox_gfx_set_display_window(int32_t displaySlot, void* ohNativeWindow,
     int32_t repaintH = 0;
     {
         std::lock_guard<std::mutex> slk(sec.mu);
-        if (!st.initialized) {
+        if (ohNativeWindow) {
+            sec.visible.store(true);
+        }
+        if (!st.initialized.load(std::memory_order_acquire)) {
             sec.window = static_cast<OHNativeWindow*>(ohNativeWindow);
             sec.surfaceW = surfaceW;
             sec.surfaceH = surfaceH;
@@ -1040,11 +1083,15 @@ void svbox_gfx_clear_display_window(int32_t displaySlot) {
     }
     HostState& st = State();
     auto& sec = st.secondary[displaySlot];
+    sec.visible.store(false);
     std::lock_guard<std::mutex> slk(sec.mu);
     DetachSecondarySlotLocked(sec);
     sec.lastCb = 0;
     sec.fbW = 0;
     sec.fbH = 0;
+    sec.lastCbAtomic.store(0, std::memory_order_release);
+    sec.fbWAtomic.store(0, std::memory_order_release);
+    sec.fbHAtomic.store(0, std::memory_order_release);
     sec.fps.store(0);
     sec.topBarColor.store(0);
 }
@@ -1061,15 +1108,10 @@ void svbox_gfx_set_display_visible(int32_t displaySlot, int visible) {
     auto& sec = st.secondary[displaySlot];
     sec.visible.store(visible != 0);
     if (visible) {
-        uint32_t cb = 0;
-        int32_t w = 0, h = 0;
-        {
-            std::lock_guard<std::mutex> slk(sec.mu);
-            cb = sec.lastCb;
-            w = sec.fbW;
-            h = sec.fbH;
-        }
-        if (cb != 0) {
+        uint32_t cb = sec.lastCbAtomic.load(std::memory_order_acquire);
+        int32_t w = sec.fbWAtomic.load(std::memory_order_acquire);
+        int32_t h = sec.fbHAtomic.load(std::memory_order_acquire);
+        if (cb != 0 && sec.attachedAtomic.load(std::memory_order_acquire)) {
             svbox_gfx_present_cb(displaySlot, cb, w, h);
         }
     }
@@ -1080,17 +1122,27 @@ int svbox_gfx_present_cb(int32_t displaySlot, uint32_t cbHandle, int32_t width, 
         return -1;
     }
     HostState& st = State();
-    if (!st.initialized) return -2;
+    if (!st.initialized.load(std::memory_order_acquire)) return -2;
     auto* fb = gfxstream::FrameBuffer::getFB();
     if (!fb) return -3;
 
     auto& sec = st.secondary[displaySlot];
     std::lock_guard<std::mutex> slk(sec.mu);
     sec.lastCb = cbHandle;
-    if (width > 0) sec.fbW = width;
-    if (height > 0) sec.fbH = height;
+    sec.lastCbAtomic.store(cbHandle, std::memory_order_release);
+    if (width > 0) {
+        sec.fbW = width;
+        sec.fbWAtomic.store(width, std::memory_order_release);
+    }
+    if (height > 0) {
+        sec.fbH = height;
+        sec.fbHAtomic.store(height, std::memory_order_release);
+    }
 
     auto now = std::chrono::steady_clock::now();
+    sec.lastFrameMsAtomic.store(
+        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count(),
+        std::memory_order_release);
     if (sec.framesPosted.load() == 0) {
         sec.fpsWindowStart = now;
     }
@@ -1178,32 +1230,33 @@ void svbox_gfx_get_display_stats(int32_t displaySlot, SvboxGfxDisplayStats* outS
     outStats->displaySlot = displaySlot;
     HostState& st = State();
     if (displaySlot == 0) {
-        std::lock_guard<std::mutex> lk(st.mu);
-        outStats->attached = st.windowAttached ? 1 : 0;
-        outStats->visible = st.visible.load() ? 1 : 0;
-        outStats->width = st.fbW;
-        outStats->height = st.fbH;
-        outStats->framesPosted = st.framesPosted.load();
-        outStats->fps = st.fps.load();
+        // Lock-free against st.mu so UI status polling never blocks behind
+        // svbox_gfx_set_window / svbox_gfx_clear_window / svbox_gfx_stop.
+        outStats->attached = st.windowAttached.load(std::memory_order_acquire) ? 1 : 0;
+        outStats->visible = st.visible.load(std::memory_order_acquire) ? 1 : 0;
+        outStats->width = st.fbW.load(std::memory_order_acquire);
+        outStats->height = st.fbH.load(std::memory_order_acquire);
+        outStats->framesPosted = st.framesPosted.load(std::memory_order_acquire);
+        outStats->fps = st.fps.load(std::memory_order_acquire);
         return;
     }
     if (displaySlot < 1 || displaySlot >= SVBOX_GFX_MAX_DISPLAYS) return;
     auto& sec = st.secondary[displaySlot];
-    std::lock_guard<std::mutex> slk(sec.mu);
-    outStats->attached = (sec.displayVk != nullptr) ? 1 : 0;
-    outStats->visible = sec.visible.load() ? 1 : 0;
-    outStats->width = sec.fbW;
-    outStats->height = sec.fbH;
-    outStats->lastCb = sec.lastCb;
-    outStats->framesPosted = sec.framesPosted.load();
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - sec.fpsWindowStart)
-                  .count();
-    if (ms > 1500 && sec.fpsFrames == 0) {
-        sec.fps.store(0);
+    outStats->attached = sec.attachedAtomic.load(std::memory_order_acquire) ? 1 : 0;
+    outStats->visible = sec.visible.load(std::memory_order_acquire) ? 1 : 0;
+    outStats->width = sec.fbWAtomic.load(std::memory_order_acquire);
+    outStats->height = sec.fbHAtomic.load(std::memory_order_acquire);
+    outStats->lastCb = sec.lastCbAtomic.load(std::memory_order_acquire);
+    outStats->framesPosted = sec.framesPosted.load(std::memory_order_acquire);
+    const int64_t lastMs = sec.lastFrameMsAtomic.load(std::memory_order_acquire);
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now().time_since_epoch())
+                              .count();
+    if (lastMs > 0 && (nowMs - lastMs) > 1500) {
+        sec.fps.store(0, std::memory_order_release);
     }
-    outStats->fps = sec.fps.load();
-    outStats->topBarColor = sec.topBarColor.load();
+    outStats->fps = sec.fps.load(std::memory_order_acquire);
+    outStats->topBarColor = sec.topBarColor.load(std::memory_order_acquire);
 }
 
 int svbox_gfx_read_display_rgba(int32_t displaySlot, void* outRgba, uint32_t bufBytes,
@@ -1211,7 +1264,7 @@ int svbox_gfx_read_display_rgba(int32_t displaySlot, void* outRgba, uint32_t buf
     if (displaySlot < 1 || displaySlot >= SVBOX_GFX_MAX_DISPLAYS || !outRgba) return -1;
     HostState& st = State();
     auto* fb = gfxstream::FrameBuffer::getFB();
-    if (!st.initialized || !fb) return -2;
+    if (!st.initialized.load(std::memory_order_acquire) || !fb) return -2;
 
     uint32_t cb = 0;
     int32_t w = 0, h = 0;
@@ -1234,8 +1287,12 @@ int svbox_gfx_read_display_rgba(int32_t displaySlot, void* outRgba, uint32_t buf
 
 void svbox_gfx_repaint(void) {
     HostState& st = State();
-    std::lock_guard<std::mutex> lk(st.mu);
-    if (st.initialized && st.renderer && st.windowAttached && st.visible.load()) {
+    // Use try_to_lock so UI visibility transitions never stall behind window teardown.
+    std::unique_lock<std::mutex> lk(st.mu, std::try_to_lock);
+    if (!lk.owns_lock()) return;
+    if (st.initialized.load(std::memory_order_acquire) && st.renderer &&
+        st.windowAttached.load(std::memory_order_acquire) &&
+        st.visible.load(std::memory_order_acquire)) {
         st.renderer->repaintOpenGLDisplay();
     }
 }
@@ -1258,13 +1315,17 @@ void svbox_gfx_set_vsync_hz(int32_t hz) {
     HostState& st = State();
     std::lock_guard<std::mutex> lk(st.mu);
     st.vsyncHz = hz;
-    if (st.initialized && st.renderer) {
+    if (st.initialized.load(std::memory_order_acquire) && st.renderer) {
         st.renderer->setVsyncHz(hz);
         GFX_LOGI("svbox_gfx_set_vsync_hz(%d)", hz);
     }
 }
 
 void svbox_gfx_stop(void) {
+    svbox_hang_watchdog_stop();
+    if (auto* fb = gfxstream::FrameBuffer::getFB()) {
+        fb->setDisplayVisible(false);
+    }
     HostState& st = State();
     st.stop.store(true);
     WakeEpoll(st);
@@ -1277,12 +1338,19 @@ void svbox_gfx_stop(void) {
     if (st.presentThread.joinable()) {
         st.presentThread.join();
     }
+    for (int w = 0; w < 250 && st.reapingChannels.load(std::memory_order_acquire) > 0; ++w) {
+        usleep(10000);
+    }
     for (int i = 1; i < SVBOX_GFX_MAX_DISPLAYS; ++i) {
         std::lock_guard<std::mutex> slk(st.secondary[i].mu);
         DetachSecondarySlotLocked(st.secondary[i]);
         st.secondary[i].lastCb = 0;
         st.secondary[i].fbW = 0;
         st.secondary[i].fbH = 0;
+        st.secondary[i].lastCbAtomic.store(0, std::memory_order_release);
+        st.secondary[i].fbWAtomic.store(0, std::memory_order_release);
+        st.secondary[i].fbHAtomic.store(0, std::memory_order_release);
+        st.secondary[i].lastFrameMsAtomic.store(0, std::memory_order_release);
         st.secondary[i].framesPosted.store(0);
         st.secondary[i].fps.store(0);
     }
@@ -1312,15 +1380,15 @@ void svbox_gfx_stop(void) {
             st.renderer->removeListener(&st.fbListener);
             st.listenerAdded = false;
         }
-        if (st.windowAttached) {
+        if (st.windowAttached.load(std::memory_order_acquire)) {
             st.renderer->destroyOpenGLSubwindow();
-            st.windowAttached = false;
+            st.windowAttached.store(false, std::memory_order_release);
         }
         st.renderer->stop(true);
         st.renderer.reset();
     }
     st.renderLib.reset();
-    st.initialized = false;
+    st.initialized.store(false, std::memory_order_release);
     st.fps.store(0);
 }
 
@@ -1328,28 +1396,34 @@ void svbox_gfx_get_stats(SvboxGfxStats* outStats) {
     if (!outStats) return;
     std::memset(outStats, 0, sizeof(*outStats));
     HostState& st = State();
-    std::lock_guard<std::mutex> lk(st.mu);
-    outStats->initialized = st.initialized ? 1 : 0;
-    outStats->mode = st.mode;
-    outStats->vulkanEnabled = (st.mode == SVBOX_GFX_MODE_VULKAN && st.initialized) ? 1 : 0;
-    outStats->activeChannels = st.activeChannels.load();
-    outStats->activeProcesses = st.activeProcesses.load();
-    outStats->framesPosted = st.framesPosted.load();
+    // Completely lock-free against st.mu so GetStatusNapi / pollRuntime on the
+    // ArkUI main thread can NEVER block behind window attach/detach or teardown.
+    const bool init = st.initialized.load(std::memory_order_acquire);
+    const int mode = st.mode.load(std::memory_order_acquire);
+    outStats->initialized = init ? 1 : 0;
+    outStats->mode = mode;
+    outStats->vulkanEnabled = (mode == SVBOX_GFX_MODE_VULKAN && init) ? 1 : 0;
+    outStats->activeChannels = st.activeChannels.load(std::memory_order_acquire);
+    outStats->activeProcesses = st.activeProcesses.load(std::memory_order_acquire);
+    outStats->framesPosted = st.framesPosted.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> flk(st.fpsMu);
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                       std::chrono::steady_clock::now() - st.fpsWindowStart)
                       .count();
         if (ms > 1500 && st.fpsFrames == 0) {
-            st.fps.store(0);
+            st.fps.store(0, std::memory_order_release);
         }
     }
-    outStats->fps = st.fps.load();
-    outStats->width = st.fbW;
-    outStats->height = st.fbH;
-    std::strncpy(outStats->vendor, st.vendor.c_str(), sizeof(outStats->vendor) - 1);
-    std::strncpy(outStats->renderer, st.rendererStr.c_str(), sizeof(outStats->renderer) - 1);
-    std::strncpy(outStats->version, st.version.c_str(), sizeof(outStats->version) - 1);
+    outStats->fps = st.fps.load(std::memory_order_acquire);
+    outStats->width = st.fbW.load(std::memory_order_acquire);
+    outStats->height = st.fbH.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> mlk(st.metaMu);
+        std::strncpy(outStats->vendor, st.vendor.c_str(), sizeof(outStats->vendor) - 1);
+        std::strncpy(outStats->renderer, st.rendererStr.c_str(), sizeof(outStats->renderer) - 1);
+        std::strncpy(outStats->version, st.version.c_str(), sizeof(outStats->version) - 1);
+    }
 }
 
 } // extern "C"

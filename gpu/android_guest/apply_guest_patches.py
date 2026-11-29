@@ -1736,6 +1736,147 @@ VkResult ResourceTracker::on_vkFlushMappedMemoryRanges(
                 yv12_u[i / 2] = clamp_rgb((( -43 * R - 85 * G + 128 * B) >> 8) + 128);
                 yv12_v[i / 2] = clamp_rgb((( 128 * R - 107 * G - 21 * B) >> 8) + 128);
             }""",
+        replace_all=True,
+    )
+    # Fix gralloc_old multi-threaded init race, 0x0 read-only unlock empty-vector UB,
+    # pure-SW YUV zero-copy fast path (avoids lossy GPU RGB round-trip for Codec2
+    # ByteBuffer video like sgame PANDORAMEDIA), and missing hostCon->unlock() on EBUSY.
+    patch_file(
+        "system/gralloc/gralloc_old.cpp",
+        """// global device instance
+static gralloc_memregions_t* s_memregions = NULL;
+static gralloc_dmaregion_t* s_grdma = NULL;
+
+static gralloc_memregions_t* init_gralloc_memregions() {
+    if (!s_memregions) {
+        s_memregions = new gralloc_memregions_t;
+    }
+    return s_memregions;
+}
+
+static bool has_DMA_support(const ExtendedRCEncoderContext *rcEnc) {
+    return rcEnc->getDmaVersion() > 0 || rcEnc->hasDirectMem();
+}
+
+static gralloc_dmaregion_t* init_gralloc_dmaregion(ExtendedRCEncoderContext *rcEnc) {
+    D("%s: call\\n", __func__);
+    if (!s_grdma) {
+        s_grdma = new gralloc_dmaregion_t(rcEnc);
+    }
+    return s_grdma;
+}""",
+        """// global device instance
+static gralloc_memregions_t* s_memregions = NULL;
+static gralloc_dmaregion_t* s_grdma = NULL;
+static pthread_mutex_t s_gralloc_init_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static gralloc_memregions_t* init_gralloc_memregions() {
+    pthread_mutex_lock(&s_gralloc_init_lock);
+    if (!s_memregions) {
+        s_memregions = new gralloc_memregions_t;
+    }
+    gralloc_memregions_t* res = s_memregions;
+    pthread_mutex_unlock(&s_gralloc_init_lock);
+    return res;
+}
+
+static bool has_DMA_support(const ExtendedRCEncoderContext *rcEnc) {
+    return rcEnc->getDmaVersion() > 0 || rcEnc->hasDirectMem();
+}
+
+static gralloc_dmaregion_t* init_gralloc_dmaregion(ExtendedRCEncoderContext *rcEnc) {
+    D("%s: call\\n", __func__);
+    pthread_mutex_lock(&s_gralloc_init_lock);
+    if (!s_grdma) {
+        s_grdma = new gralloc_dmaregion_t(rcEnc);
+    }
+    gralloc_dmaregion_t* res = s_grdma;
+    pthread_mutex_unlock(&s_gralloc_init_lock);
+    return res;
+}""",
+    )
+    patch_file(
+        "system/gralloc/gralloc_old.cpp",
+        """static HostConnection* sHostCon = NULL;
+
+static HostConnection* createOrGetHostConnection() {
+    if (!sHostCon) {
+        sHostCon = HostConnection::createUnique().release();
+    }
+    return sHostCon;
+}""",
+        """static HostConnection* sHostCon = NULL;
+
+static HostConnection* createOrGetHostConnection() {
+    pthread_mutex_lock(&s_gralloc_init_lock);
+    if (!sHostCon) {
+        sHostCon = HostConnection::createUnique().release();
+    }
+    HostConnection* res = sHostCon;
+    pthread_mutex_unlock(&s_gralloc_init_lock);
+    return res;
+}""",
+    )
+    patch_file(
+        "system/gralloc/gralloc_old.cpp",
+        """    int bpp = glUtilsPixelBitSize(cb->glFormat, cb->glType) >> 3;
+    int left = doLocked ? cb->lockedLeft : 0;
+    int top = doLocked ? cb->lockedTop : 0;
+    int width = doLocked ? cb->lockedWidth : cb->width;
+    int height = doLocked ? cb->lockedHeight : cb->height;""",
+        """    int bpp = glUtilsPixelBitSize(cb->glFormat, cb->glType) >> 3;
+    int left = doLocked ? cb->lockedLeft : 0;
+    int top = doLocked ? cb->lockedTop : 0;
+    int width = doLocked ? cb->lockedWidth : cb->width;
+    int height = doLocked ? cb->lockedHeight : cb->height;
+
+    if (width <= 0 || height <= 0) {
+        return;
+    }""",
+    )
+    patch_file(
+        "system/gralloc/gralloc_old.cpp",
+        """    DEFINE_AND_VALIDATE_HOST_CONNECTION;
+#if PLATFORM_SDK_VERSION >= 17
+    bool needHostCb = ((!yuv_format && frameworkFormat != HAL_PIXEL_FORMAT_BLOB) ||
+                      usage & GOLDFISH_GRALLOC_USAGE_GPU_DATA_BUFFER ||
+#else
+    bool needHostCb = (!yuv_format ||
+#endif // !(PLATFORM_SDK_VERSION >= 17)""",
+        """    DEFINE_AND_VALIDATE_HOST_CONNECTION;
+    const bool pureSwYuv = yuv_format && sw_write &&
+        !(usage & (GRALLOC_USAGE_HW_TEXTURE | GRALLOC_USAGE_HW_RENDER |
+                   GRALLOC_USAGE_HW_2D | GRALLOC_USAGE_HW_COMPOSER |
+#if PLATFORM_SDK_VERSION >= 15
+                   GRALLOC_USAGE_HW_VIDEO_ENCODER |
+#endif
+#if PLATFORM_SDK_VERSION >= 17
+                   GRALLOC_USAGE_HW_CAMERA_MASK |
+                   GOLDFISH_GRALLOC_USAGE_GPU_DATA_BUFFER |
+#endif
+                   GRALLOC_USAGE_HW_FB));
+#if PLATFORM_SDK_VERSION >= 17
+    bool needHostCb = !pureSwYuv && ((!yuv_format && frameworkFormat != HAL_PIXEL_FORMAT_BLOB) ||
+                      usage & GOLDFISH_GRALLOC_USAGE_GPU_DATA_BUFFER ||
+#else
+    bool needHostCb = !pureSwYuv && (!yuv_format ||
+#endif // !(PLATFORM_SDK_VERSION >= 17)""",
+    )
+    patch_file(
+        "system/gralloc/gralloc_old.cpp",
+        """        if (hostSyncStatus < 0) {
+            // host failed the color buffer sync - probably since it was already
+            // locked for write access. fail the lock.
+            ALOGE("gralloc_lock cacheFlush failed sw_read=%d\\n", sw_read);
+            return -EBUSY;
+        }""",
+        """        if (hostSyncStatus < 0) {
+            // host failed the color buffer sync - probably since it was already
+            // locked for write access. fail the lock.
+            ALOGE("gralloc_lock cacheFlush failed sw_read=%d\\n", sw_read);
+            hostCon->unlock();
+            return -EBUSY;
+        }""",
     )
     # Fix HAL_PIXEL_FORMAT_BLOB 16-byte offset overrun when isHidlGralloc=true:
     # gralloc_alloc only reserves GOLDFISH_OFFSET_UNIT*2 header bytes when
