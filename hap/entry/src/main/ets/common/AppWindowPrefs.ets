@@ -100,10 +100,10 @@ export function defaultPrefForApp(app: AndroidAppItem | undefined, globalHz: num
   const mode: string = app ? app.defaultMode : 'adaptive';
   const hz: number = (globalHz === 60 || globalHz === 90 || globalHz === 120) ? globalHz : 120;
   if (mode === 'fixed_landscape') {
-    return { mode: 'fixed_landscape', presetKey: '1280x720', refreshRate: hz, winW: 1480, winH: 940 };
+    return { mode: 'fixed_landscape', presetKey: '1280x720', refreshRate: hz, winW: 1280, winH: 720 };
   }
   if (mode === 'fixed_portrait') {
-    return { mode: 'fixed_portrait', presetKey: '720x1280', refreshRate: hz, winW: 860, winH: 1380 };
+    return { mode: 'fixed_portrait', presetKey: '720x1280', refreshRate: hz, winW: 720, winH: 1280 };
   }
   return { mode: 'adaptive', presetKey: '720x1280', refreshRate: hz, winW: 860, winH: 1380 };
 }
