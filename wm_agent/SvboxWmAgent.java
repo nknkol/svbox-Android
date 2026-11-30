@@ -176,6 +176,15 @@ public class SvboxWmAgent {
             rotWatchThread.setDaemon(true);
             rotWatchThread.start();
 
+            Thread notifWatchThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    notificationWatchLoop();
+                }
+            }, "svbox-notif-watch");
+            notifWatchThread.setDaemon(true);
+            notifWatchThread.start();
+
             log("SvboxWmAgent ready: ctrl=" + ctrlSockPath + " present=" + presentSockPath);
             looperCls.getMethod("loop").invoke(null);
         } catch (Throwable t) {
@@ -1948,6 +1957,138 @@ public class SvboxWmAgent {
             }
         } catch (Throwable ignored) {}
         return "";
+    }
+
+    private void notificationWatchLoop() {
+        Map<String, Long> seen = new HashMap<String, Long>();
+        Object notifMgr = null;
+        Method getActiveAttr = null;
+        Method getActivePlain = null;
+        for (int initTry = 0; initTry < 30; initTry++) {
+            try {
+                Class<?> smCls = Class.forName("android.os.ServiceManager");
+                Object binder = smCls.getMethod("getService", String.class).invoke(null, "notification");
+                if (binder != null) {
+                    Class<?> stubCls = Class.forName("android.app.INotificationManager$Stub");
+                    notifMgr = stubCls.getMethod("asInterface", Class.forName("android.os.IBinder"))
+                            .invoke(null, binder);
+                    if (notifMgr != null) {
+                        for (Method m : notifMgr.getClass().getMethods()) {
+                            if ("getActiveNotificationsWithAttribution".equals(m.getName()) &&
+                                    m.getParameterTypes().length == 2) {
+                                getActiveAttr = m;
+                            } else if ("getActiveNotifications".equals(m.getName()) &&
+                                    m.getParameterTypes().length == 1) {
+                                getActivePlain = m;
+                            }
+                        }
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {}
+            try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+        }
+        if (notifMgr == null || (getActiveAttr == null && getActivePlain == null)) {
+            log("notificationWatchLoop: INotificationManager unavailable");
+            return;
+        }
+        log("notificationWatchLoop started");
+        while (true) {
+            try {
+                Object[] active = null;
+                try {
+                    if (getActiveAttr != null) {
+                        active = (Object[]) getActiveAttr.invoke(notifMgr, "android", null);
+                    }
+                } catch (Throwable ignored) {}
+                if (active == null && getActivePlain != null) {
+                    try {
+                        active = (Object[]) getActivePlain.invoke(notifMgr, "android");
+                    } catch (Throwable ignored) {}
+                }
+                Set<String> curKeys = new HashSet<String>();
+                if (active != null) {
+                    for (Object sbn : active) {
+                        if (sbn == null) continue;
+                        try {
+                            String pkg = String.valueOf(sbn.getClass().getMethod("getPackageName").invoke(sbn));
+                            if (pkg == null || pkg.isEmpty() || EXEMPT_CROSS_APP_PKGS.contains(pkg)) continue;
+                            boolean ongoing = false;
+                            try {
+                                ongoing = Boolean.TRUE.equals(sbn.getClass().getMethod("isOngoing").invoke(sbn));
+                            } catch (Throwable ignored) {}
+                            if (ongoing) continue;
+
+                            String key = "";
+                            try {
+                                Object kObj = sbn.getClass().getMethod("getKey").invoke(sbn);
+                                if (kObj != null) key = kObj.toString();
+                            } catch (Throwable ignored) {}
+                            int nid = 0;
+                            try {
+                                nid = ((Integer) sbn.getClass().getMethod("getId").invoke(sbn)).intValue();
+                            } catch (Throwable ignored) {}
+                            if (key.isEmpty()) key = pkg + ":" + nid;
+
+                            long postTime = 0L;
+                            try {
+                                postTime = ((Long) sbn.getClass().getMethod("getPostTime").invoke(sbn)).longValue();
+                            } catch (Throwable ignored) {}
+
+                            curKeys.add(key);
+                            Long prevTime = seen.get(key);
+                            if (prevTime != null && prevTime.longValue() == postTime) {
+                                continue;
+                            }
+
+                            String title = "";
+                            String text = "";
+                            Object notif = sbn.getClass().getMethod("getNotification").invoke(sbn);
+                            if (notif != null) {
+                                Object extras = getFieldObj(notif, "extras");
+                                if (extras != null) {
+                                    Method getCs = extras.getClass().getMethod("getCharSequence", String.class);
+                                    Object tObj = getCs.invoke(extras, "android.title");
+                                    Object bObj = getCs.invoke(extras, "android.text");
+                                    if (bObj == null) bObj = getCs.invoke(extras, "android.bigText");
+                                    if (tObj != null) title = tObj.toString();
+                                    if (bObj != null) text = bObj.toString();
+                                }
+                                if (text.isEmpty()) {
+                                    Object ticker = getFieldObj(notif, "tickerText");
+                                    if (ticker != null) text = ticker.toString();
+                                }
+                            }
+                            if (title.isEmpty() && text.isEmpty()) continue;
+
+                            seen.put(key, Long.valueOf(postTime));
+                            String appName = resolveAppLabel(pkg);
+                            String ev = "{\"event\":\"NOTIFICATION_POSTED\""
+                                    + ",\"key\":" + jsonStr(key)
+                                    + ",\"pkg\":" + jsonStr(pkg)
+                                    + ",\"appName\":" + jsonStr(appName)
+                                    + ",\"title\":" + jsonStr(title)
+                                    + ",\"text\":" + jsonStr(text)
+                                    + ",\"nid\":" + nid
+                                    + ",\"postTime\":" + postTime
+                                    + "}";
+                            broadcastEvent(ev);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                List<String> removed = new ArrayList<String>();
+                for (String oldKey : seen.keySet()) {
+                    if (!curKeys.contains(oldKey)) {
+                        removed.add(oldKey);
+                    }
+                }
+                for (String rk : removed) {
+                    seen.remove(rk);
+                    broadcastEvent("{\"event\":\"NOTIFICATION_REMOVED\",\"key\":" + jsonStr(rk) + "}");
+                }
+            } catch (Throwable ignored) {}
+            try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+        }
     }
 
     private String resolveAppLabel(String pkg) {

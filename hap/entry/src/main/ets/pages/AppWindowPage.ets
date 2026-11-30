@@ -32,6 +32,8 @@ import {
   MacroAutomationOverlay
 } from '../components/KeymapOverlay';
 import { DeviceInstance, instanceManager } from '../model/InstanceModel';
+import { daemonClient, DaemonRuntimeStatus, daemonXComponentId } from '../common/DaemonClient';
+import { isPcDevice } from '../common/DeviceProfile';
 import {
   applyMissionIconAndQuickBar,
   argbToHex,
@@ -54,14 +56,17 @@ interface WmBasicReply {
 @Entry({ useSharedStorage: true })
 @Component
 struct AppWindowPage {
+  @LocalStorageProp('instanceId') instanceId: string = 'inst_0';
   @LocalStorageProp('androidPkg') androidPkg: string = '';
   @LocalStorageProp('androidComp') androidComp: string = '';
   @LocalStorageProp('androidLabel') androidLabel: string = '';
-  @LocalStorageProp('displaySlot') displaySlot: number = 1;
+  @LocalStorageLink('displaySlot') displaySlot: number = -1;
   @LocalStorageProp('moveTaskId') moveTaskId: number = -1;
   @LocalStorageProp('relaunchSeq') @Watch('onRelaunchSeq') relaunchSeq: number = 0;
   @LocalStorageProp('sandboxTempDir') sandboxTempDir: string = '';
   @LocalStorageProp('sandboxFilesDir') sandboxFilesDir: string = '';
+  @LocalStorageProp('safeTopVp') safeTopVp: number = 0;
+  @LocalStorageProp('safeBottomVp') safeBottomVp: number = 0;
   @LocalStorageProp('winPxW') @Watch('onWindowSizeChanged') winPxW: number = 860;
   @LocalStorageProp('winPxH') @Watch('onWindowSizeChanged') winPxH: number = 1380;
   @LocalStorageProp('decorRightAvoidVp') decorRightAvoidVp: number = 136;
@@ -177,9 +182,12 @@ struct AppWindowPage {
   private refreshIconUri(): void {
     const filesDir: string = this.sandboxFilesDir.length > 0
       ? this.sandboxFilesDir : '/data/storage/el2/base/haps/entry/files';
-    const primary: DeviceInstance | undefined = instanceManager.getById(filesDir, 'inst_0') ?? instanceManager.getAll(filesDir)[0];
-    const fallbackIconsDir: string = getCachedIconsDir(filesDir, primary ? primary.dataSubdir : 'userdata14');
-    const runtimeIconsDir: string = native.getIconsDir();
+    const targetInst: DeviceInstance | undefined =
+      instanceManager.getById(filesDir, this.instanceId) ??
+      instanceManager.getById(filesDir, 'inst_0') ??
+      instanceManager.getAll(filesDir)[0];
+    const fallbackIconsDir: string = getCachedIconsDir(filesDir, targetInst ? targetInst.dataSubdir : 'userdata14');
+    const runtimeIconsDir: string = native.daemonGetIconsDir(this.instanceId);
     const iconsDir: string = runtimeIconsDir.length > 0 ? runtimeIconsDir : fallbackIconsDir;
     if (iconsDir.length > 0 && this.androidPkg.length > 0) {
       this.iconUri = `file://${iconsDir}/${this.androidPkg}.png`;
@@ -206,13 +214,13 @@ struct AppWindowPage {
     });
   }
 
-  aboutToAppear(): void {
-    this.loadPrefs();
+  private bindSlotHelpers(): void {
+    if (this.displaySlot < 1) return;
     try {
       native.setCtrlVHandler(this.displaySlot, (slot: number): void => {
         pasteFromCtrlV(slot);
       });
-      native.setDisplayRefreshRate(this.displaySlot, this.curHz);
+      native.daemonSetRefreshRate(this.instanceId, this.displaySlot, this.curHz);
       if (supportsPcKeymap()) {
         const kmDir: string = this.sandboxFilesDir.length > 0
           ? this.sandboxFilesDir : '/data/storage/el2/base/haps/entry/files';
@@ -221,42 +229,42 @@ struct AppWindowPage {
       }
     } catch (_e) {
     }
+  }
 
-    // Direct cold-launch from HarmonyOS desktop shortcut or offline app list click
-    const st: RuntimeStatus = native.getStatus();
-    if (!st.running) {
-      this.bannerText = `正在启动 Android 14 并打开「${this.androidLabel}」...`;
+  aboutToAppear(): void {
+    this.loadPrefs();
+    this.bindSlotHelpers();
+
+    // Direct cold-launch from HarmonyOS desktop shortcut or offline Fusion app click:
+    // auto-start the Fusion Mode headless daemon silently without opening the Android desktop!
+    if (!daemonClient.isRunning(this.instanceId)) {
+      this.bannerText = `正在后台启动融合模式并打开「${this.androidLabel}」...`;
       const tempDir: string = this.sandboxTempDir.length > 0
         ? this.sandboxTempDir
         : '/data/storage/el2/base/haps/entry/temp';
       const filesDir: string = this.sandboxFilesDir.length > 0
         ? this.sandboxFilesDir
         : '/data/storage/el2/base/haps/entry/files';
-      const primary: DeviceInstance | undefined =
-        instanceManager.getById(filesDir, 'inst_0') ?? instanceManager.getAll(filesDir)[0];
-      try {
-        if (primary) {
-          native.setInstanceConfig(
-            primary.id, primary.dataSubdir, primary.dpi, primary.enableAudio,
-            primary.enableRoot, primary.deviceBrand, primary.deviceModel, primary.adbPort,
-            primary.enableGms, primary.gmsMode, primary.baseImageId
-          );
-          native.setResourceConfig(
-            primary.profile, '', primary.memLimitMb, primary.diskLimitGb, primary.cpuCores
-          );
-          native.setGpuMode(primary.gpuMode);
-          native.setSyscallMode(primary.syscallMode || 'adaptive');
-          native.setArm32TranslatorMode(primary.arm32TranslatorMode || 'auto');
-          native.setRefreshRate(primary.refreshRate);
-          native.startContainer(tempDir, this.svboxPath, this.androidDir, 'full', primary.width, primary.height);
-        } else {
-          native.setGpuMode('vulkan');
-          native.setRefreshRate(this.curHz);
-          native.startContainer(tempDir, this.svboxPath, this.androidDir, 'full', 720, 1280);
-        }
-        native.setDisplayVisible(0, false);
-      } catch (_e) {
+      const targetInst: DeviceInstance | undefined =
+        instanceManager.getById(filesDir, this.instanceId) ??
+        instanceManager.getById(filesDir, 'inst_0') ??
+        instanceManager.getAll(filesDir)[0];
+      if (targetInst) {
+        daemonClient.startForInstance(targetInst, tempDir, this.svboxPath, this.androidDir, 'full')
+          .then(() => {
+            if (this.displaySlot < 1 && this.androidPkg.length > 0) {
+              this.displaySlot = native.daemonAllocDisplaySlot(this.instanceId, this.androidPkg);
+              this.bindSlotHelpers();
+            }
+          })
+          .catch((e: Error) => {
+            this.launchError = true;
+            this.bannerText = `启动融合模式失败：${String(e)}`;
+          });
       }
+    } else if (this.displaySlot < 1 && this.androidPkg.length > 0) {
+      this.displaySlot = native.daemonAllocDisplaySlot(this.instanceId, this.androidPkg);
+      this.bindSlotHelpers();
     }
 
     this.bootPollTimer = setInterval(() => {
@@ -280,8 +288,10 @@ struct AppWindowPage {
     }
     try {
       this.ctrlVTracker.reset();
-      native.clearCtrlVHandler(this.displaySlot);
-      native.setKeymapConfig(this.displaySlot, false, '');
+      if (this.displaySlot >= 1) {
+        native.clearCtrlVHandler(this.displaySlot);
+        native.daemonSetKeymap(this.instanceId, this.displaySlot, false, '');
+      }
     } catch (_e) {
     }
   }
@@ -302,8 +312,13 @@ struct AppWindowPage {
 
   private tickStatus(): void {
     try {
+      const st: DaemonRuntimeStatus = daemonClient.getStatus(this.instanceId, false);
+      if (st.running && this.displaySlot < 1 && this.androidPkg.length > 0) {
+        this.displaySlot = native.daemonAllocDisplaySlot(this.instanceId, this.androidPkg);
+        this.bindSlotHelpers();
+      }
       if (!this.displayCreated) {
-        if (native.isWmAgentReady() && (this.stageReady || this.winMode !== 'adaptive')) {
+        if (st.wmAgentReady && this.displaySlot >= 1 && (this.stageReady || this.winMode !== 'adaptive')) {
           if (this.winMode === 'adaptive') {
             const sz: number[] = this.computeAdaptiveTargetSize();
             this.dispW = sz[0];
@@ -312,16 +327,11 @@ struct AppWindowPage {
           this.refreshIconUri();
           this.createAndLaunchDisplay();
         } else {
-          const st: RuntimeStatus = native.getStatus(false);
           this.bannerText = st.running
-            ? `等待 Android 14 窗口服务就绪 (${st.statusText})...`
-            : '正在启动 Android 14...';
+            ? `正在启动「${this.androidLabel}」...`
+            : `正在后台启动融合模式并打开「${this.androidLabel}」...`;
         }
         return;
-      }
-      const ds: DisplayStats = native.getDisplayStats(this.displaySlot);
-      if (ds.topBarColor && ds.topBarColor !== 0) {
-        this.applySampledTopColor(ds.topBarColor);
       }
       pollSharedWmEvents();
     } catch (_e) {
@@ -417,7 +427,7 @@ struct AppWindowPage {
     if (this.ready && this.displaySlot >= 1) {
       const dpi: number = computeDpiForSize(preset.w, preset.h);
       try {
-        await native.wmRpcAsync(`RESIZE_DISPLAY ${this.displaySlot} ${preset.w} ${preset.h} ${dpi}`);
+        await native.daemonWmRpcAsync(this.instanceId, `RESIZE_DISPLAY ${this.displaySlot} ${preset.w} ${preset.h} ${dpi}`);
       } catch (_e) {
       }
     }
@@ -487,7 +497,8 @@ struct AppWindowPage {
   private async launchOrMoveIntoDisplay(): Promise<boolean> {
     if (this.moveTaskId > 0) {
       this.bannerText = `正在将「${this.androidLabel}」移至独立窗口...`;
-      const mvJson: string = await native.wmRpcAsync(
+      const mvJson: string = await native.daemonWmRpcAsync(
+        this.instanceId,
         `MOVE_TASK ${this.moveTaskId} ${this.displaySlot} ${this.androidPkg}`
       );
       const mvRep: WmBasicReply = JSON.parse(mvJson) as WmBasicReply;
@@ -499,7 +510,8 @@ struct AppWindowPage {
     }
     this.bannerText = `正在打开「${this.androidLabel}」...`;
     const compArg: string = this.androidComp.length > 0 ? ` ${this.androidComp}` : '';
-    const launchJson: string = await native.wmRpcAsync(
+    const launchJson: string = await native.daemonWmRpcAsync(
+      this.instanceId,
       `LAUNCH_APP ${this.displaySlot} ${this.androidPkg}${compArg}`
     );
     const lRep: WmBasicReply = JSON.parse(launchJson) as WmBasicReply;
@@ -522,7 +534,8 @@ struct AppWindowPage {
       : computeDpiForSize(this.dispW, this.dispH);
     this.bannerText = `正在打开「${this.androidLabel}」...`;
     try {
-      const createJson: string = await native.wmRpcAsync(
+      const createJson: string = await native.daemonWmRpcAsync(
+        this.instanceId,
         `CREATE_DISPLAY ${this.displaySlot} ${this.dispW} ${this.dispH} ${dpi} ${this.curHz} ${this.androidPkg}`
       );
       const rep: WmBasicReply = JSON.parse(createJson) as WmBasicReply;
@@ -537,8 +550,8 @@ struct AppWindowPage {
       this.lastAppliedW = this.dispW;
       this.lastAppliedH = this.dispH;
       this.applyWindowAspectPolicy(false);
-      native.setDisplayRefreshRate(this.displaySlot, this.curHz);
-      native.setDisplayVisible(this.displaySlot, true);
+      native.daemonSetRefreshRate(this.instanceId, this.displaySlot, this.curHz);
+      native.daemonSetDisplayVisible(this.instanceId, this.displaySlot, true);
       if (!launched) {
         return;
       }
@@ -576,19 +589,19 @@ struct AppWindowPage {
   private onRelaunchSeq(): void {
     if (!this.ready || this.displaySlot < 1) return;
     if (this.moveTaskId > 0) {
-      native.wmRpcAsync(`MOVE_TASK ${this.moveTaskId} ${this.displaySlot} ${this.androidPkg}`)
+      native.daemonWmRpcAsync(this.instanceId, `MOVE_TASK ${this.moveTaskId} ${this.displaySlot} ${this.androidPkg}`)
         .then((raw: string) => {
           try {
             const rep: WmBasicReply = JSON.parse(raw) as WmBasicReply;
             if (!rep.ok) {
-              native.wmRpcAsync(`FOCUS_DISPLAY ${this.displaySlot}`);
+              native.daemonWmRpcAsync(this.instanceId, `FOCUS_DISPLAY ${this.displaySlot}`).catch(() => {});
             }
           } catch (_e) {
           }
         })
         .catch(() => {});
     } else {
-      native.wmRpcAsync(`FOCUS_DISPLAY ${this.displaySlot}`);
+      native.daemonWmRpcAsync(this.instanceId, `FOCUS_DISPLAY ${this.displaySlot}`).catch(() => {});
     }
   }
 
@@ -683,7 +696,7 @@ struct AppWindowPage {
         this.dispW = w;
         this.dispH = h;
         try {
-          await native.wmRpcAsync(`RESIZE_DISPLAY ${this.displaySlot} ${w} ${h} ${dpi}`);
+          await native.daemonWmRpcAsync(this.instanceId, `RESIZE_DISPLAY ${this.displaySlot} ${w} ${h} ${dpi}`);
           this.lastAppliedW = w;
           this.lastAppliedH = h;
         } catch (_e) {
@@ -793,7 +806,7 @@ struct AppWindowPage {
         })
         .onClick(() => {
           if (this.ready) {
-            native.wmRpcAsync(`SEND_KEY ${this.displaySlot} 4`);
+            native.daemonWmRpcAsync(this.instanceId, `SEND_KEY ${this.displaySlot} 4`).catch(() => {});
           }
         })
 
@@ -943,8 +956,12 @@ struct AppWindowPage {
         }
       }
       .width('100%')
-      .height(38)
-      .padding({ left: 8, right: Math.max(152, this.decorRightAvoidVp) })
+      .height(38 + (isPcDevice() ? 0 : this.safeTopVp))
+      .padding({
+        top: isPcDevice() ? 0 : this.safeTopVp,
+        left: 8,
+        right: isPcDevice() ? Math.max(152, this.decorRightAvoidVp) : 12
+      })
       .backgroundColor(this.topBarHex)
       .animation({ duration: 220, curve: Curve.EaseOut })
       .alignItems(VerticalAlign.Center)
@@ -955,19 +972,21 @@ struct AppWindowPage {
         }
       })
 
-      // Zero-copy Vulkan surface viewport for this Android VirtualDisplay
+      // Zero-copy Vulkan surface viewport for this Android VirtualDisplay (cross-process via OHIPC)
       Stack({ alignContent: Alignment.Center }) {
-        XComponent({
-          id: `svbox_display_${this.displaySlot}`,
-          type: XComponentType.SURFACE,
-          libraryname: 'entry'
-        })
-          .focusable(true)
-          .defaultFocus(true)
-          .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
-          .width(this.winMode === 'adaptive' ? '100%' : this.computeFitWidth())
-          .height(this.winMode === 'adaptive' ? '100%' : this.computeFitHeight())
-          .backgroundColor('#000000')
+        if (this.displaySlot >= 1) {
+          XComponent({
+            id: daemonXComponentId(this.instanceId, this.displaySlot),
+            type: XComponentType.SURFACE,
+            libraryname: 'entry'
+          })
+            .focusable(true)
+            .defaultFocus(true)
+            .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
+            .width(this.winMode === 'adaptive' ? '100%' : this.computeFitWidth())
+            .height(this.winMode === 'adaptive' ? '100%' : this.computeFitHeight())
+            .backgroundColor('#000000')
+        }
 
         if (this.keymapProfile.enabled && this.keymapProfile.showHints &&
             !this.showKeymapEditor && this.keymapProfile.items.length > 0 && this.stageReady) {

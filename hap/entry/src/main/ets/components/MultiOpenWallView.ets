@@ -1,0 +1,395 @@
+import native from 'libentry.so';
+import { LengthUnit } from '@kit.ArkUI';
+import { findPresetByKey, ResolutionPresetItem } from '../common/AppWindowPrefs';
+import { daemonClient, DaemonRuntimeStatus, daemonXComponentId } from '../common/DaemonClient';
+import { ControlSize, FontSize, IconSize, Radius, Spacing } from '../common/DesignTokens';
+import { DeviceInstance } from '../model/InstanceModel';
+
+@Component
+export struct MultiOpenWallView {
+  @Prop instances: DeviceInstance[] = [];
+  @Prop wallInstanceIds: string[] = [];
+  @Prop runningStatuses: DaemonRuntimeStatus[] = [];
+  @Prop wallResolutionKey: string = '960x540';
+  @Prop wallColumns: number = 0;
+  @Prop compactLayout: boolean = false;
+  onStartIntoWall: (inst: DeviceInstance) => void = (): void => {};
+  onBatchStartWall: () => void = (): void => {};
+  onPopOutStandalone: (inst: DeviceInstance) => void = (): void => {};
+  onHideToBackground: (inst: DeviceInstance) => void = (): void => {};
+  onStopInstance: (inst: DeviceInstance) => void = (): void => {};
+  onChangeWallRes: (resKey: string) => void = (): void => {};
+  onChangeWallCols: (cols: number) => void = (): void => {};
+
+  @State private focusedId: string = '';
+  @State private wallW: number = 960;
+  @State private wallH: number = 600;
+
+  private getWallPreset(): ResolutionPresetItem {
+    return findPresetByKey(this.wallResolutionKey && this.wallResolutionKey.length > 0 ? this.wallResolutionKey : '960x540');
+  }
+
+  private getWallInstances(): DeviceInstance[] {
+    const out: DeviceInstance[] = [];
+    for (let i: number = 0; i < this.wallInstanceIds.length; i++) {
+      const id: string = this.wallInstanceIds[i];
+      for (let j: number = 0; j < this.instances.length; j++) {
+        if (this.instances[j].id === id) {
+          out.push(this.instances[j]);
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  private getTraditionalCandidates(): DeviceInstance[] {
+    const out: DeviceInstance[] = [];
+    for (let i: number = 0; i < this.instances.length; i++) {
+      if (this.instances[i].runMode !== 'multiwindow') {
+        out.push(this.instances[i]);
+      }
+    }
+    return out;
+  }
+
+  private getStatusOf(id: string): DaemonRuntimeStatus | undefined {
+    for (let i: number = 0; i < this.runningStatuses.length; i++) {
+      if (this.runningStatuses[i].instanceId === id) {
+        return this.runningStatuses[i];
+      }
+    }
+    return undefined;
+  }
+
+  private isInstanceRunning(id: string): boolean {
+    const st: DaemonRuntimeStatus | undefined = this.getStatusOf(id);
+    return st !== undefined && st.running;
+  }
+
+  private effectiveCols(tileCount: number): number {
+    if (this.focusedId.length > 0) return 1;
+    if (this.wallColumns === 2 || this.wallColumns === 3) {
+      return Math.min(tileCount, this.wallColumns);
+    }
+    if (tileCount <= 1) return 1;
+    if (this.compactLayout) return 1;
+    if (tileCount <= 4) return 2;
+    return this.wallW >= 1200 ? 3 : 2;
+  }
+
+  private computeTileSurfaceSize(tileCount: number): number[] {
+    const preset: ResolutionPresetItem = this.getWallPreset();
+    const aspect: number = preset.w / Math.max(1, preset.h);
+    const cols: number = this.effectiveCols(tileCount);
+    const rows: number = Math.max(1, Math.ceil(tileCount / cols));
+    const gap: number = Spacing.MD;
+    const headerH: number = 34;
+    const availW: number = Math.max(180, (this.wallW - gap * (cols + 1)) / cols);
+    const availH: number = Math.max(140, (this.wallH - gap * (rows + 1)) / rows - headerH);
+
+    let fitW: number = availW;
+    let fitH: number = fitW / aspect;
+    if (fitH > availH) {
+      fitH = availH;
+      fitW = fitH * aspect;
+    }
+    return [Math.max(120, Math.floor(fitW)), Math.max(90, Math.floor(fitH))];
+  }
+
+  @Builder
+  private tileActionIcon(sym: Resource, active: boolean, danger: boolean, onTap: () => void) {
+    Button({ type: ButtonType.Normal }) {
+      SymbolGlyph(sym)
+        .fontSize(14)
+        .fontColor([danger ? $r('sys.color.warning') : (active ? $r('sys.color.brand') : $r('sys.color.icon_primary'))])
+    }
+    .width(26)
+    .height(26)
+    .borderRadius(Radius.SM)
+    .backgroundColor(active ? $r('sys.color.comp_emphasize_tertiary') : Color.Transparent)
+    .hoverEffect(HoverEffect.Highlight)
+    .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.9 })
+    .onClick(onTap)
+  }
+
+  @Builder
+  private wallTile(inst: DeviceInstance, totalCount: number) {
+    Column() {
+      // Tile Header Bar
+      Row({ space: Spacing.XS }) {
+        Circle({ width: 7, height: 7 })
+          .fill(this.isInstanceRunning(inst.id) ? $r('sys.color.confirm') : $r('sys.color.alert'))
+          .flexShrink(0)
+        Text(`#${inst.index} ${inst.name}`)
+          .fontSize(FontSize.CAPTION)
+          .fontWeight(FontWeight.Medium)
+          .fontColor($r('sys.color.font_primary'))
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .layoutWeight(1)
+
+        Text(`${this.getStatusOf(inst.id)?.fps ?? 0}/${inst.refreshRate}Hz`)
+          .fontSize(FontSize.MICRO)
+          .fontColor($r('sys.color.font_emphasize'))
+          .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+          .borderRadius(Radius.BADGE)
+          .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+          .flexShrink(0)
+
+        this.tileActionIcon($r('sys.symbol.chevron_left'), false, false, () => {
+          native.daemonSendNavKey(inst.id, 'back', 0);
+        })
+        this.tileActionIcon($r('sys.symbol.house'), false, false, () => {
+          native.daemonSendNavKey(inst.id, 'home', 0);
+        })
+        this.tileActionIcon(
+          (this.getStatusOf(inst.id)?.muted === true) ? $r('sys.symbol.speaker_slash') : $r('sys.symbol.speaker_wave_2'),
+          this.getStatusOf(inst.id)?.muted === true,
+          false,
+          () => {
+            const curMuted: boolean = this.getStatusOf(inst.id)?.muted === true;
+            native.daemonSetMuted(inst.id, !curMuted);
+          }
+        )
+        this.tileActionIcon(
+          this.focusedId === inst.id
+            ? $r('sys.symbol.arrow_down_right_and_arrow_up_left')
+            : $r('sys.symbol.arrow_up_left_and_arrow_down_right'),
+          this.focusedId === inst.id,
+          false,
+          () => {
+            this.focusedId = this.focusedId === inst.id ? '' : inst.id;
+          }
+        )
+        this.tileActionIcon($r('sys.symbol.arrow_up_right'), false, false, () => {
+          if (this.focusedId === inst.id) this.focusedId = '';
+          this.onPopOutStandalone(inst);
+        })
+        this.tileActionIcon($r('sys.symbol.minus'), false, false, () => {
+          if (this.focusedId === inst.id) this.focusedId = '';
+          this.onHideToBackground(inst);
+        })
+        this.tileActionIcon($r('sys.symbol.power'), false, true, () => {
+          if (this.focusedId === inst.id) this.focusedId = '';
+          this.onStopInstance(inst);
+        })
+      }
+      .width('100%')
+      .height(34)
+      .padding({ left: Spacing.SM, right: Spacing.XS })
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .border({ width: { bottom: 0.6 }, color: $r('sys.color.comp_divider') })
+      .alignItems(VerticalAlign.Center)
+
+      // Zero-Copy Cross-Process Vulkan Viewport (uniform resolution & uniform aspect ratio!)
+      Stack({ alignContent: Alignment.Center }) {
+        XComponent({
+          id: daemonXComponentId(inst.id, 0),
+          type: XComponentType.SURFACE,
+          libraryname: 'entry'
+        })
+          .focusable(true)
+          .width(this.computeTileSurfaceSize(totalCount)[0])
+          .height(this.computeTileSurfaceSize(totalCount)[1])
+          .backgroundColor('#000000')
+
+        if (!this.isInstanceRunning(inst.id) ||
+            ((this.getStatusOf(inst.id)?.frames ?? 0) === 0 && !(this.getStatusOf(inst.id)?.wmAgentReady ?? false))) {
+          Column({ space: Spacing.SM }) {
+            LoadingProgress()
+              .width(28)
+              .height(28)
+              .color($r('sys.color.brand'))
+            Text(this.isInstanceRunning(inst.id) ? '正在启动系统画面...' : '正在拉起后台容器...')
+              .fontSize(FontSize.CAPTION)
+              .fontColor('#E5E7EB')
+          }
+          .padding(Spacing.MD)
+          .borderRadius(Radius.MD)
+          .backgroundColor('#CC11141B')
+        }
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .backgroundColor('#0D0F14')
+      .clip(true)
+    }
+    .width('100%')
+    .height(this.computeTileSurfaceSize(totalCount)[1] + 34)
+    .borderRadius(Radius.CARD)
+    .clip(true)
+    .border({ width: 1, color: $r('sys.color.comp_divider') })
+    .backgroundColor('#0D0F14')
+  }
+
+  build() {
+    Column({ space: 0 }) {
+      // Multi-Open Wall Control Bar
+      Row({ space: Spacing.SM }) {
+        Row({ space: Spacing.XS }) {
+          SymbolGlyph($r('sys.symbol.rectangle_on_rectangle'))
+            .fontSize(IconSize.SM)
+            .fontColor([$r('sys.color.brand')])
+          Text('嵌入多开墙')
+            .fontSize(FontSize.BODY_LG)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.font_primary'))
+          Text(`${this.getWallInstances().length} 台同屏 · 统一 ${this.getWallPreset().w}×${this.getWallPreset().h}`)
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+        .layoutWeight(1)
+        .alignItems(VerticalAlign.Center)
+
+        if (!this.compactLayout) {
+          Row({ space: Spacing.XS }) {
+            ForEach(['960x540', '1280x720', '540x960'], (rk: string) => {
+              Button(rk === '960x540' ? '横屏轻快' : (rk === '1280x720' ? '横屏高清' : '竖屏轻快'), { type: ButtonType.Capsule })
+                .height(26)
+                .padding({ left: Spacing.SM + 2, right: Spacing.SM + 2 })
+                .fontSize(FontSize.MICRO)
+                .fontColor(this.wallResolutionKey === rk ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+                .backgroundColor(this.wallResolutionKey === rk ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
+                .onClick(() => { this.onChangeWallRes(rk); })
+            }, (rk: string): string => `wbar_${rk}_${this.wallResolutionKey === rk ? 1 : 0}`)
+          }
+        }
+
+        if (this.focusedId.length > 0) {
+          Button('恢复网格', { type: ButtonType.Capsule })
+            .height(28)
+            .padding({ left: Spacing.MD, right: Spacing.MD })
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_on_primary'))
+            .backgroundColor($r('sys.color.brand'))
+            .onClick(() => { this.focusedId = ''; })
+        } else {
+          Row({ space: 4 }) {
+            ForEach([0, 2, 3], (c: number) => {
+              Button(c === 0 ? '自动' : `${c}列`, { type: ButtonType.Capsule })
+                .height(26)
+                .padding({ left: Spacing.SM, right: Spacing.SM })
+                .fontSize(FontSize.MICRO)
+                .fontColor(this.wallColumns === c ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+                .backgroundColor(this.wallColumns === c ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
+                .onClick(() => { this.onChangeWallCols(c); })
+            }, (c: number): string => `wcol_${c}_${this.wallColumns === c ? 1 : 0}`)
+          }
+        }
+      }
+      .width('100%')
+      .height(44)
+      .padding({ left: Spacing.LG, right: Spacing.LG })
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .border({ width: { bottom: 0.6 }, color: $r('sys.color.comp_divider') })
+      .alignItems(VerticalAlign.Center)
+
+      // Main Grid / Focus Viewport or Empty State
+      if (this.getWallInstances().length === 0) {
+        Column({ space: Spacing.LG }) {
+          SymbolGlyph($r('sys.symbol.rectangle_on_rectangle'))
+            .fontSize(44)
+            .fontColor([$r('sys.color.icon_tertiary')])
+          Text('暂无嵌入多开墙运行的设备')
+            .fontSize(FontSize.TITLE_SM)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.font_primary'))
+          Text('适合同时多开多台游戏设备（如多个《梦幻西游》），所有嵌入画面自动保持统一分辨率与等比例对齐，且可随时与独立窗口、后台挂机无缝互切。')
+            .fontSize(FontSize.BODY_MD)
+            .fontColor($r('sys.color.font_secondary'))
+            .textAlign(TextAlign.Center)
+            .constraintSize({ maxWidth: 480 })
+            .lineHeight(20)
+
+          if (this.getTraditionalCandidates().length > 0) {
+            Flex({
+              wrap: FlexWrap.Wrap,
+              justifyContent: FlexAlign.Center,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              ForEach(
+                this.getTraditionalCandidates(),
+                (inst: DeviceInstance) => {
+                  Button(
+                    this.isInstanceRunning(inst.id)
+                      ? `载入 #${inst.index} ${inst.name}`
+                      : `启动 #${inst.index} ${inst.name}`,
+                    { type: ButtonType.Capsule }
+                  )
+                    .height(ControlSize.BTN_MD)
+                    .padding({ left: Spacing.LG, right: Spacing.LG })
+                    .fontSize(FontSize.BODY_MD)
+                    .fontColor(this.isInstanceRunning(inst.id) ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+                    .backgroundColor(this.isInstanceRunning(inst.id) ? $r('sys.color.brand') : $r('sys.color.comp_background_primary'))
+                    .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+                    .onClick(() => { this.onStartIntoWall(inst); })
+                },
+                (inst: DeviceInstance): string => `cand_${inst.id}_${this.isInstanceRunning(inst.id) ? 1 : 0}`
+              )
+            }
+            .width('100%')
+            .constraintSize({ maxWidth: 640 })
+
+            if (this.getTraditionalCandidates().length >= 2) {
+              Button('一键启动全部传统设备至多开墙', { type: ButtonType.Capsule })
+                .height(ControlSize.BTN_MD)
+                .padding({ left: Spacing.XL, right: Spacing.XL })
+                .fontSize(FontSize.BODY_MD)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_on_primary'))
+                .backgroundColor($r('sys.color.brand'))
+                .onClick(() => { this.onBatchStartWall(); })
+            }
+          } else {
+            Text('请先在「设备」页新建传统模式设备（建议选择「多开优化」预设）')
+              .fontSize(FontSize.CAPTION)
+              .fontColor($r('sys.color.font_tertiary'))
+          }
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .padding(Spacing.XXL)
+        .justifyContent(FlexAlign.Center)
+        .alignItems(HorizontalAlign.Center)
+      } else {
+        Scroll() {
+          GridRow({
+            columns: this.effectiveCols(this.focusedId.length > 0 ? 1 : this.getWallInstances().length),
+            gutter: { x: Spacing.MD, y: Spacing.MD }
+          }) {
+            ForEach(
+              this.focusedId.length > 0
+                ? this.getWallInstances().filter((x: DeviceInstance) => x.id === this.focusedId)
+                : this.getWallInstances(),
+              (inst: DeviceInstance) => {
+                GridCol() {
+                  this.wallTile(inst, this.focusedId.length > 0 ? 1 : this.getWallInstances().length)
+                }
+              },
+              (inst: DeviceInstance): string => `wtile_${inst.id}_${this.focusedId === inst.id ? 1 : 0}_${this.wallResolutionKey}`
+            )
+          }
+          .width('100%')
+          .padding(Spacing.MD)
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .scrollBar(BarState.Auto)
+        .onAreaChange((_oldVal: Area, newVal: Area) => {
+          const w: number = Number(newVal.width);
+          const h: number = Number(newVal.height);
+          if (w > 120 && h > 120) {
+            this.wallW = w;
+            this.wallH = h;
+          }
+        })
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor($r('sys.color.background_secondary'))
+  }
+}

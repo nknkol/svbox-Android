@@ -1,0 +1,249 @@
+import native, { DaemonStartConfig } from 'libentry.so';
+import { hilog } from '@kit.PerformanceAnalysisKit';
+import { DeviceInstance } from '../model/InstanceModel';
+
+const TAG: string = 'SvboxDaemonClient';
+
+export interface DaemonRuntimeStatus {
+  instanceId: string;
+  pid: number;
+  running: boolean;
+  paused: boolean;
+  wmAgentReady: boolean;
+  frames: number;
+  fps: number;
+  width: number;
+  height: number;
+  refreshRate: number;
+  guestRotation: number;
+  gpuMode: string;
+  gpuRenderer: string;
+  status: string;
+  cpuset: string;
+  muted: boolean;
+  activeProcs: number;
+  containerRssMb: number;
+  hostRssMb: number;
+  graphicsMemMb: number;
+  systemCpu: number;
+  appCpu: number;
+}
+
+export function emptyDaemonStatus(instanceId: string): DaemonRuntimeStatus {
+  return {
+    instanceId,
+    pid: 0,
+    running: false,
+    paused: false,
+    wmAgentReady: false,
+    frames: 0,
+    fps: 0,
+    width: 720,
+    height: 1280,
+    refreshRate: 60,
+    guestRotation: 0,
+    gpuMode: 'vulkan',
+    gpuRenderer: '',
+    status: '已停止',
+    cpuset: '',
+    muted: false,
+    activeProcs: 0,
+    containerRssMb: 0,
+    hostRssMb: 0,
+    graphicsMemMb: 0,
+    systemCpu: 0,
+    appCpu: 0,
+  };
+}
+
+export function daemonXComponentId(instanceId: string, slot: number = 0): string {
+  const id: string = instanceId.length > 0 ? instanceId : 'inst_0';
+  return `svbox_inst_${id}__slot_${slot}`;
+}
+
+class DaemonClientService {
+  private startingIds: Set<string> = new Set<string>();
+
+  isStarting(instanceId: string): boolean {
+    return this.startingIds.has(instanceId);
+  }
+
+  isRunning(instanceId: string): boolean {
+    try {
+      return native.daemonIsRunning(instanceId);
+    } catch (_e) {
+      return false;
+    }
+  }
+
+  async startForInstance(
+    inst: DeviceInstance,
+    sandboxTempDir: string,
+    svboxPath: string,
+    androidDir: string,
+    bootMode: string = 'full',
+    overrideW?: number,
+    overrideH?: number
+  ): Promise<string> {
+    if (this.isRunning(inst.id)) {
+      return 'Already running';
+    }
+    if (this.startingIds.has(inst.id)) {
+      return 'Starting';
+    }
+    this.startingIds.add(inst.id);
+    try {
+      const cfg: DaemonStartConfig = {
+        instanceId: inst.id,
+        dataSubdir: inst.dataSubdir,
+        dpi: inst.dpi,
+        enableAudio: inst.enableAudio,
+        enableRoot: inst.enableRoot,
+        deviceBrand: inst.deviceBrand,
+        deviceModel: inst.deviceModel,
+        adbPort: inst.adbPort,
+        enableGms: inst.enableGms,
+        gmsMode: inst.gmsMode,
+        baseImageId: inst.baseImageId,
+        useSharedApps: inst.useSharedApps,
+        profile: inst.profile,
+        customCpuset: '',
+        memLimitMb: inst.memLimitMb,
+        diskLimitGb: inst.diskLimitGb,
+        cpuCores: inst.cpuCores,
+        gpuMode: inst.gpuMode,
+        syscallMode: inst.syscallMode || 'adaptive',
+        arm32TranslatorMode: inst.arm32TranslatorMode || 'auto',
+        refreshRate: inst.refreshRate,
+        sandboxTempDir,
+        svboxPath,
+        androidDir,
+        bootMode,
+        width: (overrideW && overrideW > 0) ? overrideW : inst.width,
+        height: (overrideH && overrideH > 0) ? overrideH : inst.height,
+      };
+      const res: string = await native.daemonStartAsync(cfg);
+      hilog.info(0x0000, TAG, 'daemonStartAsync(%{public}s) -> %{public}s', inst.id, res);
+      return res;
+    } finally {
+      this.startingIds.delete(inst.id);
+    }
+  }
+
+  async stopInstance(instanceId: string): Promise<string> {
+    this.removeFromWall(instanceId);
+    this.removeFromStandalone(instanceId);
+    try {
+      return await native.daemonStopAsync(instanceId);
+    } catch (e) {
+      hilog.warn(0x0000, TAG, 'daemonStopAsync(%{public}s) err: %{public}s', instanceId, String(e));
+      return String(e);
+    }
+  }
+
+  getStatus(instanceId: string, syncTelemetry: boolean = false): DaemonRuntimeStatus {
+    try {
+      const raw: string = native.daemonGetStatus(instanceId, syncTelemetry);
+      if (raw && raw.length > 2) {
+        const parsed = JSON.parse(raw) as Partial<DaemonRuntimeStatus>;
+        const base: DaemonRuntimeStatus = emptyDaemonStatus(instanceId);
+        return {
+          instanceId: parsed.instanceId ?? base.instanceId,
+          pid: parsed.pid ?? 0,
+          running: Boolean(parsed.running),
+          paused: Boolean(parsed.paused),
+          wmAgentReady: Boolean(parsed.wmAgentReady),
+          frames: parsed.frames ?? 0,
+          fps: parsed.fps ?? 0,
+          width: parsed.width ?? base.width,
+          height: parsed.height ?? base.height,
+          refreshRate: parsed.refreshRate ?? base.refreshRate,
+          guestRotation: parsed.guestRotation ?? 0,
+          gpuMode: parsed.gpuMode ?? base.gpuMode,
+          gpuRenderer: parsed.gpuRenderer ?? '',
+          status: parsed.status ?? base.status,
+          cpuset: parsed.cpuset ?? '',
+          muted: Boolean(parsed.muted),
+          activeProcs: parsed.activeProcs ?? 0,
+          containerRssMb: parsed.containerRssMb ?? 0,
+          hostRssMb: parsed.hostRssMb ?? 0,
+          graphicsMemMb: parsed.graphicsMemMb ?? 0,
+          systemCpu: parsed.systemCpu ?? 0,
+          appCpu: parsed.appCpu ?? 0,
+        };
+      }
+    } catch (_e) {
+    }
+    return emptyDaemonStatus(instanceId);
+  }
+
+  listRunning(): DaemonRuntimeStatus[] {
+    try {
+      const raw: string = native.daemonListRunning();
+      if (raw && raw.startsWith('[')) {
+        const arr = JSON.parse(raw) as DaemonRuntimeStatus[];
+        if (Array.isArray(arr)) {
+          return arr.filter((s: DaemonRuntimeStatus) => s && s.running);
+        }
+      }
+    } catch (_e) {
+    }
+    return [];
+  }
+
+  // ---- Shared reactive display host tracking across EntryAbility / EmulatorWindowAbility ----
+
+  getWallInstanceIds(): string[] {
+    const cur: string[] | undefined = AppStorage.get<string[]>('wallInstanceIds');
+    return cur ? cur.slice() : [];
+  }
+
+  isInWall(instanceId: string): boolean {
+    return this.getWallInstanceIds().indexOf(instanceId) >= 0;
+  }
+
+  addToWall(instanceId: string): void {
+    const cur: string[] = this.getWallInstanceIds();
+    if (cur.indexOf(instanceId) < 0) {
+      cur.push(instanceId);
+      AppStorage.setOrCreate<string[]>('wallInstanceIds', cur);
+    }
+    this.removeFromStandalone(instanceId);
+  }
+
+  removeFromWall(instanceId: string): void {
+    const cur: string[] = this.getWallInstanceIds();
+    const next: string[] = cur.filter((id: string) => id !== instanceId);
+    if (next.length !== cur.length) {
+      AppStorage.setOrCreate<string[]>('wallInstanceIds', next);
+    }
+  }
+
+  getStandaloneInstanceIds(): string[] {
+    const cur: string[] | undefined = AppStorage.get<string[]>('standaloneInstanceIds');
+    return cur ? cur.slice() : [];
+  }
+
+  isInStandalone(instanceId: string): boolean {
+    return this.getStandaloneInstanceIds().indexOf(instanceId) >= 0;
+  }
+
+  addToStandalone(instanceId: string): void {
+    this.removeFromWall(instanceId);
+    const cur: string[] = this.getStandaloneInstanceIds();
+    if (cur.indexOf(instanceId) < 0) {
+      cur.push(instanceId);
+      AppStorage.setOrCreate<string[]>('standaloneInstanceIds', cur);
+    }
+  }
+
+  removeFromStandalone(instanceId: string): void {
+    const cur: string[] = this.getStandaloneInstanceIds();
+    const next: string[] = cur.filter((id: string) => id !== instanceId);
+    if (next.length !== cur.length) {
+      AppStorage.setOrCreate<string[]>('standaloneInstanceIds', next);
+    }
+  }
+}
+
+export const daemonClient: DaemonClientService = new DaemonClientService();

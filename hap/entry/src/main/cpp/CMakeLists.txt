@@ -14,6 +14,7 @@ add_subdirectory(
 add_library(entry SHARED
     napi_init.cpp
     android_runtime.cpp
+    daemon_manager.cpp
     shared_app_pool.cpp
     userspace_exec.cpp
     userspace_exec_tramp.S
@@ -30,6 +31,9 @@ target_link_libraries(entry PUBLIC
     libace_napi.z.so
     libace_ndk.z.so
     libhilog_ndk.z.so
+    libchild_process.so
+    libipc_capi.so
+    libnative_window.so
     z
     dl
 )

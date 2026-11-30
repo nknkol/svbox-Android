@@ -1,9 +1,10 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { KeyboardAvoidMode, promptAction, window } from '@kit.ArkUI';
-import native, { RuntimeStatus } from 'libentry.so';
+import { display, KeyboardAvoidMode, promptAction, window } from '@kit.ArkUI';
+import native from 'libentry.so';
 import { findPresetByKey, InstanceConfig, instanceConfigStore, ResolutionPresetItem } from '../common/AppWindowPrefs';
-import { getDeviceFormFactor, isPcDevice, supportsConcurrentRunning } from '../common/DeviceProfile';
+import { daemonClient } from '../common/DaemonClient';
+import { getDeviceFormFactor, isPcDevice } from '../common/DeviceProfile';
 import {
   applyImmersiveDecor,
   registerSlotWindow,
@@ -20,61 +21,48 @@ const EMU_TOP_BAR_VP: number = 40;
 export default class EmulatorWindowAbility extends UIAbility {
   private localStorage: LocalStorage = new LocalStorage();
   private mainWindow: window.Window | undefined = undefined;
+  private instanceId: string = 'inst_0';
   private initialPresetW: number = 720;
   private initialPresetH: number = 1280;
   private closePromptBusy: boolean = false;
   private allowCloseDirectly: boolean = false;
-
-  private getCurrentInstanceId(): string {
-    const id: string | undefined = this.localStorage.get<string>('emuInstanceId');
-    return id && id.length > 0 ? id : 'inst_0';
-  }
+  private displayChangeListener: ((id: number) => void) | undefined = undefined;
 
   private resolveCloseAction(): string {
     try {
-      const inst: DeviceInstance | undefined = instanceManager.getFreshById(
-        this.context.filesDir,
-        this.getCurrentInstanceId()
-      );
+      const inst: DeviceInstance | undefined = instanceManager.getById(this.context.filesDir, this.instanceId);
       if (inst) {
         return normalizeCloseAction(inst.closeAction);
       }
     } catch (_e) {
     }
-    return 'stop';
+    return 'background';
   }
 
-  private async handleWindowWillClose(win: window.Window): Promise<boolean> {
-    if (this.allowCloseDirectly || !supportsConcurrentRunning()) {
+  private async handleWindowWillClose(_win: window.Window): Promise<boolean> {
+    if (this.allowCloseDirectly) {
       return false;
     }
-    let st: RuntimeStatus | undefined = undefined;
-    try {
-      st = native.getStatus(false);
-    } catch (_e) {
-    }
-    if (!st || !st.running || native.isStopRequestedByCtrl()) {
+    if (!daemonClient.isRunning(this.instanceId)) {
       return false;
     }
 
     const action: string = this.resolveCloseAction();
     if (action === 'background') {
+      // True decoupled close: close & destroy the UI window cleanly while the
+      // headless NativeChildProcess container daemon keeps running in background!
       try {
-        native.setDisplayVisible(0, false);
-        await win.minimize();
+        native.daemonSetDisplayVisible(this.instanceId, 0, false);
       } catch (_e) {
       }
-      return true;
+      this.allowCloseDirectly = true;
+      return false;
     }
     if (action === 'stop') {
       this.allowCloseDirectly = true;
       try {
-        await native.stopContainerAsync();
+        await daemonClient.stopInstance(this.instanceId);
       } catch (_e) {
-        try {
-          native.fastKillContainer();
-        } catch (_e2) {
-        }
       }
       return false;
     }
@@ -86,32 +74,28 @@ export default class EmulatorWindowAbility extends UIAbility {
     this.closePromptBusy = true;
     try {
       const title: string = this.localStorage.get<string>('emuInstanceName') ?? '当前设备';
-      const resp: promptAction.ShowDialogSuccessResponse = await win.getUIContext().getPromptAction().showDialog({
-        title: `关闭「${title}」`,
-        message: '选择关闭窗口后的行为（可在设备设置中修改此设备的默认关闭动作）',
+      const resp: promptAction.ShowDialogSuccessResponse = await _win.getUIContext().getPromptAction().showDialog({
+        title: `关闭「${title}」窗口`,
+        message: '选择关闭窗口后的行为（可在设备设置中修改默认动作）',
         buttons: [
-          { text: '后台挂机', color: '#0A59F7' },
+          { text: '关闭窗口保留运行', color: '#0A59F7' },
           { text: '停止设备', color: '#E84026' },
           { text: '取消', color: '#666666' },
         ],
       });
       if (resp.index === 0) {
+        this.allowCloseDirectly = true;
         try {
-          native.setDisplayVisible(0, false);
-          await win.minimize();
+          native.daemonSetDisplayVisible(this.instanceId, 0, false);
         } catch (_e) {
         }
-        return true;
+        return false;
       }
       if (resp.index === 1) {
         this.allowCloseDirectly = true;
         try {
-          await native.stopContainerAsync();
+          await daemonClient.stopInstance(this.instanceId);
         } catch (_e) {
-          try {
-            native.fastKillContainer();
-          } catch (_e2) {
-          }
         }
         return false;
       }
@@ -129,27 +113,36 @@ export default class EmulatorWindowAbility extends UIAbility {
       ? (params['resolutionKey'] as string) : '';
     const instName: string = params && typeof params['instanceName'] === 'string'
       ? (params['instanceName'] as string) : '';
-    const instId: string = params && typeof params['instanceId'] === 'string'
-      ? (params['instanceId'] as string) : '';
+    const instId: string = params && typeof params['instanceId'] === 'string' && (params['instanceId'] as string).length > 0
+      ? (params['instanceId'] as string) : 'inst_0';
+    this.instanceId = instId;
     if (resKey.length > 0) {
       this.localStorage.setOrCreate<string>('emuResKey', resKey);
     }
     if (instName.length > 0) {
       this.localStorage.setOrCreate<string>('emuInstanceName', instName);
     }
-    if (instId.length > 0) {
-      this.localStorage.setOrCreate<string>('emuInstanceId', instId);
-    }
+    this.localStorage.setOrCreate<string>('emuInstanceId', instId);
     this.localStorage.setOrCreate<string>('sandboxTempDir', this.context.tempDir);
     this.localStorage.setOrCreate<string>('sandboxFilesDir', this.context.filesDir);
+    this.localStorage.setOrCreate<number>('safeTopVp', 0);
+    this.localStorage.setOrCreate<number>('safeBottomVp', 0);
+    this.localStorage.setOrCreate<number>('emuWindowStatus', window.WindowStatusType.UNDEFINED);
+    this.syncHostOrientation();
+    daemonClient.addToStandalone(instId);
   }
 
-  private updateWindowMetrics(win: window.Window): void {
+  private syncHostOrientation(): void {
     try {
-      const ws: window.WindowStatusType = win.getWindowStatus();
-      this.localStorage.setOrCreate<number>('emuWinStatus', ws);
+      const disp: display.Display = display.getDefaultDisplaySync();
+      const isLand: boolean = disp.width >= disp.height;
+      this.localStorage.setOrCreate<boolean>('hostLandscape', isLand);
+      this.localStorage.setOrCreate<number>('hostRotation', disp.rotation);
     } catch (_e) {
     }
+  }
+
+  private updateAvoidArea(win: window.Window): void {
     try {
       const uiCtx = win.getUIContext();
       const sysArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
@@ -164,8 +157,8 @@ export default class EmulatorWindowAbility extends UIAbility {
 
   private isWindowFreeform(): boolean {
     if (isPcDevice()) return true;
-    const ws: number | undefined = this.localStorage.get<number>('emuWinStatus');
-    return ws === window.WindowStatusType.FLOATING || ws === window.WindowStatusType.MAXIMIZE;
+    const st: number = this.localStorage.get<number>('emuWindowStatus') ?? window.WindowStatusType.UNDEFINED;
+    return st === window.WindowStatusType.FLOATING || st === window.WindowStatusType.MAXIMIZE;
   }
 
   private async lockEmulatorAspect(win: window.Window, dispW: number, dispH: number, resizeNow: boolean): Promise<void> {
@@ -178,6 +171,7 @@ export default class EmulatorWindowAbility extends UIAbility {
   onConfigurationUpdate(newConfig: Configuration): void {
     const isDark: boolean = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     updateDecorButtonTheme(this.mainWindow, isDark);
+    this.syncHostOrientation();
   }
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
@@ -192,11 +186,11 @@ export default class EmulatorWindowAbility extends UIAbility {
       if (this.mainWindow) {
         this.mainWindow.showWindow().catch(() => {});
       }
-      native.setDisplayVisible(0, true);
-      native.notifyWindowActive(0, true);
-      hostImeManager.setWindowActive(0, true);
-      if (native.isWmAgentReady()) {
-        native.wmRpcAsync('FOCUS_DISPLAY 0');
+      if (daemonClient.isRunning(this.instanceId)) {
+        native.daemonSetDisplayVisible(this.instanceId, 0, true);
+        native.daemonNotifyWindowActive(this.instanceId, 0, true);
+        hostImeManager.setWindowActive(0, true);
+        native.daemonWmRpcAsync(this.instanceId, 'FOCUS_DISPLAY 0').catch(() => {});
       }
     } catch (_e) {
     }
@@ -204,10 +198,11 @@ export default class EmulatorWindowAbility extends UIAbility {
 
   onForeground(): void {
     try {
-      native.notifyWindowActive(0, true);
-      hostImeManager.setWindowActive(0, true);
-      if (native.isWmAgentReady()) {
-        native.wmRpcAsync('FOCUS_DISPLAY 0');
+      if (daemonClient.isRunning(this.instanceId)) {
+        native.daemonSetDisplayVisible(this.instanceId, 0, true);
+        native.daemonNotifyWindowActive(this.instanceId, 0, true);
+        hostImeManager.setWindowActive(0, true);
+        native.daemonWmRpcAsync(this.instanceId, 'FOCUS_DISPLAY 0').catch(() => {});
       }
     } catch (_e) {
     }
@@ -216,8 +211,10 @@ export default class EmulatorWindowAbility extends UIAbility {
   onBackground(): void {
     try {
       hostImeManager.setWindowActive(0, false);
-      native.notifyWindowActive(0, false);
-      native.setDisplayVisible(0, false);
+      if (daemonClient.isRunning(this.instanceId)) {
+        native.daemonNotifyWindowActive(this.instanceId, 0, false);
+        native.daemonSetDisplayVisible(this.instanceId, 0, false);
+      }
     } catch (_e) {
     }
   }
@@ -229,11 +226,12 @@ export default class EmulatorWindowAbility extends UIAbility {
       registerSlotWindow(0, win);
       hostImeManager.registerWindow(0, win, EMU_TOP_BAR_VP);
 
+      const inst: DeviceInstance | undefined = instanceManager.getById(this.context.filesDir, this.instanceId);
       const cfg: InstanceConfig = instanceConfigStore.get(this.context.filesDir);
-      const reqKey: string = this.localStorage.get<string>('emuResKey') ?? cfg.resolutionKey;
+      const reqKey: string = this.localStorage.get<string>('emuResKey') ?? (inst ? inst.resolutionKey : cfg.resolutionKey);
       const preset: ResolutionPresetItem = findPresetByKey(reqKey);
-      this.initialPresetW = preset.w;
-      this.initialPresetH = preset.h;
+      this.initialPresetW = inst ? inst.width : preset.w;
+      this.initialPresetH = inst ? inst.height : preset.h;
       const isDarkInit: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
       if (!isPcDevice()) {
         win.setWindowLayoutFullScreen(true).catch(() => {});
@@ -247,31 +245,43 @@ export default class EmulatorWindowAbility extends UIAbility {
       win.on('windowSizeChange', (sz: window.Size) => {
         this.localStorage.setOrCreate<number>('winPxW', sz.width);
         this.localStorage.setOrCreate<number>('winPxH', sz.height);
+        this.syncHostOrientation();
       });
       win.on('windowEvent', (ev: window.WindowEventType) => {
+        if (!daemonClient.isRunning(this.instanceId)) return;
         if (ev === window.WindowEventType.WINDOW_ACTIVE) {
-          try {
-            native.notifyWindowActive(0, true);
-          } catch (_e) {
-          }
+          native.daemonNotifyWindowActive(this.instanceId, 0, true);
           hostImeManager.setWindowActive(0, true);
         } else if (ev === window.WindowEventType.WINDOW_INACTIVE) {
-          try {
-            native.notifyWindowActive(0, false);
-          } catch (_e) {
-          }
+          native.daemonNotifyWindowActive(this.instanceId, 0, false);
           hostImeManager.setWindowActive(0, false);
         }
       });
       try {
-        win.on('windowWillClose', (): Promise<boolean> => {
-          return this.handleWindowWillClose(win);
+        this.displayChangeListener = (_id: number) => {
+          this.syncHostOrientation();
+        };
+        display.on('change', this.displayChangeListener);
+      } catch (_e) {
+      }
+      try {
+        const ws: window.WindowStatusType = win.getWindowStatus();
+        this.localStorage.setOrCreate<number>('emuWindowStatus', ws);
+        win.on('windowStatusChange', (st: window.WindowStatusType) => {
+          this.localStorage.setOrCreate<number>('emuWindowStatus', st);
+          if (st === window.WindowStatusType.FLOATING || st === window.WindowStatusType.MAXIMIZE) {
+            this.lockEmulatorAspect(win, this.initialPresetW, this.initialPresetH, false);
+          }
         });
-      } catch (wErr) {
-        hilog.warn(0x0000, TAG, 'windowWillClose registration skipped: %{public}s', String(wErr));
+      } catch (_e) {
+      }
+      try {
+        win.on('windowWillClose', (): Promise<boolean> => this.handleWindowWillClose(win));
+      } catch (e) {
+        hilog.warn(0x0000, TAG, 'windowWillClose registration skipped: %{public}s', String(e));
       }
     } catch (err) {
-      hilog.error(0x0000, TAG, 'windowStage setup error: %{public}s', String(err));
+      hilog.error(0x0000, TAG, 'EmulatorWindowAbility setup error: %{public}s', String(err));
     }
 
     windowStage.loadContent('pages/EmulatorWindowPage', this.localStorage, (err) => {
@@ -287,44 +297,35 @@ export default class EmulatorWindowAbility extends UIAbility {
       const isDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
       const rightAvoid: number = applyImmersiveDecor(this.mainWindow, EMU_TOP_BAR_VP, isDark);
       this.localStorage.setOrCreate<number>('decorRightAvoidVp', rightAvoid);
-      this.updateWindowMetrics(this.mainWindow);
+      this.updateAvoidArea(this.mainWindow);
       try {
         this.mainWindow.on('avoidAreaChange', () => {
-          if (this.mainWindow) this.updateWindowMetrics(this.mainWindow);
+          if (this.mainWindow) this.updateAvoidArea(this.mainWindow);
         });
       } catch (_e) {
       }
-      try {
-        this.mainWindow.on('windowStatusChange', (ws: window.WindowStatusType) => {
-          this.localStorage.setOrCreate<number>('emuWinStatus', ws);
-          if (this.mainWindow) this.updateWindowMetrics(this.mainWindow);
-        });
-      } catch (_e) {
-      }
-      // Re-apply aspect lock with exact UIContext vp2px(40) once content is loaded (freeform only)
-      this.lockEmulatorAspect(this.mainWindow, this.initialPresetW, this.initialPresetH, true);
       const title: string = this.localStorage.get<string>('emuInstanceName') ?? 'Android 14 · 默认设备';
       try {
-        this.mainWindow.setWindowTitle(title);
-        this.context.setMissionLabel(title);
+        this.context.setMissionLabel(title).catch(() => {});
       } catch (_e) {
+      }
+      if (this.isWindowFreeform()) {
+        this.lockEmulatorAspect(this.mainWindow, this.initialPresetW, this.initialPresetH, true);
       }
     });
   }
 
   onDestroy(): void {
-    hilog.info(0x0000, TAG, 'EmulatorWindowAbility onDestroy');
+    hilog.info(0x0000, TAG, 'EmulatorWindowAbility onDestroy inst=%{public}s (daemon lifecycle decoupled)', this.instanceId);
+    if (this.displayChangeListener) {
+      try {
+        display.off('change', this.displayChangeListener);
+      } catch (_e) {
+      }
+      this.displayChangeListener = undefined;
+    }
     hostImeManager.unregisterWindow(0);
     unregisterSlotWindow(0);
-    try {
-      native.setDisplayVisible(0, false);
-      if (supportsConcurrentRunning()) {
-        const st: RuntimeStatus = native.getStatus(false);
-        if (st.running) {
-          native.fastKillContainer();
-        }
-      }
-    } catch (_e) {
-    }
+    daemonClient.removeFromStandalone(this.instanceId);
   }
 }
