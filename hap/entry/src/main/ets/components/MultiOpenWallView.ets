@@ -20,10 +20,41 @@ export struct MultiOpenWallView {
   onStopInstance: (inst: DeviceInstance) => void = (): void => {};
   onChangeWallRes: (resKey: string) => void = (): void => {};
   onChangeWallCols: (cols: number) => void = (): void => {};
+  onFocusChange: (id: string) => void = (): void => {};
 
   @State private focusedId: string = '';
+  @State private showFocusChrome: boolean = false;
   @State private wallW: number = 960;
   @State private wallH: number = 600;
+
+  private setFocused(id: string): void {
+    this.focusedId = id;
+    this.showFocusChrome = false;
+    this.onFocusChange(id);
+  }
+
+  private getFocusedInstance(): DeviceInstance | undefined {
+    if (this.focusedId.length === 0) return undefined;
+    const list: DeviceInstance[] = this.getWallInstances();
+    for (let i: number = 0; i < list.length; i++) {
+      if (list[i].id === this.focusedId) return list[i];
+    }
+    return undefined;
+  }
+
+  private computeFocusedSurfaceSize(): number[] {
+    const preset: ResolutionPresetItem = this.getWallPreset();
+    const aspect: number = preset.w / Math.max(1, preset.h);
+    const availW: number = Math.max(240, this.wallW);
+    const availH: number = Math.max(200, this.wallH);
+    let fitW: number = availW;
+    let fitH: number = fitW / aspect;
+    if (fitH > availH) {
+      fitH = availH;
+      fitW = fitH * aspect;
+    }
+    return [Math.max(160, Math.floor(fitW)), Math.max(120, Math.floor(fitH))];
+  }
 
   private getWallPreset(): ResolutionPresetItem {
     return findPresetByKey(this.wallResolutionKey && this.wallResolutionKey.length > 0 ? this.wallResolutionKey : '960x540');
@@ -159,19 +190,19 @@ export struct MultiOpenWallView {
           this.focusedId === inst.id,
           false,
           () => {
-            this.focusedId = this.focusedId === inst.id ? '' : inst.id;
+            this.setFocused(this.focusedId === inst.id ? '' : inst.id);
           }
         )
         this.tileActionIcon($r('sys.symbol.arrow_up_right'), false, false, () => {
-          if (this.focusedId === inst.id) this.focusedId = '';
+          if (this.focusedId === inst.id) this.setFocused('');
           this.onPopOutStandalone(inst);
         })
         this.tileActionIcon($r('sys.symbol.minus'), false, false, () => {
-          if (this.focusedId === inst.id) this.focusedId = '';
+          if (this.focusedId === inst.id) this.setFocused('');
           this.onHideToBackground(inst);
         })
         this.tileActionIcon($r('sys.symbol.power'), false, true, () => {
-          if (this.focusedId === inst.id) this.focusedId = '';
+          if (this.focusedId === inst.id) this.setFocused('');
           this.onStopInstance(inst);
         })
       }
@@ -223,8 +254,144 @@ export struct MultiOpenWallView {
     .backgroundColor('#0D0F14')
   }
 
+  @Builder
+  private pureCanvasExpandedView(inst: DeviceInstance) {
+    Stack({ alignContent: Alignment.Center }) {
+      // Clicking blank backdrop outside the Android screen toggles the floating menu
+      Column()
+        .width('100%')
+        .height('100%')
+        .backgroundColor('#000000')
+        .onClick(() => {
+          this.showFocusChrome = !this.showFocusChrome;
+        })
+
+      XComponent({
+        id: daemonXComponentId(inst.id, 0),
+        type: XComponentType.SURFACE,
+        libraryname: 'entry'
+      })
+        .focusable(true)
+        .defaultFocus(true)
+        .width(this.computeFocusedSurfaceSize()[0])
+        .height(this.computeFocusedSurfaceSize()[1])
+        .backgroundColor('#000000')
+
+      // Subtle top-center handle pill when chrome is hidden (guarantees access even if canvas fills 100%)
+      if (!this.showFocusChrome) {
+        Column() {
+          Row()
+            .width(44)
+            .height(5)
+            .borderRadius(3)
+            .backgroundColor('#66FFFFFF')
+        }
+        .position({ x: '50%', y: 8 })
+        .markAnchor({ x: '50%', y: 0 })
+        .padding({ left: 16, right: 16, top: 4, bottom: 8 })
+        .onClick(() => {
+          this.showFocusChrome = true;
+        })
+      }
+
+      // Floating Title & Controls Overlay (shown only when user clicks blank area or top handle)
+      if (this.showFocusChrome) {
+        Row({ space: Spacing.SM }) {
+          Button('返回多开墙', { type: ButtonType.Capsule })
+            .height(28)
+            .padding({ left: Spacing.MD, right: Spacing.MD })
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_on_primary'))
+            .backgroundColor($r('sys.color.brand'))
+            .onClick(() => {
+              this.setFocused('');
+            })
+
+          Text(`#${inst.index} ${inst.name}`)
+            .fontSize(FontSize.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#F3F4F6')
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .constraintSize({ maxWidth: 180 })
+
+          if (this.getWallInstances().length > 1) {
+            ForEach(
+              this.getWallInstances(),
+              (other: DeviceInstance) => {
+                Button(`#${other.index}`, { type: ButtonType.Capsule })
+                  .height(24)
+                  .padding({ left: 8, right: 8 })
+                  .fontSize(FontSize.MICRO)
+                  .fontColor(other.id === inst.id ? '#FFFFFF' : '#D1D5DB')
+                  .backgroundColor(other.id === inst.id ? $r('sys.color.brand') : '#33FFFFFF')
+                  .onClick(() => {
+                    this.focusedId = other.id;
+                  })
+              },
+              (other: DeviceInstance): string => `fsw_${other.id}_${other.id === inst.id ? 1 : 0}`
+            )
+          }
+
+          this.tileActionIcon($r('sys.symbol.chevron_left'), false, false, () => {
+            native.daemonSendNavKey(inst.id, 'back', 0);
+          })
+          this.tileActionIcon($r('sys.symbol.house'), false, false, () => {
+            native.daemonSendNavKey(inst.id, 'home', 0);
+          })
+          this.tileActionIcon(
+            (this.getStatusOf(inst.id)?.muted === true) ? $r('sys.symbol.speaker_slash') : $r('sys.symbol.speaker_wave_2'),
+            this.getStatusOf(inst.id)?.muted === true,
+            false,
+            () => {
+              const curMuted: boolean = this.getStatusOf(inst.id)?.muted === true;
+              native.daemonSetMuted(inst.id, !curMuted);
+            }
+          )
+          this.tileActionIcon($r('sys.symbol.arrow_up_right'), false, false, () => {
+            this.setFocused('');
+            this.onPopOutStandalone(inst);
+          })
+          this.tileActionIcon($r('sys.symbol.minus'), false, false, () => {
+            this.setFocused('');
+            this.onHideToBackground(inst);
+          })
+          this.tileActionIcon($r('sys.symbol.power'), false, true, () => {
+            this.setFocused('');
+            this.onStopInstance(inst);
+          })
+          this.tileActionIcon($r('sys.symbol.xmark'), false, false, () => {
+            this.showFocusChrome = false;
+          })
+        }
+        .padding({ left: Spacing.MD, right: Spacing.SM, top: 6, bottom: 6 })
+        .borderRadius(20)
+        .backgroundColor('#E0161920')
+        .border({ width: 0.6, color: '#33FFFFFF' })
+        .position({ x: '50%', y: 14 })
+        .markAnchor({ x: '50%', y: 0 })
+        .alignItems(VerticalAlign.Center)
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor('#000000')
+    .onAreaChange((_oldVal: Area, newVal: Area) => {
+      const w: number = Number(newVal.width);
+      const h: number = Number(newVal.height);
+      if (w > 120 && h > 120) {
+        this.wallW = w;
+        this.wallH = h;
+      }
+    })
+  }
+
   build() {
-    Column({ space: 0 }) {
+    Stack() {
+      if (this.focusedId.length > 0 && this.getFocusedInstance() !== undefined) {
+        this.pureCanvasExpandedView(this.getFocusedInstance()!)
+      } else {
+        Column({ space: 0 }) {
       // Multi-Open Wall Control Bar
       Row({ space: Spacing.SM }) {
         Row({ space: Spacing.XS }) {
@@ -388,8 +555,12 @@ export struct MultiOpenWallView {
         })
       }
     }
+        .width('100%')
+        .height('100%')
+        .backgroundColor($r('sys.color.background_secondary'))
+      }
+    }
     .width('100%')
     .height('100%')
-    .backgroundColor($r('sys.color.background_secondary'))
   }
 }

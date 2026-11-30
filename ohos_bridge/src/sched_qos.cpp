@@ -1237,19 +1237,44 @@ HostCapability ProbeHostCapability(const std::string& filesDir) {
 
     cap.vulkanSupported = CheckVulkanSupportedOnce();
 
-    // Flagship tier unlocks 100% native screen resolution on mobile/tablet/foldable.
-    bool isFlagship = cap.vulkanSupported && cap.memTotalMb >= 11000 &&
-                      (cap.totalCores >= 12 || (cap.bigCores >= 4 && cap.totalCores >= 8));
-    bool isHigh = cap.vulkanSupported && cap.memTotalMb >= 10000 && cap.totalCores >= 8;
-    bool isStandard = cap.memTotalMb >= 7000 && cap.totalCores >= 6;
+    // Multi-dimensional host performance estimation (cached):
+    // Combine single-thread CPU throughput micro-benchmark, big-core capacity,
+    // real hardware Vulkan acceleration, and physical + available RAM rather than
+    // relying on raw core count alone.
+    static std::atomic<double> sCachedSingleCoreScore{0.0};
+    double singleScore = sCachedSingleCoreScore.load(std::memory_order_acquire);
+    if (singleScore <= 0.0) {
+        int probeCpu = (!topo.bigCores.empty()) ? topo.bigCores.front() : 0;
+        singleScore = MeasureCoreThroughput(probeCpu);
+        sCachedSingleCoreScore.store(singleScore, std::memory_order_release);
+    }
 
-    if (isFlagship) {
+    int score = 0;
+    if (cap.vulkanSupported) score += 30;
+    if (cap.memTotalMb >= 15360) score += 30;
+    else if (cap.memTotalMb >= 11000) score += 22;
+    else if (cap.memTotalMb >= 7500) score += 14;
+    else score += 6;
+    if (cap.memAvailableMb >= 4096) score += 10;
+    else if (cap.memAvailableMb >= 2048) score += 6;
+    // Throughput score: fast modern big core (~250k xorshift iters in <0.45ms => >2200 ops/sec)
+    if (singleScore >= 2000.0) score += 20;
+    else if (singleScore >= 1200.0) score += 14;
+    else if (singleScore >= 700.0) score += 8;
+    else score += 4;
+    // Big/medium compute cores contribution (capped so high core count alone never dominates)
+    uint32_t perfCores = cap.bigCores + cap.mediumCores;
+    if (perfCores >= 6) score += 10;
+    else if (perfCores >= 4) score += 7;
+    else if (perfCores >= 2) score += 4;
+
+    if (score >= 80 && cap.vulkanSupported && cap.memTotalMb >= 11000) {
         cap.perfTier = "flagship";
         cap.allowNativeResolution = true;
-    } else if (isHigh) {
+    } else if (score >= 62 && cap.vulkanSupported) {
         cap.perfTier = "high";
         cap.allowNativeResolution = false;
-    } else if (isStandard) {
+    } else if (score >= 42) {
         cap.perfTier = "standard";
         cap.allowNativeResolution = false;
     } else {

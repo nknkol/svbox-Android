@@ -1,4 +1,4 @@
-import { common } from '@kit.AbilityKit';
+import { common, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { window } from '@kit.ArkUI';
 import native, { DisplayStats, RuntimeStatus } from 'libentry.so';
@@ -75,7 +75,7 @@ struct AppWindowPage {
 
   @State private winMode: string = 'adaptive';
   @State private presetKey: string = '720x1280';
-  @State private curHz: number = 60;
+  @State private curHz: number = 120;
   @State private dispW: number = 720;
   @State private dispH: number = 1080;
   @State private stageVpW: number = 0;
@@ -84,10 +84,10 @@ struct AppWindowPage {
   @State private stageReady: boolean = false;
   @State private ready: boolean = false;
   @State private launchError: boolean = false;
-  @State private bannerText: string = '正在初始化 Android 14 应用窗口...';
+  @State private bannerText: string = '';
   @State private iconUri: string = '';
-  @State private topBarHex: string = '#161920';
-  @State private isDarkBar: boolean = true;
+  @State private topBarHex: string = isPcDevice() ? '#161920' : '#FFFFFF';
+  @State private isDarkBar: boolean = isPcDevice();
   @State private keymapProfile: KeymapProfile = { pkg: '', enabled: false, showHints: true, items: [] };
   @State private showKeymapEditor: boolean = false;
   @State private showMacroPanel: boolean = false;
@@ -160,7 +160,7 @@ struct AppWindowPage {
 
   private loadPrefs(): void {
     this.curAppMeta = this.lookupAppMeta();
-    const globalHz: number = AppStorage.get<number>('refreshRate') ?? 60;
+    const globalHz: number = AppStorage.get<number>('refreshRate') ?? 120;
     const pref: AppWindowPref = appWindowPrefs.getPref(
       this.sandboxFilesDir, this.androidPkg, this.curAppMeta, globalHz
     );
@@ -235,10 +235,10 @@ struct AppWindowPage {
     this.loadPrefs();
     this.bindSlotHelpers();
 
-    // Direct cold-launch from HarmonyOS desktop shortcut or offline Fusion app click:
-    // auto-start the Fusion Mode headless daemon silently without opening the Android desktop!
+    // Direct cold-launch from HarmonyOS desktop shortcut:
+    // silently start the Fusion daemon while showing a clean native-style app splash screen.
     if (!daemonClient.isRunning(this.instanceId)) {
-      this.bannerText = `正在后台启动融合模式并打开「${this.androidLabel}」...`;
+      this.bannerText = '';
       const tempDir: string = this.sandboxTempDir.length > 0
         ? this.sandboxTempDir
         : '/data/storage/el2/base/haps/entry/temp';
@@ -310,6 +310,27 @@ struct AppWindowPage {
     }
   }
 
+  private openCrossAppInNewWindow(pkg: string, comp: string, label: string, moveTaskId: number): void {
+    try {
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const want: Want = {
+        bundleName: 'org.svbox.android',
+        abilityName: 'AppWindowAbility',
+        parameters: {
+          'instanceId': this.instanceId,
+          'androidPkg': pkg,
+          'androidComp': comp,
+          'androidLabel': label.length > 0 ? label : pkg,
+          'moveTaskId': String(moveTaskId),
+        },
+      };
+      ctx.startAbility(want).catch((err: Error) => {
+        hilog.warn(0x0000, TAG, 'openCrossAppInNewWindow(%{public}s) failed: %{public}s', pkg, String(err));
+      });
+    } catch (_e) {
+    }
+  }
+
   private tickStatus(): void {
     try {
       const st: DaemonRuntimeStatus = daemonClient.getStatus(this.instanceId, false);
@@ -327,13 +348,22 @@ struct AppWindowPage {
           this.refreshIconUri();
           this.createAndLaunchDisplay();
         } else {
-          this.bannerText = st.running
-            ? `正在启动「${this.androidLabel}」...`
-            : `正在后台启动融合模式并打开「${this.androidLabel}」...`;
+          this.bannerText = '';
         }
         return;
       }
-      pollSharedWmEvents();
+      if (this.displaySlot >= 1) {
+        try {
+          const dStats: DisplayStats = native.getDisplayStats(this.displaySlot);
+          if (dStats && dStats.topBarColor !== 0) {
+            this.applySampledTopColor(dStats.topBarColor);
+          }
+        } catch (_ds) {
+        }
+      }
+      pollSharedWmEvents(this.instanceId, (pkg: string, comp: string, label: string, taskId: number): void => {
+        this.openCrossAppInNewWindow(pkg, comp, label, taskId);
+      });
     } catch (_e) {
     }
   }
@@ -352,6 +382,7 @@ struct AppWindowPage {
   }
 
   private applyWindowAspectPolicy(needUpdateRect: boolean): void {
+    if (!isPcDevice()) return;
     const win: window.Window | undefined = getSlotWindow(this.displaySlot);
     if (!win) return;
     if (this.winMode === 'adaptive') {
@@ -788,7 +819,9 @@ struct AppWindowPage {
 
   build() {
     Column() {
-      // Single Immersive System-Integrated Title Bar (38vp, dynamically tinted & responsive overflow into ⋮)
+      // PC keeps an immersive 38vp desktop titlebar; Mobile/Tablet has NO custom titlebar
+      // so the Fusion app window looks and behaves identically to a native HarmonyOS app.
+      if (isPcDevice()) {
       Row({ space: 6 }) {
         // Back button (native HarmonyOS SymbolGlyph)
         Button({ type: ButtonType.Normal }) {
@@ -971,6 +1004,13 @@ struct AppWindowPage {
           this.barVpW = w;
         }
       })
+      } else if (this.safeTopVp > 0) {
+        Row()
+          .width('100%')
+          .height(this.safeTopVp)
+          .backgroundColor(this.topBarHex)
+          .animation({ duration: 220, curve: Curve.EaseOut })
+      }
 
       // Zero-copy Vulkan surface viewport for this Android VirtualDisplay (cross-process via OHIPC)
       Stack({ alignContent: Alignment.Center }) {
@@ -1020,36 +1060,48 @@ struct AppWindowPage {
           })
         }
 
-        if (!this.ready || this.bannerText.length > 0) {
-          Column({ space: 12 }) {
+        if (!this.ready || this.launchError) {
+          Column({ space: 16 }) {
+            if (this.iconUri.length > 0) {
+              Image(this.iconUri)
+                .width(72)
+                .height(72)
+                .borderRadius(18)
+                .objectFit(ImageFit.Contain)
+            } else {
+              SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+                .fontSize(48)
+                .fontColor([$r('sys.color.brand')])
+            }
+            Text(this.androidLabel.length > 0 ? this.androidLabel : this.androidPkg)
+              .fontSize(16)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_primary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
             if (!this.launchError) {
               LoadingProgress()
-                .width(34)
-                .height(34)
-                .color('#38BDF8')
+                .width(26)
+                .height(26)
+                .color($r('sys.color.brand'))
             } else {
-              SymbolGlyph($r('sys.symbol.exclamationmark_triangle_fill'))
-                .fontSize(30)
-                .fontColor(['#F59E0B'])
-            }
-            Text(this.bannerText.length > 0 ? this.bannerText : '正在渲染...')
-              .fontSize(13)
-              .fontColor('#E5E7EB')
-              .textAlign(TextAlign.Center)
-              .constraintSize({ maxWidth: 280 })
-            if (this.launchError) {
+              Text(this.bannerText.length > 0 ? this.bannerText : '应用启动失败')
+                .fontSize(13)
+                .fontColor($r('sys.color.font_secondary'))
+                .textAlign(TextAlign.Center)
+                .constraintSize({ maxWidth: 280 })
               Row({ space: 10 }) {
                 Button('重试', { type: ButtonType.Capsule })
-                  .height(30)
-                  .fontSize(12)
-                  .fontColor('#FFFFFF')
-                  .backgroundColor('#0A59F7')
+                  .height(32)
+                  .fontSize(13)
+                  .fontColor($r('sys.color.font_on_primary'))
+                  .backgroundColor($r('sys.color.brand'))
                   .onClick(() => { this.retryLaunch(); })
-                Button('关闭窗口', { type: ButtonType.Capsule })
-                  .height(30)
-                  .fontSize(12)
-                  .fontColor('#E5E7EB')
-                  .backgroundColor('#374151')
+                Button('关闭', { type: ButtonType.Capsule })
+                  .height(32)
+                  .fontSize(13)
+                  .fontColor($r('sys.color.font_primary'))
+                  .backgroundColor($r('sys.color.comp_background_tertiary'))
                   .onClick(() => {
                     const ctx: common.UIAbilityContext =
                       this.getUIContext().getHostContext() as common.UIAbilityContext;
@@ -1058,9 +1110,11 @@ struct AppWindowPage {
               }
             }
           }
-          .padding(20)
-          .backgroundColor('#CC11141B')
-          .borderRadius(12)
+          .width('100%')
+          .height('100%')
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+          .backgroundColor($r('sys.color.background_primary'))
         }
       }
       .width('100%')

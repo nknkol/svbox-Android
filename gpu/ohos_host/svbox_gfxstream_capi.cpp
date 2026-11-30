@@ -147,6 +147,7 @@ struct SecondaryDisplaySlot {
     std::chrono::steady_clock::time_point fpsWindowStart;
     std::chrono::steady_clock::time_point lastColorSample;
     int32_t fpsFrames = 0;
+    std::shared_future<void> prevWaitable;
 };
 
 struct PresentPacket {
@@ -634,6 +635,10 @@ void ServerLoop() {
 
 void DetachSecondarySlotLocked(SecondaryDisplaySlot& slot) {
     slot.attachedAtomic.store(false, std::memory_order_release);
+    if (slot.prevWaitable.valid()) {
+        slot.prevWaitable.wait();
+        slot.prevWaitable = {};
+    }
     if (slot.displayVk) {
         slot.displayVk->drainQueues();
         slot.displayVk->unbindFromSurface();
@@ -1169,6 +1174,13 @@ int svbox_gfx_present_cb(int32_t displaySlot, uint32_t cbHandle, int32_t width, 
         sec.bufH = sec.fbH;
     }
 
+    // Pipelined async presentation: wait for previous frame (N-1) before submitting frame N
+    // so frame N returns immediately to guest without stalling VirtualDisplay for a full GPU roundtrip.
+    if (sec.prevWaitable.valid()) {
+        sec.prevWaitable.wait();
+        sec.prevWaitable = {};
+    }
+
     for (int retry = 0; retry < 2; ++retry) {
         auto imageInfo = fb->borrowColorBufferForDisplay(cbHandle);
         if (!imageInfo) {
@@ -1177,20 +1189,20 @@ int svbox_gfx_present_cb(int32_t displaySlot, uint32_t cbHandle, int32_t width, 
             }
             return -4;
         }
+        auto t0 = std::chrono::steady_clock::now();
         auto result = sec.displayVk->post(imageInfo.get());
         if (result.success) {
-            if (result.postCompletedWaitable.valid()) {
-                result.postCompletedWaitable.wait();
-            }
+            sec.prevWaitable = std::move(result.postCompletedWaitable);
             if (total == 1 || total == 10 || (total % 300 == 0)) {
-                GFX_LOGI("slot %d: presented frame #%llu (cb=0x%x, %dx%d)",
-                         displaySlot, static_cast<unsigned long long>(total), cbHandle, sec.fbW, sec.fbH);
+                auto postUs = std::chrono::duration_cast<std::chrono::microseconds>(
+                                  std::chrono::steady_clock::now() - t0).count();
+                GFX_LOGI("slot %d: presented frame #%llu (cb=0x%x, %dx%d, post=%lldus)",
+                         displaySlot, static_cast<unsigned long long>(total), cbHandle, sec.fbW, sec.fbH,
+                         static_cast<long long>(postUs));
             }
-            // Periodic 1-scanline top-edge color sample for immersive titlebar tinting
-            auto colorMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               now - sec.lastColorSample).count();
-            if (sec.fbW >= 32 && sec.fbH >= 16 &&
-                (total == 2 || total == 10 || total == 25 || colorMs >= 450)) {
+            // Initial top-edge color sample only (frames 2 and 12) to avoid periodic GPU->CPU
+            // pipeline stalls every 450ms during touch/mouse interaction.
+            if (sec.fbW >= 32 && sec.fbH >= 16 && (total == 2 || total == 12)) {
                 sec.lastColorSample = now;
                 const uint32_t rowBytes = static_cast<uint32_t>(sec.fbW) * 4u;
                 std::vector<uint8_t> row(rowBytes, 0);

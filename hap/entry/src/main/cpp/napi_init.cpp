@@ -145,7 +145,7 @@ void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
             std::lock_guard<std::mutex> lk(g_xcMu);
             g_xcByKey[key] = component;
             auto hit = g_hzByKey.find(key);
-            int32_t hz = (hit != g_hzByKey.end()) ? hit->second : 60;
+            int32_t hz = (hit != g_hzByKey.end()) ? hit->second : 120;
             ApplyExpectedFrameRateLocked(component, hz);
         }
         svbox_daemon::DaemonManager::Instance().OnXComponentSurfaceCreated(
@@ -213,6 +213,16 @@ void OnSurfaceDestroyedCB(OH_NativeXComponent* component, void* window) {
     AndroidRuntime::Instance().OnDisplaySurfaceDestroyed(slot, static_cast<OHNativeWindow*>(window));
 }
 
+int MapOhosTouchType(OH_NativeXComponent_TouchEventType t) {
+    switch (t) {
+        case OH_NATIVEXCOMPONENT_DOWN: return 0;
+        case OH_NATIVEXCOMPONENT_MOVE: return 1;
+        case OH_NATIVEXCOMPONENT_UP: return 2;
+        case OH_NATIVEXCOMPONENT_CANCEL: return 3;
+        default: return -1;
+    }
+}
+
 void DispatchTouchEventCB(OH_NativeXComponent* component, void* window) {
     std::string instId;
     int32_t slot = 0;
@@ -227,25 +237,56 @@ void DispatchTouchEventCB(OH_NativeXComponent* component, void* window) {
         srcType == OH_NATIVEXCOMPONENT_SOURCE_TYPE_MOUSE) {
         return;
     }
-    OH_NativeXComponent_TouchPointToolType toolType = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
-    if (OH_NativeXComponent_GetTouchPointToolType(component, 0, &toolType) ==
-            OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
-        toolType == OH_NATIVEXCOMPONENT_TOOL_TYPE_MOUSE) {
-        return;
+
+    svbox_daemon::DaemonManager::TouchPoint dPts[10];
+    InputBridge::TouchPointInput lPts[10];
+    int32_t outCnt = 0;
+    const uint32_t nPts = std::min<uint32_t>(ev.numPoints, OH_MAX_TOUCH_POINTS_NUMBER);
+
+    for (uint32_t i = 0; i < nPts && outCnt < 10; ++i) {
+        OH_NativeXComponent_TouchPointToolType toolType = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
+        if (OH_NativeXComponent_GetTouchPointToolType(component, i, &toolType) ==
+                OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
+            toolType == OH_NATIVEXCOMPONENT_TOOL_TYPE_MOUSE) {
+            continue;
+        }
+        const auto& tp = ev.touchPoints[i];
+        int act = MapOhosTouchType(tp.type);
+        if (act < 0) {
+            act = MapOhosTouchType(ev.type);
+        }
+        if (act < 0) continue;
+        // HarmonyOS marks non-changing fingers in multi-touch DOWN/UP frames as MOVE;
+        // ensure the primary event pointer uses ev.type if tp.id matches ev.id.
+        if (tp.id == ev.id) {
+            int evAct = MapOhosTouchType(ev.type);
+            if (evAct >= 0) act = evAct;
+        }
+        dPts[outCnt] = { tp.id, act, tp.x, tp.y };
+        lPts[outCnt] = { tp.id, act, tp.x, tp.y };
+        outCnt++;
     }
-    int action = 1;
-    switch (ev.type) {
-        case OH_NATIVEXCOMPONENT_DOWN: action = 0; break;
-        case OH_NATIVEXCOMPONENT_MOVE: action = 1; break;
-        case OH_NATIVEXCOMPONENT_UP: action = 2; break;
-        case OH_NATIVEXCOMPONENT_CANCEL: action = 3; break;
-        default: return;
+
+    if (outCnt == 0) {
+        OH_NativeXComponent_TouchPointToolType toolType = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
+        if (OH_NativeXComponent_GetTouchPointToolType(component, 0, &toolType) ==
+                OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
+            toolType == OH_NATIVEXCOMPONENT_TOOL_TYPE_MOUSE) {
+            return;
+        }
+        int act = MapOhosTouchType(ev.type);
+        if (act < 0) return;
+        dPts[0] = { ev.id, act, ev.x, ev.y };
+        lPts[0] = { ev.id, act, ev.x, ev.y };
+        outCnt = 1;
     }
+
+    const int64_t tsNs = ev.timeStamp;
     if (isDaemonTarget) {
-        svbox_daemon::DaemonManager::Instance().SendTouch(instId, slot, ev.id, action, ev.x, ev.y);
+        svbox_daemon::DaemonManager::Instance().SendTouchFrame(instId, slot, dPts, outCnt, tsNs);
         return;
     }
-    InputBridge::Instance().InjectTouchForDisplay(slot, ev.id, action, ev.x, ev.y);
+    InputBridge::Instance().InjectTouchFrameForDisplay(slot, lPts, outCnt, tsNs);
 }
 
 void DispatchMouseEventCB(OH_NativeXComponent* component, void* window) {

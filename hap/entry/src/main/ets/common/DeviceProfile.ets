@@ -211,11 +211,8 @@ export function getHostCapability(filesDir: string): HostCapabilityInfo {
   }
 }
 
-export function formatPerfTierLabel(tier: string): string {
-  if (tier === 'flagship') return '旗舰性能';
-  if (tier === 'high') return '高性能';
-  if (tier === 'entry') return '基础性能';
-  return '标准性能';
+export function formatPerfTierLabel(_tier: string): string {
+  return '本机预估性能';
 }
 
 /**

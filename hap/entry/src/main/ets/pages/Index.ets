@@ -928,8 +928,8 @@ struct Index {
         } else if (kind === 'NOTIFICATION_REMOVED') {
           notificationBridge.onAndroidNotificationRemoved(String(ev['key'] ?? ''));
         } else if (kind === 'CROSS_APP_LAUNCH') {
-          const pkg: string = String(ev['pkg'] ?? '');
-          const comp: string = String(ev['comp'] ?? '');
+          const pkg: string = String(ev['packageName'] ?? ev['pkg'] ?? '');
+          const comp: string = String(ev['component'] ?? ev['comp'] ?? '');
           const label: string = String(ev['label'] ?? pkg);
           const tid: number = Number(ev['taskId'] ?? -1);
           if (pkg.length > 0) {
@@ -945,13 +945,21 @@ struct Index {
     pollSharedWmEvents();
   }
 
+  private sleepMs(ms: number): Promise<void> {
+    return new Promise<void>((resolve: () => void): void => {
+      setTimeout((): void => { resolve(); }, ms);
+    });
+  }
+
   private async openAndroidAppWindow(pkg: string, comp: string, label: string, moveTaskId: number): Promise<void> {
     try {
-      // Fusion Mode ('融合模式'): clicking any cached app auto-boots the bound Fusion daemon silently.
+      // Fusion Mode ('融合模式'): if cold-starting, boot the Fusion daemon FIRST while staying
+      // on the Apps page, then open the native-like AppWindowAbility once ready (no streaming wait screen!).
       const fusionId: string = this.globalSettings.fusionDeviceId;
       const fusionTarget: DeviceInstance | undefined =
         (fusionId.length > 0 ? this.getInstanceById(fusionId) : undefined) ??
         this.getInstanceById(this.activeInstanceId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
+      const targetId: string = fusionTarget ? fusionTarget.id : 'inst_0';
       if (fusionTarget && !daemonClient.isRunning(fusionTarget.id)) {
         if (!this.isInstanceFirmwareReady(fusionTarget)) {
           this.openFirmwareSheet(fusionTarget.baseImageId, fusionTarget.name);
@@ -967,7 +975,8 @@ struct Index {
           const ctxPerm: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
           notificationBridge.ensurePermission(ctxPerm);
         }
-        this.statusText = `正在后台启动融合模式「${fusionTarget.name}」...`;
+        this.statusText = `正在准备启动「${label.length > 0 ? label : pkg}」...`;
+        this.showToast(`正在准备启动「${label.length > 0 ? label : pkg}」，完成后自动打开`);
         await daemonClient.startForInstance(
           fusionTarget,
           this.getSandboxTempDir(),
@@ -977,12 +986,26 @@ struct Index {
         );
         this.refreshRunningInstances();
       }
+      // Wait for Fusion daemon's wmAgentReady BEFORE opening AppWindowAbility
+      if (daemonClient.isRunning(targetId) && !daemonClient.getStatus(targetId, false).wmAgentReady) {
+        this.statusText = `正在准备启动「${label.length > 0 ? label : pkg}」...`;
+        for (let step: number = 0; step < 140; step++) {
+          if (!daemonClient.isRunning(targetId)) {
+            this.showToast('设备已停止，取消打开应用');
+            return;
+          }
+          if (daemonClient.getStatus(targetId, false).wmAgentReady) {
+            break;
+          }
+          await this.sleepMs(250);
+        }
+      }
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
         bundleName: 'org.svbox.android',
         abilityName: 'AppWindowAbility',
         parameters: {
-          'instanceId': fusionTarget ? fusionTarget.id : 'inst_0',
+          'instanceId': targetId,
           'androidPkg': pkg,
           'androidComp': comp,
           'androidLabel': label.length > 0 ? label : pkg,
@@ -1056,9 +1079,14 @@ struct Index {
         this.showToast(`启动失败：${String(e)}`);
       });
     } else {
+      const wallPreset: ResolutionPresetItem = findPresetByKey(this.globalSettings.wallResolutionKey || '960x540');
+      try {
+        native.daemonRunGuestCmdAsync(inst.id, `wm size ${wallPreset.w}x${wallPreset.h}`, '').catch(() => {});
+      } catch (_w) {
+      }
       daemonClient.addToWall(inst.id);
       this.switchNavAnimated('wall');
-      this.showToast(`已将「${inst.name}」载入多开墙`);
+      this.showToast(`已将「${inst.name}」载入多开墙 (${wallPreset.w}×${wallPreset.h})`);
     }
   }
 
@@ -1531,6 +1559,59 @@ struct Index {
     if (pref.mode === 'adaptive') return '支持·自由';
     if (pref.mode === 'fixed_landscape') return '兼容·横';
     return '兼容·竖';
+  }
+
+  private getAppPref(app: AndroidAppItem): AppWindowPref {
+    return appWindowPrefs.getPref(this.getSandboxFilesDir(), app.packageName, app, this.refreshRate);
+  }
+
+  private setAppWindowMode(app: AndroidAppItem, nextMode: string): void {
+    const dir: string = this.getSandboxFilesDir();
+    const cur: AppWindowPref = this.getAppPref(app);
+    const nextPreset: string = nextMode === 'fixed_landscape' ? '1280x720' : '720x1280';
+    const nextW: number = nextMode === 'fixed_landscape' ? 1480 : 860;
+    const nextH: number = nextMode === 'fixed_landscape' ? 940 : 1380;
+    appWindowPrefs.savePref(dir, app.packageName, {
+      mode: nextMode,
+      presetKey: nextPreset,
+      refreshRate: cur.refreshRate,
+      winW: nextW,
+      winH: nextH,
+    });
+    this.prefEpoch += 1;
+    this.showToast(`「${app.label}」窗口模式已切换`);
+  }
+
+  private setAppRefreshRate(app: AndroidAppItem, hz: number): void {
+    const dir: string = this.getSandboxFilesDir();
+    const cur: AppWindowPref = this.getAppPref(app);
+    appWindowPrefs.savePref(dir, app.packageName, {
+      mode: cur.mode,
+      presetKey: cur.presetKey,
+      refreshRate: hz,
+      winW: cur.winW,
+      winH: cur.winH,
+    });
+    this.prefEpoch += 1;
+    this.showToast(`「${app.label}」刷新率已设为 ${hz}Hz`);
+  }
+
+  @Builder
+  private appCardSettingsMenuBuilder(app: AndroidAppItem) {
+    Menu() {
+      MenuItem({ content: this.getAppPref(app).mode === 'adaptive' ? '✓ 自由适配尺寸' : '自由适配尺寸' })
+        .onClick(() => { this.setAppWindowMode(app, 'adaptive'); })
+      MenuItem({ content: this.getAppPref(app).mode === 'fixed_portrait' ? '✓ 兼容竖屏 (9:16)' : '兼容竖屏 (9:16)' })
+        .onClick(() => { this.setAppWindowMode(app, 'fixed_portrait'); })
+      MenuItem({ content: this.getAppPref(app).mode === 'fixed_landscape' ? '✓ 兼容横屏 (16:9)' : '兼容横屏 (16:9)' })
+        .onClick(() => { this.setAppWindowMode(app, 'fixed_landscape'); })
+      MenuItem({ content: this.getAppPref(app).refreshRate === 120 ? '✓ 120Hz 高刷（低延迟）' : '120Hz 高刷（低延迟）' })
+        .onClick(() => { this.setAppRefreshRate(app, 120); })
+      MenuItem({ content: this.getAppPref(app).refreshRate === 90 ? '✓ 90Hz 均衡' : '90Hz 均衡' })
+        .onClick(() => { this.setAppRefreshRate(app, 90); })
+      MenuItem({ content: this.getAppPref(app).refreshRate === 60 ? '✓ 60Hz 省电' : '60Hz 省电' })
+        .onClick(() => { this.setAppRefreshRate(app, 60); })
+    }
   }
 
   private cycleAppWindowPref(app: AndroidAppItem): void {
@@ -3360,7 +3441,7 @@ struct Index {
                     .borderRadius(Radius.MD)
                     .backgroundColor($r('sys.color.background_secondary'))
                     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-                    .onClick(() => { this.cycleAppWindowPref(app); })
+                    .bindMenu(this.appCardSettingsMenuBuilder(app))
 
                     Button({ type: ButtonType.Normal }) {
                       Row({ space: Spacing.XS }) {
@@ -3944,15 +4025,22 @@ struct Index {
                     this.batchStartMultiOpenWall();
                   },
                   onPopOutStandalone: (inst: DeviceInstance) => {
+                    this.workbenchFullscreen = false;
                     daemonClient.removeFromWall(inst.id);
+                    try {
+                      native.daemonRunGuestCmdAsync(inst.id, 'wm size reset', '').catch(() => {});
+                    } catch (_w) {
+                    }
                     this.openEmulatorWindow(inst);
                   },
                   onHideToBackground: (inst: DeviceInstance) => {
+                    this.workbenchFullscreen = false;
                     daemonClient.removeFromWall(inst.id);
                     native.daemonSetDisplayVisible(inst.id, 0, false);
                     this.showToast(`「${inst.name}」已转入后台继续运行`);
                   },
                   onStopInstance: (inst: DeviceInstance) => {
+                    this.workbenchFullscreen = false;
                     this.stopInstanceById(inst);
                   },
                   onChangeWallRes: (rk: string) => {
@@ -3960,13 +4048,26 @@ struct Index {
                     next.wallResolutionKey = rk;
                     instanceManager.saveGlobalSettings(this.getSandboxFilesDir(), next);
                     this.globalSettings = next;
-                    this.showToast(`多开墙统一分辨率已设为 ${rk}`);
+                    const wp: ResolutionPresetItem = findPresetByKey(rk);
+                    for (let i: number = 0; i < this.wallInstanceIds.length; i++) {
+                      const wid: string = this.wallInstanceIds[i];
+                      if (daemonClient.isRunning(wid)) {
+                        try {
+                          native.daemonRunGuestCmdAsync(wid, `wm size ${wp.w}x${wp.h}`, '').catch(() => {});
+                        } catch (_w) {
+                        }
+                      }
+                    }
+                    this.showToast(`多开墙统一分辨率已设为 ${wp.w}×${wp.h}`);
                   },
                   onChangeWallCols: (cols: number) => {
                     const next: GlobalSettings = instanceManager.getGlobalSettings(this.getSandboxFilesDir());
                     next.wallColumns = cols;
                     instanceManager.saveGlobalSettings(this.getSandboxFilesDir(), next);
                     this.globalSettings = next;
+                  },
+                  onFocusChange: (id: string) => {
+                    this.workbenchFullscreen = id.length > 0;
                   },
                 })
               }

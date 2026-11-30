@@ -106,6 +106,8 @@ public class SvboxWmAgent {
     private final CopyOnWriteArrayList<Integer> eventFds = new CopyOnWriteArrayList<Integer>();
     private final Set<Integer> notifiedTasks = Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
     private final Map<Integer, Long> taskFirstSeenMs = new ConcurrentHashMap<Integer, Long>();
+    private final Map<String, Long> sameTaskRerouteMs = new ConcurrentHashMap<String, Long>();
+    private final Map<String, Boolean> launchablePkgCache = new ConcurrentHashMap<String, Boolean>();
 
     public SvboxWmAgent(String ctrlSockPath, String presentSockPath, String iconsDir) {
         this.ctrlSockPath = ctrlSockPath;
@@ -326,23 +328,39 @@ public class SvboxWmAgent {
         if (slot == null || slot.boundPkg == null || slot.boundPkg.isEmpty()) return;
         if (pkg.equals(slot.boundPkg)) return;
 
-        // Guard against embedded activities (e.g. billing sheet, OAuth, Custom Tabs) running
-        // inside the host app's own root task: never rip the host's own task out of its window!
+        // Distinguish embedded in-app sheets (OAuth, billing, chooser, custom tab) from a real
+        // second app woken inside the caller's root task without FLAG_ACTIVITY_NEW_TASK.
+        boolean inCallerRootTask = false;
         if (rootTask != null) {
             String basePkg = getComponentPackage(getFieldObj(rootTask, "baseActivity"));
             String origPkg = getComponentPackage(getFieldObj(rootTask, "origActivity"));
             if (slot.boundPkg.equals(basePkg) || slot.boundPkg.equals(origPkg)) {
-                return;
+                if (!shouldPopOutSameTaskApp(pkg, comp)) {
+                    return;
+                }
+                inCallerRootTask = true;
             }
             int numAct = getIntField(rootTask, "numActivities", 1);
             if (numAct <= 0) return;
         }
 
-        if (!notifiedTasks.add(taskId)) return;
+        int emitTaskId = taskId;
+        if (inCallerRootTask) {
+            long nowMs = System.currentTimeMillis();
+            String rk = slot.slot + "->" + pkg;
+            Long prev = sameTaskRerouteMs.get(rk);
+            if (prev != null && (nowMs - prev.longValue()) < 2000L) {
+                return;
+            }
+            sameTaskRerouteMs.put(rk, Long.valueOf(nowMs));
+            emitTaskId = -1; // Launch target app cleanly in its own new Fusion window
+        } else {
+            if (!notifiedTasks.add(taskId)) return;
+        }
 
         String label = resolveAppLabel(pkg);
         String ev = "{\"event\":\"CROSS_APP_LAUNCH\""
-                + ",\"taskId\":" + taskId
+                + ",\"taskId\":" + emitTaskId
                 + ",\"fromSlot\":" + slot.slot
                 + ",\"fromPkg\":" + jsonStr(slot.boundPkg)
                 + ",\"packageName\":" + jsonStr(pkg)
@@ -351,6 +369,33 @@ public class SvboxWmAgent {
                 + "}";
         log("Emit " + ev);
         broadcastEvent(ev);
+    }
+
+    private boolean shouldPopOutSameTaskApp(String pkg, String comp) {
+        if (pkg == null || pkg.isEmpty() || EXEMPT_CROSS_APP_PKGS.contains(pkg)) {
+            return false;
+        }
+        String c = comp != null ? comp.toLowerCase() : "";
+        if (c.contains("oauth") || c.contains("auth") || c.contains("login") ||
+            c.contains("pay") || c.contains("billing") || c.contains("checkout") ||
+            c.contains("chooser") || c.contains("resolver") || c.contains("permission") ||
+            c.contains("customtab") || c.contains("share") || c.contains("picker") ||
+            c.contains("dialog")) {
+            return false;
+        }
+        Boolean cached = launchablePkgCache.get(pkg);
+        if (cached != null) return cached.booleanValue();
+        boolean launchable = false;
+        try {
+            if (systemContext != null) {
+                Object pm = systemContext.getClass().getMethod("getPackageManager").invoke(systemContext);
+                Object intent = pm.getClass().getMethod("getLaunchIntentForPackage", String.class)
+                        .invoke(pm, pkg);
+                launchable = (intent != null);
+            }
+        } catch (Throwable ignored) {}
+        launchablePkgCache.put(pkg, Boolean.valueOf(launchable));
+        return launchable;
     }
 
     private String getComponentPackage(Object compObj) {

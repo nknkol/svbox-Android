@@ -42,6 +42,7 @@ export struct FirmwareManagerSheet {
 
   @State private status64: ImageItemStatus = emptyFwStatus('redroid14', false);
   @State private status3264: ImageItemStatus = emptyFwStatus('redroid14_3264', true);
+  @State private statusGoogle: ImageItemStatus = emptyFwStatus('aosp14_play', false);
   @State private probing: boolean = false;
   @State private activeId: string = '';
   @State private progressPct: number = 0;
@@ -59,6 +60,7 @@ export struct FirmwareManagerSheet {
     try {
       this.status64 = await imageManager.probeItemStatus('redroid14', this.filesDir, this.androidDir);
       this.status3264 = await imageManager.probeItemStatus('redroid14_3264', this.filesDir, this.androidDir);
+      this.statusGoogle = await imageManager.probeItemStatus('aosp14_play', this.filesDir, this.androidDir);
     } catch (_e) {
     } finally {
       this.probing = false;
@@ -106,7 +108,7 @@ export struct FirmwareManagerSheet {
       const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
       const opts: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
       opts.maxSelectNumber = 1;
-      opts.fileSuffixFilters = ['系统固件包|.tar,.gz,.tgz'];
+      opts.fileSuffixFilters = ['系统固件包|.tar,.gz,.tgz,.zip'];
       const uris: string[] = await docPicker.select(opts);
       if (!uris || uris.length === 0 || !uris[0]) {
         return;
@@ -370,6 +372,15 @@ export struct FirmwareManagerSheet {
             '32/64 位',
             '约 763 MB',
             this.status3264
+          )
+
+          this.firmwareCard(
+            'aosp14_play',
+            'Android 14 · Google 原版 (含 Google Play)',
+            'Google 官方发布原版系统镜像，内置完整 Google Play 商店与 GMS 框架，适合海外应用与谷歌服务场景。',
+            'Google 原版',
+            '约 1.48 GB',
+            this.statusGoogle
           )
 
           Text('下载完成后固件会供本机所有同版本设备共用，无需重复下载；离线环境也可直接通过「从本地导入」载入 .tar / .tar.gz 固件包。')

@@ -98,7 +98,7 @@ export function findPresetByKey(key: string): ResolutionPresetItem {
 
 export function defaultPrefForApp(app: AndroidAppItem | undefined, globalHz: number): AppWindowPref {
   const mode: string = app ? app.defaultMode : 'adaptive';
-  const hz: number = (globalHz === 60 || globalHz === 90 || globalHz === 120) ? globalHz : 60;
+  const hz: number = (globalHz === 60 || globalHz === 90 || globalHz === 120) ? globalHz : 120;
   if (mode === 'fixed_landscape') {
     return { mode: 'fixed_landscape', presetKey: '1280x720', refreshRate: hz, winW: 1480, winH: 940 };
   }
@@ -166,16 +166,19 @@ class AppWindowPrefsStore {
   public getPref(filesDir: string, pkg: string, app: AndroidAppItem | undefined, globalHz: number): AppWindowPref {
     this.ensureLoaded(filesDir);
     const existing: AppWindowPref | undefined = this.map.get(pkg);
+    const targetHz: number = (globalHz === 60 || globalHz === 90 || globalHz === 120) ? globalHz : 120;
     if (existing) {
+      // Upgrade legacy 60Hz defaults to host high refresh rate so Fusion VirtualDisplay stays low-latency
+      const resolvedHz: number = (existing.refreshRate <= 60 && targetHz >= 90) ? targetHz : existing.refreshRate;
       return {
         mode: existing.mode,
         presetKey: existing.presetKey,
-        refreshRate: existing.refreshRate,
+        refreshRate: resolvedHz,
         winW: existing.winW,
         winH: existing.winH,
       };
     }
-    return defaultPrefForApp(app, globalHz);
+    return defaultPrefForApp(app, targetHz);
   }
 
   public savePref(filesDir: string, pkg: string, pref: AppWindowPref): void {
