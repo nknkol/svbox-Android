@@ -2,7 +2,7 @@ import { common, Want } from '@kit.AbilityKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { LengthUnit } from '@kit.ArkUI';
-import native, { RuntimeStatus } from 'libentry.so';
+import native, { HostCapabilityInfo, RuntimeStatus } from 'libentry.so';
 import {
   AndroidAppItem,
   AppWindowPref,
@@ -34,16 +34,29 @@ import {
   registerCrossAppLaunchHandler
 } from '../common/InputBridgeHelper';
 import {
+  checkLaunchMemoryBudget,
+  formatMbToGb,
+  formatPerfTierLabel,
   getDeviceFormLabel,
+  getHostCapability,
+  getMaxConcurrentSlots,
+  isFoldableExpanded,
   isMobileDevice,
   isPcDevice,
-  supportsMultiInstance
+  isSystemFreeformWindow,
+  isTabletDevice,
+  MemoryBudgetCheckResult,
+  RunningMemSummary,
+  supportsConcurrentRunning,
+  supportsMultiInstance,
+  useIntegratedWorkbench
 } from '../common/DeviceProfile';
 import {
   CreateInstanceOptions,
   defaultGlobalSettings,
   DeviceInstance,
   formatGpuModeLabel,
+  formatRunModeLabel,
   GlobalSettings,
   instanceManager
 } from '../model/InstanceModel';
@@ -64,11 +77,24 @@ interface ListAppsReply {
   apps?: AndroidAppItem[];
 }
 
+interface EmbedWorkbenchSlot {
+  slotIdx: number;
+  abilityName: string;
+  instanceId: string;
+  name: string;
+  resKey: string;
+}
+
 @Entry
 @Component
 struct Index {
   @StorageLink('mainDecorRightAvoidVp') decorRightAvoidVp: number = 148;
   @StorageLink('androidApps') appList: AndroidAppItem[] = [];
+  @StorageProp('safeTopVp') safeTopVp: number = 0;
+  @StorageProp('safeBottomVp') safeBottomVp: number = 0;
+  @StorageProp('windowStatusType') windowStatusType: number = 0;
+  @StorageProp('foldStatus') foldStatus: number = 0;
+  @StorageProp('winHeightVp') winHeightVp: number = 800;
 
   // Navigation & View Mode
   @State private activeNav: string = 'devices'; // 'devices' | 'apps' | 'settings'
@@ -77,6 +103,14 @@ struct Index {
   @State private globalSettings: GlobalSettings = defaultGlobalSettings();
   @State private sortBy: string = 'index';      // 'index' | 'time' | 'name'
   @State private viewMode: string = 'card';     // 'card' | 'compact'
+
+  // Integrated Workbench State (Tablet Plan A EmbeddedComponent + Foldable Expanded XComponent)
+  @State private hostCap: HostCapabilityInfo | undefined = undefined;
+  @State private embedSlots: EmbedWorkbenchSlot[] = [];
+  @State private activeWorkbenchTab: string = 'manager'; // 'manager' | <instanceId>
+  @State private workbenchFullscreen: boolean = false;
+  @State private foldStageW: number = 560;
+  @State private foldStageH: number = 700;
 
   // Responsive Breakpoint ('sm' < 600vp Phone, 'md' 600..839vp Foldable/Tablet, 'lg' >= 840vp PC)
   @State private winWidthVp: number = 1040;
@@ -162,11 +196,7 @@ struct Index {
 
   private reloadInstances(animated: boolean = false): void {
     const filesDir: string = this.getSandboxFilesDir();
-    const allSorted: DeviceInstance[] = instanceManager.getSorted(filesDir, this.sortBy);
-    // Mobile devices run strictly in single-container mode (primary inst_0 only)
-    const nextList: DeviceInstance[] = supportsMultiInstance()
-      ? allSorted
-      : (allSorted.length > 0 ? [allSorted[0]] : []);
+    const nextList: DeviceInstance[] = instanceManager.getSorted(filesDir, this.sortBy);
     if (animated) {
       this.runAnimated(Motion.SPRING_SMOOTH, Motion.DUR_MEDIUM, () => {
         this.instances = nextList;
@@ -192,21 +222,150 @@ struct Index {
     return undefined;
   }
 
+  private findEmbedSlot(id: string): EmbedWorkbenchSlot | undefined {
+    for (let i: number = 0; i < this.embedSlots.length; i++) {
+      if (this.embedSlots[i].instanceId === id) {
+        return this.embedSlots[i];
+      }
+    }
+    return undefined;
+  }
+
   private isInstanceRunning(inst: DeviceInstance): boolean {
     if (this.findRunningInstance(inst.id) !== undefined) {
+      return true;
+    }
+    if (this.findEmbedSlot(inst.id) !== undefined) {
       return true;
     }
     return this.running && this.activeInstanceId === inst.id;
   }
 
-  private getRunningInstanceCount(): number {
-    let count: number = 0;
+  private getRunningInstanceIds(): string[] {
+    const ids: string[] = [];
     for (let i: number = 0; i < this.instances.length; i++) {
       if (this.isInstanceRunning(this.instances[i])) {
-        count += 1;
+        ids.push(this.instances[i].id);
       }
     }
-    return count;
+    return ids;
+  }
+
+  private getRunningInstanceCount(): number {
+    return this.getRunningInstanceIds().length;
+  }
+
+  private buildRunningMemSummaries(): RunningMemSummary[] {
+    const out: RunningMemSummary[] = [];
+    const seen: Set<string> = new Set<string>();
+    for (let i: number = 0; i < this.runningInstances.length; i++) {
+      const r: RunningInstanceBrief = this.runningInstances[i];
+      if (!r.running) continue;
+      seen.add(r.instanceId);
+      const inst: DeviceInstance | undefined = this.getInstanceById(r.instanceId);
+      const cfgMb: number = (r.configuredMemMb && r.configuredMemMb > 0)
+        ? r.configuredMemMb
+        : (inst ? inst.memLimitMb : 2048);
+      out.push({ instanceId: r.instanceId, running: true, configuredMemMb: cfgMb });
+    }
+    for (let i: number = 0; i < this.embedSlots.length; i++) {
+      const sl: EmbedWorkbenchSlot = this.embedSlots[i];
+      if (seen.has(sl.instanceId)) continue;
+      seen.add(sl.instanceId);
+      const inst: DeviceInstance | undefined = this.getInstanceById(sl.instanceId);
+      out.push({ instanceId: sl.instanceId, running: true, configuredMemMb: inst ? inst.memLimitMb : 2048 });
+    }
+    if (this.running && this.activeInstanceId.length > 0 && !seen.has(this.activeInstanceId)) {
+      const inst: DeviceInstance | undefined = this.getInstanceById(this.activeInstanceId);
+      out.push({ instanceId: this.activeInstanceId, running: true, configuredMemMb: inst ? inst.memLimitMb : this.memLimitMb });
+    }
+    return out;
+  }
+
+  private checkBudgetBeforeStart(inst: DeviceInstance): boolean {
+    if (supportsConcurrentRunning()) {
+      this.refreshRunningInstances();
+    }
+    const cap: HostCapabilityInfo = getHostCapability(this.getSandboxFilesDir());
+    this.hostCap = cap;
+    const runningList: RunningMemSummary[] = this.buildRunningMemSummaries();
+    const res: MemoryBudgetCheckResult = checkLaunchMemoryBudget(runningList, inst.memLimitMb, cap);
+    if (!res.allowed) {
+      this.getUIContext().showAlertDialog({
+        title: '无法启动新设备',
+        message: res.reason,
+        confirm: { value: '我知道了', action: () => {} }
+      });
+      return false;
+    }
+    return true;
+  }
+
+  private openEmbeddedWorkbenchSlot(inst: DeviceInstance): void {
+    const existing: EmbedWorkbenchSlot | undefined = this.findEmbedSlot(inst.id);
+    if (existing) {
+      this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
+        this.activeWorkbenchTab = inst.id;
+      });
+      return;
+    }
+    let freeIdx: number = -1;
+    for (let idx: number = 0; idx < 4; idx++) {
+      let used: boolean = false;
+      for (let j: number = 0; j < this.embedSlots.length; j++) {
+        if (this.embedSlots[j].slotIdx === idx) {
+          used = true;
+          break;
+        }
+      }
+      if (!used) {
+        freeIdx = idx;
+        break;
+      }
+    }
+    if (freeIdx < 0) {
+      this.openEmulatorWindow(inst);
+      return;
+    }
+    const next: EmbedWorkbenchSlot[] = this.embedSlots.slice();
+    next.push({
+      slotIdx: freeIdx,
+      abilityName: `EmuEmbedSlot${freeIdx}`,
+      instanceId: inst.id,
+      name: inst.name,
+      resKey: inst.resolutionKey,
+    });
+    this.runAnimated(Motion.SPRING_SMOOTH, Motion.DUR_SHORT, () => {
+      this.embedSlots = next;
+      this.activeWorkbenchTab = inst.id;
+    });
+  }
+
+  private closeEmbeddedWorkbenchSlot(instId: string): void {
+    const next: EmbedWorkbenchSlot[] = [];
+    for (let i: number = 0; i < this.embedSlots.length; i++) {
+      if (this.embedSlots[i].instanceId !== instId) {
+        next.push(this.embedSlots[i]);
+      }
+    }
+    this.runAnimated(Motion.SPRING_SMOOTH, Motion.DUR_SHORT, () => {
+      this.embedSlots = next;
+      if (this.activeWorkbenchTab === instId) {
+        this.activeWorkbenchTab = next.length > 0 ? next[0].instanceId : 'manager';
+        if (this.activeWorkbenchTab === 'manager') {
+          this.workbenchFullscreen = false;
+        }
+      }
+    });
+  }
+
+  private handleEmbeddedSlotError(slot: EmbedWorkbenchSlot): void {
+    hilog.warn(0x0000, TAG, 'EmbeddedComponent slot %{public}s failed, falling back to EmulatorWindowAbility', slot.abilityName);
+    this.closeEmbeddedWorkbenchSlot(slot.instanceId);
+    const inst: DeviceInstance | undefined = this.getInstanceById(slot.instanceId);
+    if (inst) {
+      this.openEmulatorWindow(inst);
+    }
   }
 
   private refreshRunningInstances(): void {
@@ -257,6 +416,7 @@ struct Index {
     this.globalSettings = gs;
     this.sortBy = gs.sortBy;
     this.viewMode = gs.viewMode;
+    this.hostCap = getHostCapability(filesDir);
     this.reloadInstances(false);
 
     this.iconsDir = native.getIconsDir();
@@ -333,8 +493,8 @@ struct Index {
       }
       AppStorage.setOrCreate<number>('refreshRate', primary.refreshRate);
 
-      // On mobile devices, land directly on the one-tap offline app grid (single-container freeform mode)
-      if (isMobileDevice() && !AppStorage.get<string>('autoStart')) {
+      // On mobile phone (not tablet), land on devices list unless offline apps exist and fusion mode is bound
+      if (!supportsConcurrentRunning() && !AppStorage.get<string>('autoStart') && this.appList.length > 0 && this.globalSettings.fusionDeviceId.length > 0) {
         this.activeNav = 'apps';
       }
 
@@ -448,7 +608,7 @@ struct Index {
       }
 
       const entryFg: boolean = AppStorage.get<boolean>('entryForeground') ?? true;
-      if (isPcDevice()) {
+      if (supportsConcurrentRunning()) {
         this.refreshRunningInstances();
       }
       const st: RuntimeStatus = native.getStatus(entryFg);
@@ -615,43 +775,47 @@ struct Index {
 
   private async openAndroidAppWindow(pkg: string, comp: string, label: string, moveTaskId: number): Promise<void> {
     try {
-      // Single-container multi-window: clicking any offline cached app auto-boots the primary container silently.
-      if (!this.running) {
-        const primary: DeviceInstance | undefined =
-          this.getInstanceById(this.activeInstanceId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
-        if (primary) {
-          this.activeInstanceId = primary.id;
-          AppStorage.setOrCreate<number>('refreshRate', primary.refreshRate);
-          native.setInstanceConfig(
-            primary.id, primary.dataSubdir, primary.dpi, primary.enableAudio,
-            primary.enableRoot, primary.deviceBrand, primary.deviceModel, primary.adbPort,
-            primary.enableGms, primary.gmsMode, primary.baseImageId
-          );
-          native.setResourceConfig(
-            primary.profile, '', primary.memLimitMb, primary.diskLimitGb, primary.cpuCores
-          );
-          native.setGpuMode(primary.gpuMode);
-          native.setSyscallMode(primary.syscallMode || 'adaptive');
-          native.setArm32TranslatorMode(primary.arm32TranslatorMode || 'auto');
-          native.setRefreshRate(primary.refreshRate);
-          this.statusText = native.startContainer(
-            this.getSandboxTempDir(),
-            this.svboxPath,
-            this.androidDir,
-            'full',
-            primary.width,
-            primary.height
-          );
-          native.setDisplayVisible(0, false);
-          this.running = true;
-          instanceManager.markLastRun(this.getSandboxFilesDir(), primary.id);
+      // Fusion Mode ('融合模式'): clicking any cached app auto-boots the bound Fusion device silently.
+      const fusionId: string = this.globalSettings.fusionDeviceId;
+      const fusionTarget: DeviceInstance | undefined =
+        (fusionId.length > 0 ? this.getInstanceById(fusionId) : undefined) ??
+        this.getInstanceById(this.activeInstanceId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
+      if (!this.running && fusionTarget) {
+        if (!this.checkBudgetBeforeStart(fusionTarget)) {
+          return;
         }
+        this.activeInstanceId = fusionTarget.id;
+        AppStorage.setOrCreate<number>('refreshRate', fusionTarget.refreshRate);
+        native.setInstanceConfig(
+          fusionTarget.id, fusionTarget.dataSubdir, fusionTarget.dpi, fusionTarget.enableAudio,
+          fusionTarget.enableRoot, fusionTarget.deviceBrand, fusionTarget.deviceModel, fusionTarget.adbPort,
+          fusionTarget.enableGms, fusionTarget.gmsMode, fusionTarget.baseImageId, fusionTarget.useSharedApps
+        );
+        native.setResourceConfig(
+          fusionTarget.profile, '', fusionTarget.memLimitMb, fusionTarget.diskLimitGb, fusionTarget.cpuCores
+        );
+        native.setGpuMode(fusionTarget.gpuMode);
+        native.setSyscallMode(fusionTarget.syscallMode || 'adaptive');
+        native.setArm32TranslatorMode(fusionTarget.arm32TranslatorMode || 'auto');
+        native.setRefreshRate(fusionTarget.refreshRate);
+        this.statusText = native.startContainer(
+          this.getSandboxTempDir(),
+          this.svboxPath,
+          this.androidDir,
+          'full',
+          fusionTarget.width,
+          fusionTarget.height
+        );
+        native.setDisplayVisible(0, false);
+        this.running = true;
+        instanceManager.markLastRun(this.getSandboxFilesDir(), fusionTarget.id);
       }
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
         bundleName: 'org.svbox.android',
         abilityName: 'AppWindowAbility',
         parameters: {
+          'instanceId': fusionTarget ? fusionTarget.id : 'inst_0',
           'androidPkg': pkg,
           'androidComp': comp,
           'androidLabel': label.length > 0 ? label : pkg,
@@ -680,23 +844,70 @@ struct Index {
       await ctx.startAbility(want);
     } catch (err) {
       hilog.error(0x0000, TAG, 'openEmulatorWindow failed: %{public}s', String(err));
-      this.showToast(`打开模拟器窗口失败：${String(err)}`);
+      this.showToast(`打开设备窗口失败：${String(err)}`);
     }
   }
 
+  private openDeviceViewport(inst: DeviceInstance): void {
+    if (this.findEmbedSlot(inst.id) !== undefined) {
+      this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
+        this.activeWorkbenchTab = inst.id;
+      });
+      return;
+    }
+    if (isFoldableExpanded() && this.running && this.activeInstanceId === inst.id) {
+      native.setDisplayVisible(0, true);
+      this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
+        this.activeWorkbenchTab = inst.id;
+      });
+      return;
+    }
+    this.openEmulatorWindow(inst);
+  }
+
   private startDeviceInstance(inst: DeviceInstance, bootMode: string): void {
-    // On HarmonyOS PC (2in1), every device instance runs in its own isolated
-    // UIAbility process (org.svbox.android:emu_<instId>) so multiple Android
-    // containers & games can run concurrently side-by-side without interfering.
-    if (isPcDevice()) {
+    // 1. If already running, simply focus / bring to front
+    if (this.findEmbedSlot(inst.id) !== undefined) {
+      this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
+        this.activeWorkbenchTab = inst.id;
+      });
+      return;
+    }
+    if (this.findRunningInstance(inst.id) !== undefined) {
       this.activeInstanceId = inst.id;
-      instanceManager.markLastRun(this.getSandboxFilesDir(), inst.id);
-      const alreadyRunning: boolean = this.findRunningInstance(inst.id) !== undefined;
       this.openEmulatorWindow(inst);
-      this.showToast(alreadyRunning ? `已唤起「${inst.name}」窗口` : `正在独立窗口中启动「${inst.name}」`);
+      this.showToast(`已唤起「${inst.name}」窗口`);
+      return;
+    }
+    if (this.running && this.activeInstanceId === inst.id) {
+      if (inst.runMode === 'multiwindow') {
+        this.switchNavAnimated('apps');
+      } else {
+        this.openDeviceViewport(inst);
+      }
       return;
     }
 
+    // 2. Concurrent multi-open platforms: HarmonyOS PC (2in1) & Tablet
+    if (supportsConcurrentRunning()) {
+      if (!this.checkBudgetBeforeStart(inst)) {
+        return;
+      }
+      this.activeInstanceId = inst.id;
+      instanceManager.markLastRun(this.getSandboxFilesDir(), inst.id);
+      if (isSystemFreeformWindow()) {
+        // PC or Tablet with System Freeform ON: independent isolated multi-window
+        this.openEmulatorWindow(inst);
+        this.showToast(`正在独立窗口中启动「${inst.name}」`);
+      } else {
+        // Tablet with System Freeform OFF (Plan A): Integrated Workbench embedded tab
+        this.openEmbeddedWorkbenchSlot(inst);
+        this.showToast(`正在工作台启动「${inst.name}」`);
+      }
+      return;
+    }
+
+    // 3. Single-container mobile platforms: Phone & Foldable
     if (this.running && this.activeInstanceId !== inst.id) {
       const runningInst: DeviceInstance | undefined = this.getInstanceById(this.activeInstanceId);
       const curName: string = runningInst ? runningInst.name : '当前设备';
@@ -708,6 +919,8 @@ struct Index {
           value: '切换并启动',
           action: () => {
             this.running = false;
+            this.activeWorkbenchTab = 'manager';
+            this.workbenchFullscreen = false;
             this.appsFetchedOnce = false;
             this.appList = [];
             AppStorage.setOrCreate<AndroidAppItem[]>('androidApps', []);
@@ -720,6 +933,9 @@ struct Index {
           }
         }
       });
+      return;
+    }
+    if (!this.checkBudgetBeforeStart(inst)) {
       return;
     }
     this.doStartDeviceInstance(inst, bootMode);
@@ -761,10 +977,17 @@ struct Index {
       instanceManager.markLastRun(this.getSandboxFilesDir(), inst.id);
       if (inst.runMode === 'emulator') {
         native.setDisplayVisible(0, true);
-        this.openEmulatorWindow(inst);
+        if (isFoldableExpanded()) {
+          // Foldable expanded: render directly in Integrated Workbench
+          this.runAnimated(Motion.SPRING_SMOOTH, Motion.DUR_SHORT, () => {
+            this.activeWorkbenchTab = inst.id;
+          });
+        } else {
+          this.openEmulatorWindow(inst);
+        }
       } else {
         native.setDisplayVisible(0, false);
-        this.showToast(`已启动「${inst.name}」`);
+        this.showToast(`已启动「${inst.name}」（融合模式）`);
       }
     } catch (e) {
       hilog.error(0x0000, TAG, 'doStartDeviceInstance error: %{public}s', String(e));
@@ -773,6 +996,10 @@ struct Index {
   }
 
   private async stopInstanceById(inst: DeviceInstance): Promise<void> {
+    const hasEmbed: boolean = this.findEmbedSlot(inst.id) !== undefined;
+    if (hasEmbed) {
+      this.closeEmbeddedWorkbenchSlot(inst.id);
+    }
     if (this.findRunningInstance(inst.id) !== undefined) {
       this.showToast(`正在停止「${inst.name}」...`);
       try {
@@ -790,6 +1017,11 @@ struct Index {
 
   private async stopAllRunningInstances(): Promise<void> {
     const tempDir: string = this.getSandboxTempDir();
+    if (this.embedSlots.length > 0) {
+      this.embedSlots = [];
+      this.activeWorkbenchTab = 'manager';
+      this.workbenchFullscreen = false;
+    }
     const targets: RunningInstanceBrief[] = this.runningInstances.slice();
     if (targets.length > 0) {
       this.showToast(`正在停止全部 ${targets.length} 台运行中的设备...`);
@@ -806,7 +1038,7 @@ struct Index {
   private batchStartSelected(): void {
     const ids: string[] = this.selectedIds.slice();
     if (ids.length === 0) return;
-    if (!isPcDevice()) {
+    if (!supportsConcurrentRunning()) {
       const first: DeviceInstance | undefined = this.getInstanceById(ids[0]);
       if (first) this.startDeviceInstance(first, 'full');
       return;
@@ -1175,6 +1407,12 @@ struct Index {
     return Math.max(360, Math.min(preferred, Math.floor(this.winWidthVp - 40)));
   }
 
+  private computeSheetHeight(preferred: number): Dimension | SheetSize {
+    if (this.bp === 'sm') return SheetSize.LARGE;
+    const availH: number = this.winHeightVp > 320 ? this.winHeightVp : 800;
+    return Math.max(440, Math.min(preferred, Math.floor(availH * 0.86)));
+  }
+
   private computeSheetType(): SheetType {
     return this.bp === 'sm' ? SheetType.BOTTOM : SheetType.CENTER;
   }
@@ -1215,11 +1453,11 @@ struct Index {
     if (runningNow && updated.diskLimitGb !== prevDiskGb) {
       this.showToast(`已保存存储容量（${updated.diskLimitGb} GB），重启设备后无损生效`);
     } else if (runningNow && updated.arm32TranslatorMode !== prevTransMode) {
-      this.showToast('已保存 32 位翻译器策略，重启设备后生效');
+      this.showToast('已保存 32 位兼容策略，重启设备后生效');
     } else if (prevGmsMode !== 'full' && updated.gmsMode === 'full') {
-      this.showToast('已启用完整 GMS：启动设备后可在「设置 → 其他」使用一键官方认证向导或导入备份 ID');
+      this.showToast('已启用完整 Google 服务：启动设备后可在「设置 → 其他」完成认证');
     } else if (prevGmsMode !== 'microg' && updated.gmsMode === 'microg') {
-      this.showToast('已切换为轻量 microG（重启设备生效）');
+      this.showToast('已切换为轻量兼容服务（重启设备生效）');
     } else {
       this.showToast(`已保存「${updated.name}」设置`);
     }
@@ -1237,7 +1475,7 @@ struct Index {
         const created: DeviceInstance[] = instanceManager.createInstances(this.getSandboxFilesDir(), opts);
         this.reloadInstances(true);
         if (opts.baseImageId === 'aosp14_play') {
-          this.showToast(`已创建 ${created.length} 台设备（官方 Play 镜像底座启动适配中，当前暂用 Redroid 14 运行）`);
+          this.showToast(`已创建 ${created.length} 台设备（Play 镜像适配中，当前使用标准版启动）`);
         } else {
           this.showToast(`已成功创建 ${created.length} 台新设备`);
         }
@@ -1362,12 +1600,16 @@ struct Index {
   private globalSettingsSheetBuilder() {
     GlobalSettingsSheet({
       initialSettings: this.globalSettings,
+      filesDir: this.getSandboxFilesDir(),
+      instances: this.instances,
+      runningInstanceIds: this.getRunningInstanceIds(),
       compactLayout: this.bp === 'sm',
       embeddedTab: false,
       onSave: (next: GlobalSettings) => {
         this.showGlobalSettingsSheet = false;
         this.globalSettings = next;
         instanceManager.saveGlobalSettings(this.getSandboxFilesDir(), next);
+        this.reloadInstances(true);
         this.showToast('全局设置已保存');
       },
       onCancel: () => {
@@ -1471,11 +1713,15 @@ struct Index {
         Column() {
           GlobalSettingsSheet({
             initialSettings: this.globalSettings,
+            filesDir: this.getSandboxFilesDir(),
+            instances: this.instances,
+            runningInstanceIds: this.getRunningInstanceIds(),
             compactLayout: true,
             embeddedTab: true,
             onSave: (next: GlobalSettings) => {
               this.globalSettings = next;
               instanceManager.saveGlobalSettings(this.getSandboxFilesDir(), next);
+              this.reloadInstances(true);
               this.showToast('全局设置已保存');
             },
             onCancel: () => {
@@ -1526,12 +1772,12 @@ struct Index {
     Menu() {
       MenuItem({ content: '设备设置' })
         .onClick(() => { this.openDeviceSettingsSheet(inst); })
-      MenuItem({ content: '打开模拟器窗口' })
+      MenuItem({ content: '打开设备画面' })
         .onClick(() => {
           if (!this.isInstanceRunning(inst)) {
             this.startDeviceInstance(inst, 'full');
           } else {
-            this.openEmulatorWindow(inst);
+            this.openDeviceViewport(inst);
           }
         })
       MenuItem({ content: '磁盘清理' })
@@ -1650,7 +1896,7 @@ struct Index {
         .flexShrink(0)
         .onClick(() => {
           if (this.isInstanceRunning(inst)) {
-            this.openEmulatorWindow(inst);
+            this.openDeviceViewport(inst);
           }
         })
 
@@ -1692,13 +1938,13 @@ struct Index {
                 )
             }
 
-            Text(inst.runMode === 'emulator' ? '传统模拟器' : '自由多窗')
+            Text(formatRunModeLabel(inst.runMode))
               .fontSize(FontSize.BADGE)
               .fontWeight(FontWeight.Medium)
-              .fontColor($r('sys.color.font_emphasize'))
+              .fontColor(inst.runMode === 'multiwindow' ? $r('sys.color.font_emphasize') : $r('sys.color.font_secondary'))
               .padding({ left: Spacing.SM - 2, right: Spacing.SM - 2, top: 2, bottom: 2 })
               .borderRadius(Radius.BADGE)
-              .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+              .backgroundColor(inst.runMode === 'multiwindow' ? $r('sys.color.comp_emphasize_tertiary') : $r('sys.color.background_secondary'))
           }
         }
         .layoutWeight(1)
@@ -1742,7 +1988,7 @@ struct Index {
               SymbolGlyph(inst.runMode === 'emulator' ? $r('sys.symbol.display') : $r('sys.symbol.square_grid_2x2'))
                 .fontSize(IconSize.SM)
                 .fontColor([$r('sys.color.icon_on_primary')])
-              Text(inst.runMode === 'emulator' ? '打开窗口' : '应用中心')
+              Text(inst.runMode === 'emulator' ? '进入画面' : '应用中心')
                 .fontSize(FontSize.CAPTION)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_on_primary'))
@@ -1755,7 +2001,7 @@ struct Index {
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
           .onClick(() => {
             if (inst.runMode === 'emulator') {
-              this.openEmulatorWindow(inst);
+              this.openDeviceViewport(inst);
             } else {
               this.switchNavAnimated('apps');
             }
@@ -1955,13 +2201,13 @@ struct Index {
             .transition(Motion.pillPopTransition())
           }
 
-          Text(inst.runMode === 'emulator' ? '传统模拟器' : '自由多窗')
+          Text(formatRunModeLabel(inst.runMode))
             .fontSize(FontSize.BADGE)
             .fontWeight(FontWeight.Medium)
-            .fontColor($r('sys.color.font_emphasize'))
+            .fontColor(inst.runMode === 'multiwindow' ? $r('sys.color.font_emphasize') : $r('sys.color.font_secondary'))
             .padding({ left: Spacing.SM, right: Spacing.SM, top: 2, bottom: 2 })
             .borderRadius(Radius.BADGE)
-            .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+            .backgroundColor(inst.runMode === 'multiwindow' ? $r('sys.color.comp_emphasize_tertiary') : $r('sys.color.background_secondary'))
         }
         .alignItems(VerticalAlign.Center)
 
@@ -1971,7 +2217,7 @@ struct Index {
         }) {
           this.specChip(inst.androidVersion)
           this.specChip(`${inst.cpuCores} 核`)
-          this.specChip(`${Math.round(inst.memLimitMb / 1024)} GB`)
+          this.specChip(formatMbToGb(inst.memLimitMb))
           this.specChip(formatGpuModeLabel(inst.gpuMode))
           this.specChip(`${inst.refreshRate}Hz`)
         }
@@ -1980,9 +2226,8 @@ struct Index {
         Text(
           `${inst.width}×${inst.height} · ${inst.dpi} DPI` +
           (this.isInstanceRunning(inst)
-            ? ` · ${this.fps} FPS · ${this.activeProcs} 进程 · PSS ${this.memMb} MB` +
-              (this.gfxMemMb > 0 ? ` (显存 ${this.gfxMemMb} MB)` : '')
-            : ` · 分区 ${inst.dataSubdir}`)
+            ? ` · ${this.fps} FPS · 内存 ${this.memMb} MB`
+            : (inst.useSharedApps ? ' · 独立空间 · 已启用共享应用' : ' · 独立存储空间'))
         )
           .fontSize(FontSize.CAPTION)
           .fontColor($r('sys.color.font_tertiary'))
@@ -2001,7 +2246,7 @@ struct Index {
                 SymbolGlyph(inst.runMode === 'emulator' ? $r('sys.symbol.display') : $r('sys.symbol.square_grid_2x2'))
                   .fontSize(IconSize.SM)
                   .fontColor([$r('sys.color.icon_on_primary')])
-                Text(inst.runMode === 'emulator' ? '打开窗口' : '应用中心')
+                Text(inst.runMode === 'emulator' ? '进入画面' : '应用中心')
                   .fontSize(FontSize.CAPTION)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('sys.color.font_on_primary'))
@@ -2014,7 +2259,7 @@ struct Index {
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
             .onClick(() => {
               if (inst.runMode === 'emulator') {
-                this.openEmulatorWindow(inst);
+                this.openDeviceViewport(inst);
               } else {
                 this.switchNavAnimated('apps');
               }
@@ -2032,7 +2277,7 @@ struct Index {
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
             .onClick(() => {
               if (inst.runMode === 'emulator') {
-                this.openEmulatorWindow(inst);
+                this.openDeviceViewport(inst);
               } else {
                 this.switchNavAnimated('apps');
               }
@@ -2160,7 +2405,7 @@ struct Index {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-      Text(`${inst.androidVersion} · ${inst.cpuCores}核 ${Math.round(inst.memLimitMb / 1024)}G · ${formatGpuModeLabel(inst.gpuMode)} · ${inst.refreshRate}Hz`)
+      Text(`${inst.androidVersion} · ${inst.cpuCores}核 ${formatMbToGb(inst.memLimitMb)} · ${formatGpuModeLabel(inst.gpuMode)} · ${inst.refreshRate}Hz`)
         .fontSize(FontSize.CAPTION)
         .fontColor($r('sys.color.font_tertiary'))
 
@@ -2173,7 +2418,7 @@ struct Index {
           .backgroundColor($r('sys.color.brand'))
           .hoverEffect(HoverEffect.Highlight)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
-          .onClick(() => { this.openEmulatorWindow(inst); })
+          .onClick(() => { this.openDeviceViewport(inst); })
 
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.power'))
@@ -2304,7 +2549,7 @@ struct Index {
               .bindSheet($$this.showSharedPoolSheet, this.sharedPoolSheetBuilder(), {
                 preferType: this.computeSheetType(),
                 width: this.computeSheetWidth(760),
-                height: this.bp === 'sm' ? SheetSize.LARGE : 620,
+                height: this.computeSheetHeight(620),
                 blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
                 dragBar: false,
                 showClose: false,
@@ -2331,17 +2576,9 @@ struct Index {
                   this.stopAllRunningInstances();
                 })
               }
-            } else {
-              Text('移动设备单容器模式 · 自由多窗')
-                .fontSize(FontSize.CAPTION)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('sys.color.font_emphasize'))
-                .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.XS + 2, bottom: Spacing.XS + 2 })
-                .borderRadius(Radius.MD)
-                .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
             }
 
-            if (this.bp !== 'sm') {
+            if (isSystemFreeformWindow() && this.getRunningInstanceCount() >= 2) {
               Button({ type: ButtonType.Capsule }) {
                 Row({ space: Spacing.XS + 2 }) {
                   SymbolGlyph($r('sys.symbol.rectangle_split_2x1'))
@@ -2524,32 +2761,57 @@ struct Index {
         .transition(Motion.toolbarSwapTransition())
       }
 
-      // Instance List with safe top/bottom shadow breathing room & subtle 3vp scrollbar
-      List({ space: this.viewMode === 'card' ? Spacing.MD : Spacing.SM }) {
-        ForEach(
-          this.instances,
-          (inst: DeviceInstance) => {
-            ListItem() {
-              if (this.bp === 'sm') {
+      // Instance List / Adaptive 2-Column Grid (Huawei Pad Multi-Device Grid Guidelines)
+      if (this.winWidthVp >= 960 && this.viewMode === 'card' && this.instances.length >= 2) {
+        Grid() {
+          ForEach(
+            this.instances,
+            (inst: DeviceInstance) => {
+              GridItem() {
                 this.deviceMobileCard(inst)
-              } else if (this.viewMode === 'card') {
-                this.deviceCardRow(inst)
-              } else {
-                this.deviceCompactRow(inst)
               }
-            }
-            .transition(Motion.cardTransition())
-          },
-          (inst: DeviceInstance): string =>
-            `${inst.id}_${inst.name}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${inst.arm32TranslatorMode}_${this.running ? this.activeInstanceId : 'idle'}_${this.paused ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.viewMode}_${this.bp}`
-        )
+              .transition(Motion.cardTransition())
+            },
+            (inst: DeviceInstance): string =>
+              `g_${inst.id}_${inst.name}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.paused ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.bp}`
+          )
+        }
+        .columnsTemplate('1fr 1fr')
+        .columnsGap(Spacing.MD)
+        .rowsGap(Spacing.MD)
+        .width('100%')
+        .layoutWeight(1)
+        .padding({ top: Spacing.XS, bottom: Spacing.MD })
+        .scrollBar(BarState.Auto)
+        .scrollBarWidth(3)
+        .scrollBarColor($r('sys.color.comp_divider'))
+      } else {
+        List({ space: this.viewMode === 'card' ? Spacing.MD : Spacing.SM }) {
+          ForEach(
+            this.instances,
+            (inst: DeviceInstance) => {
+              ListItem() {
+                if (this.bp === 'sm') {
+                  this.deviceMobileCard(inst)
+                } else if (this.viewMode === 'card') {
+                  this.deviceCardRow(inst)
+                } else {
+                  this.deviceCompactRow(inst)
+                }
+              }
+              .transition(Motion.cardTransition())
+            },
+            (inst: DeviceInstance): string =>
+              `${inst.id}_${inst.name}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.paused ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.viewMode}_${this.bp}`
+          )
+        }
+        .width('100%')
+        .layoutWeight(1)
+        .padding({ top: Spacing.XS, bottom: Spacing.MD })
+        .scrollBar(BarState.Auto)
+        .scrollBarWidth(3)
+        .scrollBarColor($r('sys.color.comp_divider'))
       }
-      .width('100%')
-      .layoutWeight(1)
-      .padding({ top: Spacing.XS, bottom: Spacing.MD })
-      .scrollBar(BarState.Auto)
-      .scrollBarWidth(3)
-      .scrollBarColor($r('sys.color.comp_divider'))
     }
     .width('100%')
     .height('100%')
@@ -2700,7 +2962,7 @@ struct Index {
             SymbolGlyph($r('sys.symbol.info_circle'))
               .fontSize(IconSize.SM)
               .fontColor([$r('sys.color.icon_emphasize')])
-            Text('离线应用列表（单容器自由多窗）：点击任意应用图标即可自动在后台启动设备并打开窗口')
+            Text('离线应用列表（融合模式）：点击任意应用图标即可自动启动融合设备并在独立原生窗口中运行')
               .fontSize(FontSize.CAPTION)
               .fontColor($r('sys.color.font_emphasize'))
               .layoutWeight(1)
@@ -2930,77 +3192,392 @@ struct Index {
     .onClick(onTap)
   }
 
-  build() {
-    Column({ space: 0 }) {
-      // 1. Integrated HarmonyOS Title Bar (adapts cleanly across Phone / Tablet / PC)
-      // Anchor for Global Settings Half-Modal Sheet
-      Row({ space: Spacing.SM }) {
-        Row({ space: Spacing.SM }) {
-          Stack({ alignContent: Alignment.Center }) {
-            Column()
-              .width(28)
-              .height(28)
-              .borderRadius(Radius.SM)
-              .backgroundColor($r('sys.color.brand'))
-            SymbolGlyph($r('sys.symbol.pad_fill'))
-              .fontSize(IconSize.SM)
-              .fontColor([$r('sys.color.icon_on_primary')])
-          }
-          Text('svbox Android')
-            .fontSize(FontSize.TITLE_SM)
-            .fontWeight(FontWeight.Bold)
-            .fontColor($r('sys.color.font_primary'))
-            .maxLines(1)
-            .textOverflow({ overflow: TextOverflow.Ellipsis })
+  private hasWorkbenchSessions(): boolean {
+    if (!useIntegratedWorkbench()) {
+      return false;
+    }
+    if (this.embedSlots.length > 0) {
+      return true;
+    }
+    if (isFoldableExpanded() && this.running) {
+      const act: DeviceInstance | undefined = this.getInstanceById(this.activeInstanceId);
+      if (act && act.runMode === 'emulator') {
+        return true;
+      }
+    }
+    return false;
+  }
 
-          if (this.bp !== 'sm') {
-            Text(getDeviceFormLabel())
-              .fontSize(FontSize.BADGE)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('sys.color.font_emphasize'))
-              .padding({ left: Spacing.SM, right: Spacing.SM, top: 2, bottom: 2 })
-              .borderRadius(Radius.BADGE)
-              .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
-          }
-        }
-        .alignItems(VerticalAlign.Center)
-        .layoutWeight(1)
+  private isViewingWorkbenchDevice(): boolean {
+    if (!this.hasWorkbenchSessions()) {
+      return false;
+    }
+    return this.activeWorkbenchTab !== 'manager';
+  }
 
-        if (this.running && this.bp === 'lg') {
-          Row({ space: Spacing.SM }) {
-            Circle({ width: 7, height: 7 })
-              .fill(this.paused ? $r('sys.color.alert') : $r('sys.color.confirm'))
-            Text(`${this.refreshRate}Hz · CPU ${Math.round(this.cpuPercent)}% · PSS ${this.memMb} MB` +
-              (this.hostMemMb > 0 ? ` (+宿主 ${this.hostMemMb} MB)` : ''))
-              .fontSize(FontSize.MICRO)
-              .fontColor($r('sys.color.font_secondary'))
-          }
-          .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.XS + 1, bottom: Spacing.XS + 1 })
-          .borderRadius(Radius.MD)
-          .backgroundColor($r('sys.color.background_secondary'))
-          .transition(Motion.pillPopTransition())
+  private computeFoldFitW(): number {
+    const inst: DeviceInstance | undefined = this.getInstanceById(this.activeInstanceId);
+    const dw: number = inst ? inst.width : 720;
+    const dh: number = inst ? inst.height : 1280;
+    const aspect: number = dw / Math.max(1, dh);
+    const sw: number = Math.max(120, this.foldStageW);
+    const sh: number = Math.max(120, this.foldStageH);
+    return (sw / sh > aspect) ? (sh * aspect) : sw;
+  }
+
+  private computeFoldFitH(): number {
+    const inst: DeviceInstance | undefined = this.getInstanceById(this.activeInstanceId);
+    const dw: number = inst ? inst.width : 720;
+    const dh: number = inst ? inst.height : 1280;
+    const aspect: number = dw / Math.max(1, dh);
+    const sw: number = Math.max(120, this.foldStageW);
+    const sh: number = Math.max(120, this.foldStageH);
+    return (sw / sh > aspect) ? sh : (sw / aspect);
+  }
+
+  @Builder
+  private workbenchTabStrip() {
+    Row({ space: Spacing.SM }) {
+      Button({ type: ButtonType.Capsule }) {
+        Row({ space: Spacing.XS + 2 }) {
+          SymbolGlyph($r('sys.symbol.display'))
+            .fontSize(IconSize.XS)
+            .fontColor([this.activeWorkbenchTab === 'manager' ? $r('sys.color.icon_on_primary') : $r('sys.color.icon_secondary')])
+          Text('设备管理')
+            .fontSize(FontSize.CAPTION)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.activeWorkbenchTab === 'manager' ? $r('sys.color.font_on_primary') : $r('sys.color.font_secondary'))
         }
       }
-      .width('100%')
-      .height(ControlSize.TITLE_BAR_H)
-      .padding({ left: Spacing.LG, right: Math.max(152, this.decorRightAvoidVp) })
-      .backgroundColor($r('sys.color.comp_background_primary'))
-      .border({ width: { bottom: 0.6 }, color: $r('sys.color.comp_divider') })
-      .alignItems(VerticalAlign.Center)
-      .bindSheet($$this.showGlobalSettingsSheet, this.globalSettingsSheetBuilder(), {
-        preferType: this.computeSheetType(),
-        width: this.computeSheetWidth(580),
-        height: this.bp === 'sm' ? SheetSize.LARGE : 500,
-        blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-        dragBar: false,
-        showClose: false,
-        shadow: ShadowStyle.OUTER_DEFAULT_LG
+      .height(30)
+      .padding({ left: Spacing.MD, right: Spacing.MD })
+      .backgroundColor(this.activeWorkbenchTab === 'manager' ? $r('sys.color.brand') : $r('sys.color.background_secondary'))
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+      .onClick(() => {
+        this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
+          this.activeWorkbenchTab = 'manager';
+          this.workbenchFullscreen = false;
+        });
       })
+
+      Scroll() {
+        Row({ space: Spacing.SM }) {
+          ForEach(
+            this.embedSlots,
+            (slot: EmbedWorkbenchSlot) => {
+              Row({ space: Spacing.XS + 2 }) {
+                Circle({ width: 6, height: 6 })
+                  .fill($r('sys.color.confirm'))
+                Text(slot.name)
+                  .fontSize(FontSize.CAPTION)
+                  .fontWeight(this.activeWorkbenchTab === slot.instanceId ? FontWeight.Medium : FontWeight.Normal)
+                  .fontColor(this.activeWorkbenchTab === slot.instanceId ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+                  .maxLines(1)
+                  .constraintSize({ maxWidth: 140 })
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+                SymbolGlyph($r('sys.symbol.xmark'))
+                  .fontSize(12)
+                  .fontColor([this.activeWorkbenchTab === slot.instanceId ? $r('sys.color.icon_on_primary') : $r('sys.color.icon_tertiary')])
+                  .onClick(() => {
+                    const inst: DeviceInstance | undefined = this.getInstanceById(slot.instanceId);
+                    if (inst) {
+                      this.stopInstanceById(inst);
+                    } else {
+                      this.closeEmbeddedWorkbenchSlot(slot.instanceId);
+                    }
+                  })
+              }
+              .height(30)
+              .padding({ left: Spacing.MD, right: Spacing.SM + 2 })
+              .borderRadius(15)
+              .backgroundColor(this.activeWorkbenchTab === slot.instanceId ? $r('sys.color.brand') : $r('sys.color.background_secondary'))
+              .alignItems(VerticalAlign.Center)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              .onClick(() => {
+                this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
+                  this.activeWorkbenchTab = slot.instanceId;
+                });
+              })
+            },
+            (slot: EmbedWorkbenchSlot): string => `wb_${slot.slotIdx}_${slot.instanceId}_${this.activeWorkbenchTab === slot.instanceId ? 1 : 0}`
+          )
+
+          if (isFoldableExpanded() && this.running && this.embedSlots.length === 0) {
+            Row({ space: Spacing.XS + 2 }) {
+              Circle({ width: 6, height: 6 })
+                .fill($r('sys.color.confirm'))
+              Text(this.getInstanceById(this.activeInstanceId)?.name ?? '运行中设备')
+                .fontSize(FontSize.CAPTION)
+                .fontWeight(this.activeWorkbenchTab === this.activeInstanceId ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.activeWorkbenchTab === this.activeInstanceId ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+                .maxLines(1)
+            }
+            .height(30)
+            .padding({ left: Spacing.MD, right: Spacing.MD })
+            .borderRadius(15)
+            .backgroundColor(this.activeWorkbenchTab === this.activeInstanceId ? $r('sys.color.brand') : $r('sys.color.background_secondary'))
+            .alignItems(VerticalAlign.Center)
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+            .onClick(() => {
+              native.setDisplayVisible(0, true);
+              this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
+                this.activeWorkbenchTab = this.activeInstanceId;
+              });
+            })
+          }
+        }
+      }
+      .scrollable(ScrollDirection.Horizontal)
+      .scrollBar(BarState.Off)
+      .layoutWeight(1)
+
+      if (this.isViewingWorkbenchDevice()) {
+        Button({ type: ButtonType.Capsule }) {
+          Row({ space: Spacing.XS }) {
+            SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
+              .fontSize(IconSize.XS)
+              .fontColor([$r('sys.color.icon_emphasize')])
+            Text('全屏')
+              .fontSize(FontSize.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_emphasize'))
+          }
+        }
+        .height(30)
+        .padding({ left: Spacing.MD, right: Spacing.MD })
+        .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+        .onClick(() => {
+          this.runAnimated(Motion.SPRING_SMOOTH, Motion.DUR_SHORT, () => {
+            this.workbenchFullscreen = true;
+          });
+        })
+      }
+    }
+    .width('100%')
+    .height(42)
+    .padding({ left: Spacing.LG, right: Spacing.LG })
+    .backgroundColor($r('sys.color.comp_background_primary'))
+    .border({ width: { bottom: 0.6 }, color: $r('sys.color.comp_divider') })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  private workbenchLiveStage() {
+    Stack({ alignContent: Alignment.TopEnd }) {
+      // Tablet Plan A: Isolated EmbeddedUIExtensionAbility live slots (kept mounted across tab switches)
+      ForEach(
+        this.embedSlots,
+        (slot: EmbedWorkbenchSlot) => {
+          Stack() {
+            EmbeddedComponent(
+              {
+                bundleName: 'org.svbox.android',
+                abilityName: slot.abilityName,
+                parameters: {
+                  'instanceId': slot.instanceId,
+                  'instanceName': slot.name,
+                  'resolutionKey': slot.resKey,
+                }
+              },
+              EmbeddedType.EMBEDDED_UI_EXTENSION
+            )
+              .width('100%')
+              .height('100%')
+              .onTerminated(() => {
+                this.closeEmbeddedWorkbenchSlot(slot.instanceId);
+              })
+              .onError(() => {
+                this.handleEmbeddedSlotError(slot);
+              })
+          }
+          .width('100%')
+          .height('100%')
+          .visibility(this.activeWorkbenchTab === slot.instanceId ? Visibility.Visible : Visibility.None)
+        },
+        (slot: EmbedWorkbenchSlot): string => `embed_${slot.slotIdx}_${slot.instanceId}`
+      )
+
+      // Foldable Expanded: Direct in-process live viewport (shares graphics context with Fusion Mode)
+      if (isFoldableExpanded() && this.running && this.embedSlots.length === 0 &&
+          this.activeWorkbenchTab === this.activeInstanceId) {
+        Column({ space: 0 }) {
+          Stack({ alignContent: Alignment.Center }) {
+            XComponent({
+              id: 'svbox_display_0',
+              type: XComponentType.SURFACE,
+              libraryname: 'entry'
+            })
+              .width(this.computeFoldFitW())
+              .height(this.computeFoldFitH())
+              .backgroundColor('#000000')
+          }
+          .width('100%')
+          .layoutWeight(1)
+          .backgroundColor('#0D0F14')
+          .onAreaChange((_oldVal: Area, newVal: Area) => {
+            const w: number = Number(newVal.width);
+            const h: number = Number(newVal.height);
+            if (w > 100 && h > 100) {
+              this.foldStageW = w;
+              this.foldStageH = h;
+            }
+          })
+
+          if (!this.workbenchFullscreen) {
+            Row({ space: Spacing.XL }) {
+              Button({ type: ButtonType.Circle }) {
+                SymbolGlyph($r('sys.symbol.chevron_left'))
+                  .fontSize(IconSize.SM)
+                  .fontColor([$r('sys.color.icon_primary')])
+              }
+              .width(ControlSize.BTN_SM)
+              .height(ControlSize.BTN_SM)
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+              .onClick(() => { native.sendNavKey('back'); })
+
+              Button({ type: ButtonType.Circle }) {
+                SymbolGlyph($r('sys.symbol.house'))
+                  .fontSize(IconSize.SM)
+                  .fontColor([$r('sys.color.icon_primary')])
+              }
+              .width(ControlSize.BTN_SM)
+              .height(ControlSize.BTN_SM)
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+              .onClick(() => { native.sendNavKey('home'); })
+
+              Button({ type: ButtonType.Circle }) {
+                SymbolGlyph($r('sys.symbol.rectangle_on_rectangle'))
+                  .fontSize(IconSize.SM)
+                  .fontColor([$r('sys.color.icon_primary')])
+              }
+              .width(ControlSize.BTN_SM)
+              .height(ControlSize.BTN_SM)
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+              .onClick(() => { native.sendNavKey('recents'); })
+            }
+            .width('100%')
+            .height(44)
+            .justifyContent(FlexAlign.Center)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .border({ width: { top: 0.6 }, color: $r('sys.color.comp_divider') })
+          }
+        }
+        .width('100%')
+        .height('100%')
+      }
+
+      // Floating Exit Fullscreen Pill when maximized
+      if (this.workbenchFullscreen) {
+        Button({ type: ButtonType.Capsule }) {
+          Row({ space: Spacing.XS }) {
+            SymbolGlyph($r('sys.symbol.arrow_down_right_and_arrow_up_left'))
+              .fontSize(IconSize.XS)
+              .fontColor(['#FFFFFF'])
+            Text('退出全屏')
+              .fontSize(FontSize.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
+          }
+        }
+        .height(32)
+        .padding({ left: Spacing.MD, right: Spacing.MD })
+        .backgroundColor('#B3181C24')
+        .margin({ top: this.safeTopVp + Spacing.SM, right: Spacing.MD })
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+        .onClick(() => {
+          this.runAnimated(Motion.SPRING_SMOOTH, Motion.DUR_SHORT, () => {
+            this.workbenchFullscreen = false;
+          });
+        })
+      }
+    }
+    .width('100%')
+    .height('100%')
+    .visibility(this.isViewingWorkbenchDevice() ? Visibility.Visible : Visibility.None)
+  }
+
+  build() {
+    Column({ space: 0 }) {
+      // 1. Integrated HarmonyOS Title Bar (hidden during Workbench Fullscreen Maximize)
+      // Anchor for Global Settings Half-Modal Sheet
+      if (!this.workbenchFullscreen) {
+        Row({ space: Spacing.SM }) {
+          Row({ space: Spacing.SM }) {
+            Stack({ alignContent: Alignment.Center }) {
+              Column()
+                .width(28)
+                .height(28)
+                .borderRadius(Radius.SM)
+                .backgroundColor($r('sys.color.brand'))
+              SymbolGlyph($r('sys.symbol.pad_fill'))
+                .fontSize(IconSize.SM)
+                .fontColor([$r('sys.color.icon_on_primary')])
+            }
+            Text('Android 空间')
+              .fontSize(FontSize.TITLE_SM)
+              .fontWeight(FontWeight.Bold)
+              .fontColor($r('sys.color.font_primary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+
+            if (this.bp !== 'sm') {
+              Text(getDeviceFormLabel())
+                .fontSize(FontSize.BADGE)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_emphasize'))
+                .padding({ left: Spacing.SM, right: Spacing.SM, top: 2, bottom: 2 })
+                .borderRadius(Radius.BADGE)
+                .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+            }
+          }
+          .alignItems(VerticalAlign.Center)
+          .layoutWeight(1)
+
+          if (this.running && this.bp === 'lg') {
+            Row({ space: Spacing.SM }) {
+              Circle({ width: 7, height: 7 })
+                .fill(this.paused ? $r('sys.color.alert') : $r('sys.color.confirm'))
+              Text(`${this.refreshRate}Hz · CPU ${Math.round(this.cpuPercent)}% · 内存 ${this.memMb} MB`)
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_secondary'))
+            }
+            .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.XS + 1, bottom: Spacing.XS + 1 })
+            .borderRadius(Radius.MD)
+            .backgroundColor($r('sys.color.background_secondary'))
+            .transition(Motion.pillPopTransition())
+          }
+        }
+        .width('100%')
+        .height(ControlSize.TITLE_BAR_H + (isSystemFreeformWindow() ? 0 : this.safeTopVp))
+        .padding({
+          top: isSystemFreeformWindow() ? 0 : this.safeTopVp,
+          left: Spacing.LG,
+          right: isSystemFreeformWindow() ? Math.max(152, this.decorRightAvoidVp) : Spacing.LG
+        })
+        .backgroundColor($r('sys.color.comp_background_primary'))
+        .border({ width: { bottom: 0.6 }, color: $r('sys.color.comp_divider') })
+        .alignItems(VerticalAlign.Center)
+        .bindSheet($$this.showGlobalSettingsSheet, this.globalSettingsSheetBuilder(), {
+          preferType: this.computeSheetType(),
+          width: this.computeSheetWidth(580),
+          height: this.computeSheetHeight(560),
+          blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+          dragBar: false,
+          showClose: false,
+          shadow: ShadowStyle.OUTER_DEFAULT_LG
+        })
+      }
+
+      // 1b. Integrated Workbench Tab Strip (Tablet Fullscreen Plan A & Foldable Expanded)
+      if (!this.workbenchFullscreen && this.hasWorkbenchSessions()) {
+        this.workbenchTabStrip()
+      }
 
       // 2. Main Responsive Workspace (Left Rail on md/lg, Full Width on sm)
       // Anchor for Create Instance Half-Modal Sheet (permanent across all breakpoints)
       Row({ space: 0 }) {
-        if (this.bp !== 'sm') {
+        if (this.bp !== 'sm' && !this.workbenchFullscreen) {
           Column({ space: 0 }) {
             Stack({ alignContent: Alignment.TopStart }) {
               Column()
@@ -3050,30 +3627,39 @@ struct Index {
           .border({ width: { right: 0.6 }, color: $r('sys.color.comp_divider') })
         }
 
-        // Right Workspace Canvas with Page Switch Motion
+        // Right Workspace Canvas + Persistent Integrated Workbench Live Stage
         // Anchor for Device Settings Half-Modal Sheet
         Stack() {
-          if (this.activeNav === 'devices') {
-            Column() {
-              this.devicesWorkspace()
+          Stack() {
+            if (this.activeNav === 'devices') {
+              Column() {
+                this.devicesWorkspace()
+              }
+              .width('100%')
+              .height('100%')
+              .transition(Motion.pageSwitchTransition())
+            } else if (this.activeNav === 'apps') {
+              Column() {
+                this.appsWorkspace()
+              }
+              .width('100%')
+              .height('100%')
+              .transition(Motion.pageSwitchTransition())
+            } else {
+              Column() {
+                this.mobileSettingsWorkspace()
+              }
+              .width('100%')
+              .height('100%')
+              .transition(Motion.pageSwitchTransition())
             }
-            .width('100%')
-            .height('100%')
-            .transition(Motion.pageSwitchTransition())
-          } else if (this.activeNav === 'apps') {
-            Column() {
-              this.appsWorkspace()
-            }
-            .width('100%')
-            .height('100%')
-            .transition(Motion.pageSwitchTransition())
-          } else {
-            Column() {
-              this.mobileSettingsWorkspace()
-            }
-            .width('100%')
-            .height('100%')
-            .transition(Motion.pageSwitchTransition())
+          }
+          .width('100%')
+          .height('100%')
+          .visibility(this.isViewingWorkbenchDevice() ? Visibility.None : Visibility.Visible)
+
+          if (this.hasWorkbenchSessions()) {
+            this.workbenchLiveStage()
           }
         }
         .layoutWeight(1)
@@ -3082,7 +3668,7 @@ struct Index {
         .bindSheet($$this.showDeviceSettingsSheet, this.deviceSettingsSheetBuilder(), {
           preferType: this.computeSheetType(),
           width: this.computeSheetWidth(780),
-          height: this.bp === 'sm' ? SheetSize.LARGE : 600,
+          height: this.computeSheetHeight(620),
           blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
           dragBar: false,
           showClose: false,
@@ -3094,96 +3680,99 @@ struct Index {
       .bindSheet($$this.showCreateSheet, this.createSheetBuilder(), {
         preferType: this.computeSheetType(),
         width: this.computeSheetWidth(680),
-        height: this.bp === 'sm' ? SheetSize.LARGE : 650,
+        height: this.computeSheetHeight(640),
         blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
         dragBar: this.bp === 'sm',
         showClose: true,
-        title: { title: '新建 Android 设备', subtitle: '选择系统镜像与 Google 组件，每台设备拥有独立隔离数据分区' },
+        title: { title: '新建 Android 设备', subtitle: '选择系统版本与配置方案，每台设备拥有独立存储空间' },
         shadow: ShadowStyle.OUTER_DEFAULT_LG
       })
 
-      // 3. Bottom Bar: HarmonyOS Mobile Bottom Navigation (sm) OR Desktop Status Footer (md/lg)
+      // 3. Bottom Bar: HarmonyOS Mobile Bottom Navigation (sm) OR Status Footer (md/lg)
       // Anchor for Backup & Restore Half-Modal Sheet
-      if (this.bp === 'sm') {
-        Row() {
-          this.mobileBottomTabItem('devices', '设备', $r('sys.symbol.display'), 0, () => {
-            this.switchNavAnimated('devices');
+      if (!this.workbenchFullscreen) {
+        if (this.bp === 'sm') {
+          Row() {
+            this.mobileBottomTabItem('devices', '设备', $r('sys.symbol.display'), 0, () => {
+              this.switchNavAnimated('devices');
+            })
+            this.mobileBottomTabItem('apps', '应用', $r('sys.symbol.square_grid_2x2'), this.appList.length, () => {
+              this.switchNavAnimated('apps');
+            })
+            this.mobileBottomTabItem('settings', '设置', $r('sys.symbol.gearshape'), 0, () => {
+              this.switchNavAnimated('settings');
+            })
+          }
+          .width('100%')
+          .height(56 + this.safeBottomVp)
+          .padding({ bottom: this.safeBottomVp })
+          .backgroundColor($r('sys.color.comp_background_primary'))
+          .border({ width: { top: 0.6 }, color: $r('sys.color.comp_divider') })
+          .bindSheet($$this.showBackupSheet, this.backupSheetBuilder(), {
+            preferType: SheetType.BOTTOM,
+            width: '100%',
+            height: SheetSize.LARGE,
+            blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+            dragBar: true,
+            showClose: true,
+            title: {
+              title: '备份与还原',
+              subtitle: this.editingInstance ? `${this.editingInstance.name} (#${this.editingInstance.index})` : ''
+            },
+            shadow: ShadowStyle.OUTER_DEFAULT_LG
           })
-          this.mobileBottomTabItem('apps', '应用', $r('sys.symbol.square_grid_2x2'), this.appList.length, () => {
-            this.switchNavAnimated('apps');
-          })
-          this.mobileBottomTabItem('settings', '设置', $r('sys.symbol.gearshape'), 0, () => {
-            this.switchNavAnimated('settings');
-          })
-        }
-        .width('100%')
-        .height(56)
-        .backgroundColor($r('sys.color.comp_background_primary'))
-        .border({ width: { top: 0.6 }, color: $r('sys.color.comp_divider') })
-        .bindSheet($$this.showBackupSheet, this.backupSheetBuilder(), {
-          preferType: SheetType.BOTTOM,
-          width: '100%',
-          height: SheetSize.LARGE,
-          blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-          dragBar: true,
-          showClose: true,
-          title: {
-            title: '备份与还原',
-            subtitle: this.editingInstance ? `${this.editingInstance.name} (#${this.editingInstance.index})` : ''
-          },
-          shadow: ShadowStyle.OUTER_DEFAULT_LG
-        })
-      } else {
-        Row({ space: Spacing.MD }) {
-          Text(`共 ${this.instances.length} 台设备 · ${this.getRunningInstanceCount() > 0 ? `${this.getRunningInstanceCount()} 台运行中` : '全部已停止'}`)
-            .fontSize(FontSize.MICRO)
-            .fontColor($r('sys.color.font_secondary'))
+        } else {
+          Row({ space: Spacing.MD }) {
+            Text(`共 ${this.instances.length} 台设备 · ${this.getRunningInstanceCount() > 0 ? `${this.getRunningInstanceCount()} 台运行中` : '全部已停止'}`)
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_secondary'))
 
-          if (this.cloningBusy) {
-            Row({ space: Spacing.XS + 2 }) {
-              LoadingProgress().width(14).height(14).color($r('sys.color.brand'))
-              Text('正在复制设备数据...')
+            if (this.cloningBusy) {
+              Row({ space: Spacing.XS + 2 }) {
+                LoadingProgress().width(14).height(14).color($r('sys.color.brand'))
+                Text('正在复制设备数据...')
+                  .fontSize(FontSize.MICRO)
+                  .fontColor($r('sys.color.font_emphasize'))
+              }
+              .transition(Motion.pillPopTransition())
+            } else if (this.statusText.length > 0) {
+              Text(`· ${this.statusText === 'Idle' ? '就绪' : this.statusText}`)
                 .fontSize(FontSize.MICRO)
-                .fontColor($r('sys.color.font_emphasize'))
+                .fontColor($r('sys.color.font_tertiary'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .layoutWeight(1)
+            } else {
+              Blank()
             }
-            .transition(Motion.pillPopTransition())
-          } else if (this.statusText.length > 0) {
-            Text(`· ${this.statusText === 'Idle' ? '就绪' : this.statusText}`)
-              .fontSize(FontSize.MICRO)
-              .fontColor($r('sys.color.font_tertiary'))
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
-          } else {
-            Blank()
-          }
 
-          if (this.bp === 'lg') {
-            Text(this.gpuRenderer.length > 0 ? this.gpuRenderer : 'Maleoon Vulkan · svbox Runtime')
-              .fontSize(FontSize.MICRO)
-              .fontColor($r('sys.color.font_tertiary'))
-              .maxLines(1)
+            if (this.bp === 'lg' && this.hostCap) {
+              Text(`${formatPerfTierLabel(this.hostCap.perfTier)} · 可同时运行 ${getMaxConcurrentSlots(this.hostCap)} 台 · 安全配额 ${formatMbToGb(this.hostCap.safeMemBudgetMb)}`)
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_tertiary'))
+                .maxLines(1)
+            }
           }
+          .width('100%')
+          .height(ControlSize.FOOTER_BAR_H + this.safeBottomVp)
+          .padding({ left: Spacing.LG, right: Spacing.LG, bottom: this.safeBottomVp })
+          .backgroundColor($r('sys.color.comp_background_primary'))
+          .border({ width: { top: 0.6 }, color: $r('sys.color.comp_divider') })
+          .alignItems(VerticalAlign.Center)
+          .bindSheet($$this.showBackupSheet, this.backupSheetBuilder(), {
+            preferType: SheetType.CENTER,
+            width: this.computeSheetWidth(540),
+            height: this.computeSheetHeight(520),
+            blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+            dragBar: false,
+            showClose: true,
+            title: {
+              title: '备份与还原',
+              subtitle: this.editingInstance ? `${this.editingInstance.name} (#${this.editingInstance.index})` : ''
+            },
+            shadow: ShadowStyle.OUTER_DEFAULT_LG
+          })
         }
-        .width('100%')
-        .height(ControlSize.FOOTER_BAR_H)
-        .padding({ left: Spacing.LG, right: Spacing.LG })
-        .backgroundColor($r('sys.color.comp_background_primary'))
-        .border({ width: { top: 0.6 }, color: $r('sys.color.comp_divider') })
-        .alignItems(VerticalAlign.Center)
-        .bindSheet($$this.showBackupSheet, this.backupSheetBuilder(), {
-          preferType: SheetType.CENTER,
-          width: this.computeSheetWidth(540),
-          height: 520,
-          blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-          dragBar: false,
-          showClose: true,
-          title: {
-            title: '备份与还原',
-            subtitle: this.editingInstance ? `${this.editingInstance.name} (#${this.editingInstance.index})` : ''
-          },
-          shadow: ShadowStyle.OUTER_DEFAULT_LG
-        })
       }
     }
     .width('100%')
@@ -3195,7 +3784,7 @@ struct Index {
     .bindSheet($$this.showGmsRegisterSheet, this.gmsRegisterSheetBuilder(), {
       preferType: this.computeSheetType(),
       width: this.computeSheetWidth(900),
-      height: this.bp === 'sm' ? SheetSize.LARGE : 680,
+      height: this.computeSheetHeight(680),
       blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
       dragBar: false,
       showClose: false,

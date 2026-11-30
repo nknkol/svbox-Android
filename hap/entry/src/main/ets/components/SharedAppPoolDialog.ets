@@ -36,6 +36,7 @@ export interface RunningInstanceBrief {
   fps: number;
   adbPort: number;
   memMb: number;
+  configuredMemMb?: number;
   cpuPct: number;
   activeProcs: number;
   statusText: string;

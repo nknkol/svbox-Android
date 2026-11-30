@@ -16,6 +16,8 @@
 #include <sched.h>
 #include <sstream>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/sysinfo.h>
 #include <thread>
 #include <unistd.h>
 #include <unordered_map>
@@ -937,6 +939,141 @@ Telemetry SampleTelemetry(const std::vector<pid_t>& rootPids, bool sync, bool al
         }
     }
     return snap;
+}
+
+namespace {
+
+bool ReadMemInfoMb(uint32_t& outTotalMb, uint32_t& outAvailMb) {
+    uint64_t totalKb = 0;
+    uint64_t availKb = 0;
+    uint64_t freeKb = 0;
+    uint64_t cachedKb = 0;
+    std::ifstream f("/proc/meminfo");
+    if (f) {
+        std::string line;
+        while (std::getline(f, line)) {
+            unsigned long long v = 0;
+            if (line.rfind("MemTotal:", 0) == 0 && sscanf(line.c_str() + 9, "%llu", &v) == 1) {
+                totalKb = v;
+            } else if (line.rfind("MemAvailable:", 0) == 0 && sscanf(line.c_str() + 13, "%llu", &v) == 1) {
+                availKb = v;
+            } else if (line.rfind("MemFree:", 0) == 0 && sscanf(line.c_str() + 8, "%llu", &v) == 1) {
+                freeKb = v;
+            } else if (line.rfind("Cached:", 0) == 0 && sscanf(line.c_str() + 7, "%llu", &v) == 1) {
+                cachedKb = v;
+            }
+        }
+    }
+    if (totalKb == 0) {
+        struct sysinfo si = {};
+        if (sysinfo(&si) == 0) {
+            uint64_t unit = si.mem_unit > 0 ? si.mem_unit : 1;
+            totalKb = (static_cast<uint64_t>(si.totalram) * unit) / 1024ull;
+            availKb = (static_cast<uint64_t>(si.freeram + si.bufferram) * unit) / 1024ull;
+        }
+    }
+    if (totalKb == 0) return false;
+    if (availKb == 0) availKb = freeKb + cachedKb;
+    outTotalMb = static_cast<uint32_t>(totalKb / 1024ull);
+    outAvailMb = static_cast<uint32_t>(availKb / 1024ull);
+    return true;
+}
+
+bool CheckVulkanSupportedOnce() {
+    static std::atomic<int> cached{-1};
+    int cur = cached.load(std::memory_order_acquire);
+    if (cur >= 0) return cur != 0;
+    void* h = dlopen("libvulkan.so", RTLD_LAZY | RTLD_LOCAL);
+    bool ok = (h != nullptr);
+    if (h) dlclose(h);
+    cached.store(ok ? 1 : 0, std::memory_order_release);
+    return ok;
+}
+
+} // namespace
+
+uint32_t ReadLiveMemAvailableMb() {
+    uint32_t tot = 0, avail = 0;
+    if (ReadMemInfoMb(tot, avail)) return avail;
+    return 4096;
+}
+
+HostCapability ProbeHostCapability(const std::string& filesDir) {
+    EnsureCoreTopologyProbed(600);
+    CoreTopology topo = GetCoreTopology();
+    std::vector<int32_t> allowed = QueryAllowedCpus();
+
+    HostCapability cap;
+    cap.totalCores = (topo.probed && topo.totalCores > 0)
+        ? topo.totalCores
+        : std::max<int32_t>(4, static_cast<int32_t>(allowed.size()));
+    cap.bigCores = static_cast<int32_t>(topo.bigCores.size());
+    cap.mediumCores = static_cast<int32_t>(topo.mediumCores.size());
+    cap.littleCores = static_cast<int32_t>(topo.littleCores.size());
+
+    int32_t hostReserve = (cap.totalCores >= 12) ? 2 : ((cap.totalCores >= 6) ? 1 : 0);
+    cap.maxGuestCores = std::max<int32_t>(1, cap.totalCores - hostReserve);
+
+    uint32_t totMb = 8192, availMb = 4096;
+    if (ReadMemInfoMb(totMb, availMb)) {
+        cap.memTotalMb = totMb;
+        cap.memAvailableMb = availMb;
+    }
+
+    // Dynamic memory budget calibrated from HarmonyOS 8GB entry tablet baseline:
+    // - 8GB (<=9216MB): 7168MB budget (allows 3x low-spec or 1G+6G, blocks 1G+6G+1G)
+    // - 12GB (<=13312MB): 10240MB budget
+    // - 16GB (<=18432MB): 13824MB budget
+    // - >16GB (24-32GB PC): ~85% of total RAM rounded down to 512MB step
+    if (cap.memTotalMb <= 6656) {
+        cap.safeMemBudgetMb = 4608;
+        cap.maxSingleInstanceMemMb = 4096;
+    } else if (cap.memTotalMb <= 9216) {
+        cap.safeMemBudgetMb = 7168;
+        cap.maxSingleInstanceMemMb = 6144;
+    } else if (cap.memTotalMb <= 13312) {
+        cap.safeMemBudgetMb = 10240;
+        cap.maxSingleInstanceMemMb = 8192;
+    } else if (cap.memTotalMb <= 18432) {
+        cap.safeMemBudgetMb = 13824;
+        cap.maxSingleInstanceMemMb = 8192;
+    } else {
+        uint32_t pct85 = (cap.memTotalMb * 85u) / 100u;
+        cap.safeMemBudgetMb = (pct85 / 512u) * 512u;
+        cap.maxSingleInstanceMemMb = 12288;
+    }
+
+    if (!filesDir.empty()) {
+        struct statvfs sv = {};
+        if (statvfs(filesDir.c_str(), &sv) == 0) {
+            uint64_t availBytes = static_cast<uint64_t>(sv.f_bavail) * static_cast<uint64_t>(sv.f_frsize);
+            cap.freeDiskMb = static_cast<uint32_t>(availBytes / (1024ull * 1024ull));
+        }
+    }
+
+    cap.vulkanSupported = CheckVulkanSupportedOnce();
+
+    // Flagship tier unlocks 100% native screen resolution on mobile/tablet/foldable.
+    bool isFlagship = cap.vulkanSupported && cap.memTotalMb >= 11000 &&
+                      (cap.totalCores >= 12 || (cap.bigCores >= 4 && cap.totalCores >= 8));
+    bool isHigh = cap.vulkanSupported && cap.memTotalMb >= 10000 && cap.totalCores >= 8;
+    bool isStandard = cap.memTotalMb >= 7000 && cap.totalCores >= 6;
+
+    if (isFlagship) {
+        cap.perfTier = "flagship";
+        cap.allowNativeResolution = true;
+    } else if (isHigh) {
+        cap.perfTier = "high";
+        cap.allowNativeResolution = false;
+    } else if (isStandard) {
+        cap.perfTier = "standard";
+        cap.allowNativeResolution = false;
+    } else {
+        cap.perfTier = "entry";
+        cap.allowNativeResolution = false;
+    }
+
+    return cap;
 }
 
 } // namespace SchedQos

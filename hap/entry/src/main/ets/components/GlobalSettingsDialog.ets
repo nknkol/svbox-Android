@@ -1,4 +1,5 @@
-import native from 'libentry.so';
+import native, { HostCapabilityInfo } from 'libentry.so';
+import { LengthUnit } from '@kit.ArkUI';
 import {
   ControlSize,
   FontSize,
@@ -7,11 +8,22 @@ import {
   Radius,
   Spacing
 } from '../common/DesignTokens';
-import { defaultGlobalSettings, GlobalSettings } from '../model/InstanceModel';
+import {
+  formatMbToGb,
+  formatPerfTierLabel,
+  getDeviceFormLabel,
+  getHostCapability,
+  getMaxConcurrentSlots,
+  isSystemFreeformWindow
+} from '../common/DeviceProfile';
+import { defaultGlobalSettings, DeviceInstance, GlobalSettings } from '../model/InstanceModel';
 
 @Component
 export struct GlobalSettingsSheet {
   initialSettings: GlobalSettings | undefined = undefined;
+  filesDir: string = '';
+  @Prop instances: DeviceInstance[] = [];
+  @Prop runningInstanceIds: string[] = [];
   @Prop compactLayout: boolean = false;
   @Prop embeddedTab: boolean = false;
   onSave: (next: GlobalSettings) => void = (): void => {};
@@ -26,12 +38,15 @@ export struct GlobalSettingsSheet {
   @State private backupDir: string = '/storage/Users/currentUser/Download/svbox-backups';
   @State private sortBy: string = 'index';
   @State private viewMode: string = 'card';
+  @State private fusionDeviceId: string = 'inst_0';
   @State private dirStatusHint: string = '';
+  @State private hostCap: HostCapabilityInfo | undefined = undefined;
 
   @State private savedAutoBootDefault: boolean = false;
   @State private savedBatchStartIntervalSec: number = 3;
   @State private savedWindowArrangeMode: string = 'grid';
   @State private savedBackupDir: string = '/storage/Users/currentUser/Download/svbox-backups';
+  @State private savedFusionDeviceId: string = 'inst_0';
 
   aboutToAppear(): void {
     const def: GlobalSettings = defaultGlobalSettings();
@@ -42,15 +57,25 @@ export struct GlobalSettingsSheet {
     this.backupDir = src.backupDir;
     this.sortBy = src.sortBy;
     this.viewMode = src.viewMode;
+    this.fusionDeviceId = src.fusionDeviceId ?? '';
 
     this.savedAutoBootDefault = src.autoBootDefault;
     this.savedBatchStartIntervalSec = src.batchStartIntervalSec;
     this.savedWindowArrangeMode = src.windowArrangeMode;
     this.savedBackupDir = src.backupDir;
+    this.savedFusionDeviceId = src.fusionDeviceId ?? '';
+    this.hostCap = getHostCapability(this.filesDir);
   }
 
   private isCompact(): boolean {
     return this.compactLayout || (this.containerWidthVp > 0 && this.containerWidthVp < 560);
+  }
+
+  private isCurrentFusionRunning(): boolean {
+    if (this.savedFusionDeviceId.length === 0) {
+      return false;
+    }
+    return this.runningInstanceIds.indexOf(this.savedFusionDeviceId) >= 0;
   }
 
   private normalizedBackupDir(): string {
@@ -62,7 +87,8 @@ export struct GlobalSettingsSheet {
     return this.autoBootDefault !== this.savedAutoBootDefault ||
       this.batchStartIntervalSec !== this.savedBatchStartIntervalSec ||
       this.windowArrangeMode !== this.savedWindowArrangeMode ||
-      this.normalizedBackupDir() !== this.savedBackupDir;
+      this.normalizedBackupDir() !== this.savedBackupDir ||
+      this.fusionDeviceId !== this.savedFusionDeviceId;
   }
 
   private isModifiedFromDefault(): boolean {
@@ -70,7 +96,8 @@ export struct GlobalSettingsSheet {
     return this.autoBootDefault !== def.autoBootDefault ||
       this.batchStartIntervalSec !== def.batchStartIntervalSec ||
       this.windowArrangeMode !== def.windowArrangeMode ||
-      this.normalizedBackupDir() !== def.backupDir;
+      this.normalizedBackupDir() !== def.backupDir ||
+      this.fusionDeviceId !== def.fusionDeviceId;
   }
 
   private animateSelect(fn: () => void): void {
@@ -91,6 +118,9 @@ export struct GlobalSettingsSheet {
       this.batchStartIntervalSec = def.batchStartIntervalSec;
       this.windowArrangeMode = def.windowArrangeMode;
       this.backupDir = def.backupDir;
+      if (!this.isCurrentFusionRunning()) {
+        this.fusionDeviceId = def.fusionDeviceId;
+      }
       this.dirStatusHint = '';
     });
     if (this.hasUnsavedChanges()) {
@@ -109,6 +139,7 @@ export struct GlobalSettingsSheet {
       backupDir: cleanDir,
       sortBy: this.sortBy,
       viewMode: this.viewMode,
+      fusionDeviceId: this.fusionDeviceId,
     };
     this.animateSelect(() => {
       this.backupDir = cleanDir;
@@ -116,6 +147,7 @@ export struct GlobalSettingsSheet {
       this.savedBatchStartIntervalSec = next.batchStartIntervalSec;
       this.savedWindowArrangeMode = next.windowArrangeMode;
       this.savedBackupDir = next.backupDir;
+      this.savedFusionDeviceId = next.fusionDeviceId;
     });
     this.onSave(next);
   }
@@ -157,18 +189,35 @@ export struct GlobalSettingsSheet {
     })
   }
 
+  @Builder
+  private capMetricPill(label: string, val: string) {
+    Column({ space: 2 }) {
+      Text(label)
+        .fontSize(FontSize.BADGE)
+        .fontColor($r('sys.color.font_tertiary'))
+      Text(val)
+        .fontSize(FontSize.CAPTION)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('sys.color.font_primary'))
+    }
+    .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.SM, bottom: Spacing.SM })
+    .borderRadius(Radius.MD)
+    .backgroundColor($r('sys.color.background_secondary'))
+    .alignItems(HorizontalAlign.Start)
+  }
+
   build() {
     Column({ space: 0 }) {
-      // Top Header Bar with dynamic Reset / Save buttons (no bottom footer bar)
+      // Top Header Bar with dynamic Reset / Save buttons
       Row({ space: Spacing.SM }) {
         Column({ space: 2 }) {
-          Text('设置中心')
+          Text('应用设置')
             .fontSize(this.isCompact() ? FontSize.TITLE_MD : FontSize.TITLE_LG)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('sys.color.font_primary'))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text('svbox Android · HarmonyOS')
+          Text(`Android 空间 · ${getDeviceFormLabel()}`)
             .fontSize(FontSize.MICRO)
             .fontColor($r('sys.color.font_tertiary'))
             .maxLines(1)
@@ -241,7 +290,132 @@ export struct GlobalSettingsSheet {
 
       Scroll() {
         Column({ space: Spacing.MD }) {
-          // Startup & Multi-instance behavior
+          // 1. Global Single Fusion Mode Binding Card
+          Column({ space: Spacing.SM }) {
+            Row({ space: Spacing.SM }) {
+              Text('融合模式绑定设备')
+                .fontSize(FontSize.BODY_MD)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_secondary'))
+                .layoutWeight(1)
+              Text('全局限 1 台')
+                .fontSize(FontSize.BADGE)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_emphasize'))
+                .padding({ left: Spacing.SM, right: Spacing.SM, top: 2, bottom: 2 })
+                .borderRadius(Radius.BADGE)
+                .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+            }
+            .width('100%')
+
+            Text('融合模式允许将安卓应用作为独立原生窗口与系统融合运行，支持分屏与任务切换。其余设备将自动以传统模式运行；当前绑定的设备关机后可随时切换。')
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_tertiary'))
+              .lineHeight(17)
+
+            if (this.isCurrentFusionRunning()) {
+              Row({ space: Spacing.XS + 2 }) {
+                SymbolGlyph($r('sys.symbol.lock'))
+                  .fontSize(IconSize.XS)
+                  .fontColor([$r('sys.color.alert')])
+                Text('当前融合模式设备正在运行中，请先停止该设备后再切换绑定对象')
+                  .fontSize(FontSize.MICRO)
+                  .fontColor($r('sys.color.alert'))
+                  .layoutWeight(1)
+              }
+              .width('100%')
+              .padding({ left: Spacing.SM, right: Spacing.SM, top: Spacing.XS + 2, bottom: Spacing.XS + 2 })
+              .borderRadius(Radius.SM)
+              .backgroundColor('#1FED6F21')
+            }
+
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              Button('不启用（全部传统模式）', { type: ButtonType.Capsule })
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .fontSize(FontSize.CAPTION)
+                .fontColor(this.fusionDeviceId === '' ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+                .backgroundColor(this.fusionDeviceId === '' ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
+                .enabled(!this.isCurrentFusionRunning())
+                .opacity(this.isCurrentFusionRunning() ? 0.5 : 1.0)
+                .onClick(() => {
+                  this.animateSelect(() => { this.fusionDeviceId = ''; });
+                })
+
+              ForEach(
+                this.instances,
+                (inst: DeviceInstance) => {
+                  Button(`#${inst.index} ${inst.name}`, { type: ButtonType.Capsule })
+                    .height(ControlSize.BTN_SM)
+                    .padding({ left: Spacing.MD, right: Spacing.MD })
+                    .fontSize(FontSize.CAPTION)
+                    .fontColor(this.fusionDeviceId === inst.id ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+                    .backgroundColor(this.fusionDeviceId === inst.id ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
+                    .enabled(!this.isCurrentFusionRunning())
+                    .opacity(this.isCurrentFusionRunning() ? 0.5 : 1.0)
+                    .onClick(() => {
+                      this.animateSelect(() => { this.fusionDeviceId = inst.id; });
+                    })
+                },
+                (inst: DeviceInstance): string => `fuse_${inst.id}_${this.fusionDeviceId === inst.id ? 1 : 0}_${this.isCurrentFusionRunning() ? 1 : 0}`
+              )
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
+          .borderRadius(Radius.CARD)
+          .backgroundColor($r('sys.color.comp_background_primary'))
+          .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+          .alignItems(HorizontalAlign.Start)
+
+          // 2. Host Hardware Performance Capability Card (clean product copy)
+          if (this.hostCap) {
+            Column({ space: Spacing.SM }) {
+              Row({ space: Spacing.SM }) {
+                Text('本机性能评估')
+                  .fontSize(FontSize.BODY_MD)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.font_secondary'))
+                  .layoutWeight(1)
+                Text(formatPerfTierLabel(this.hostCap.perfTier))
+                  .fontSize(FontSize.BADGE)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.confirm'))
+                  .padding({ left: Spacing.SM, right: Spacing.SM, top: 2, bottom: 2 })
+                  .borderRadius(Radius.BADGE)
+                  .backgroundColor('#1F64BB5C')
+              }
+              .width('100%')
+
+              Flex({
+                wrap: FlexWrap.Wrap,
+                space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+              }) {
+                this.capMetricPill('同时运行上限', `${getMaxConcurrentSlots(this.hostCap)} 台`)
+                this.capMetricPill('安全内存配额', formatMbToGb(this.hostCap.safeMemBudgetMb))
+                this.capMetricPill('单设备核心上限', `${this.hostCap.maxGuestCores} 核`)
+                this.capMetricPill('原生分辨率', this.hostCap.allowNativeResolution ? '已解锁' : '旗舰机型专享')
+              }
+              .width('100%')
+
+              Text('系统会根据当前已运行设备的内存分配动态校验剩余空间，防止同时运行多台设备时超出硬件承载上限。')
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_tertiary'))
+                .lineHeight(16)
+            }
+            .width('100%')
+            .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
+            .borderRadius(Radius.CARD)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+            .alignItems(HorizontalAlign.Start)
+          }
+
+          // 3. Startup & Multi-instance behavior
           Column({ space: Spacing.MD }) {
             Text('启动与多开')
               .fontSize(FontSize.BODY_MD)
@@ -253,7 +427,7 @@ export struct GlobalSettingsSheet {
                 Text('启动应用时自动开机默认设备')
                   .fontSize(FontSize.BODY_LG)
                   .fontColor($r('sys.color.font_primary'))
-                Text('关闭后仅打开设备管理面板，按需启动指定实例')
+                Text('关闭后仅打开设备管理面板，按需启动指定设备')
                   .fontSize(FontSize.MICRO)
                   .fontColor($r('sys.color.font_tertiary'))
               }
@@ -272,10 +446,10 @@ export struct GlobalSettingsSheet {
 
             Row({ space: Spacing.MD }) {
               Column({ space: Spacing.XS }) {
-                Text('批量操作间隔（秒）')
+                Text('批量启动间隔（秒）')
                   .fontSize(FontSize.BODY_LG)
                   .fontColor($r('sys.color.font_primary'))
-                Text('避免短时间内触发过高 CPU / IO 峰值')
+                Text('错峰启动多台设备，降低瞬间资源占用')
                   .fontSize(FontSize.MICRO)
                   .fontColor($r('sys.color.font_tertiary'))
               }
@@ -348,35 +522,37 @@ export struct GlobalSettingsSheet {
           .border({ width: 0.6, color: $r('sys.color.comp_divider') })
           .alignItems(HorizontalAlign.Start)
 
-          // Window Arrangement
-          Column({ space: Spacing.MD }) {
-            Text('窗口排列方式')
-              .fontSize(FontSize.BODY_MD)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('sys.color.font_secondary'))
+          // 4. Window Arrangement (only relevant in System Freeform mode: PC & Tablet Freeform)
+          if (isSystemFreeformWindow()) {
+            Column({ space: Spacing.MD }) {
+              Text('窗口排列方式')
+                .fontSize(FontSize.BODY_MD)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_secondary'))
 
-            if (this.isCompact()) {
-              Column({ space: Spacing.SM }) {
-                this.arrangeModeCard('grid', '网格平铺（并排）', '按窗口宽度从左向右自动并排对齐')
-                this.arrangeModeCard('cascade', '对角层叠排列', '沿对角线错开排列，方便快速切换窗口')
+              if (this.isCompact()) {
+                Column({ space: Spacing.SM }) {
+                  this.arrangeModeCard('grid', '网格平铺（并排）', '按窗口宽度从左向右自动并排对齐')
+                  this.arrangeModeCard('cascade', '对角层叠排列', '沿对角线错开排列，方便快速切换窗口')
+                }
+                .width('100%')
+              } else {
+                Row({ space: Spacing.MD }) {
+                  this.arrangeModeCard('grid', '网格平铺（并排）', '按窗口宽度从左向右自动并排对齐')
+                  this.arrangeModeCard('cascade', '对角层叠排列', '沿对角线错开排列，方便快速切换窗口')
+                }
+                .width('100%')
               }
-              .width('100%')
-            } else {
-              Row({ space: Spacing.MD }) {
-                this.arrangeModeCard('grid', '网格平铺（并排）', '按窗口宽度从左向右自动并排对齐')
-                this.arrangeModeCard('cascade', '对角层叠排列', '沿对角线错开排列，方便快速切换窗口')
-              }
-              .width('100%')
             }
+            .width('100%')
+            .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
+            .borderRadius(Radius.CARD)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+            .alignItems(HorizontalAlign.Start)
           }
-          .width('100%')
-          .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
-          .borderRadius(Radius.CARD)
-          .backgroundColor($r('sys.color.comp_background_primary'))
-          .border({ width: 0.6, color: $r('sys.color.comp_divider') })
-          .alignItems(HorizontalAlign.Start)
 
-          // Backup Directory
+          // 5. Backup Directory
           Column({ space: Spacing.MD }) {
             Text('数据与备份目录')
               .fontSize(FontSize.BODY_MD)
@@ -470,7 +646,7 @@ export struct GlobalSettingsSheet {
           left: this.isCompact() ? Spacing.LG : Spacing.XXL,
           right: this.isCompact() ? Spacing.LG : Spacing.XXL,
           top: Spacing.MD,
-          bottom: Spacing.XL
+          bottom: Spacing.XXL + Spacing.MD
         })
       }
       .width('100%')

@@ -183,6 +183,23 @@ export const setDisplay0Rotation: (rotation: number) => boolean;
 export const notifyWindowActive: (slot: number, active: boolean) => boolean;
 export const setCtrlVHandler: (slot: number, cb: (slot: number) => void) => boolean;
 export const clearCtrlVHandler: (slot: number) => boolean;
+export interface HostCapabilityInfo {
+  totalCores: number;
+  bigCores: number;
+  mediumCores: number;
+  littleCores: number;
+  maxGuestCores: number;
+  memTotalMb: number;
+  memAvailableMb: number;
+  safeMemBudgetMb: number;
+  maxSingleInstanceMemMb: number;
+  freeDiskMb: number;
+  vulkanSupported: boolean;
+  allowNativeResolution: boolean;
+  perfTier: string; // 'entry' | 'standard' | 'high' | 'flagship'
+}
+
+export const getHostCapability: (filesDir?: string) => HostCapabilityInfo;
 export const getStatus: (includeTelemetry?: boolean) => RuntimeStatus;
 export const listRunningInstances: (sandboxTempDir: string) => string;
 export const sendInstanceCtrlAsync: (
