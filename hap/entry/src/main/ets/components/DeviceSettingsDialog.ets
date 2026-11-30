@@ -35,6 +35,7 @@ import {
   formatGpuModeLabel,
   formatSyscallModeLabel,
   normalizeArm32TranslatorMode,
+  normalizeCloseAction,
   normalizeDiskLimitGb,
   normalizeGmsMode,
   normalizeSyscallMode,
@@ -186,6 +187,8 @@ export struct DeviceSettingsSheet {
   @State private draftEnableGms: boolean = false;
   @State private draftGmsMode: string = 'none';
   @State private draftKeepAlive: boolean = true;
+  @State private draftCloseAction: string = 'stop';
+  @State private draftUseSharedApps: boolean = true;
   @State private draftPreventSleep: boolean = false;
   @State private draftAutoGamepad: boolean = true;
   @State private draftCompactDisk: boolean = false;
@@ -248,6 +251,8 @@ export struct DeviceSettingsSheet {
       this.draftGmsMode = normalizeGmsMode(snap.gmsMode, snap.enableGms);
       this.draftEnableGms = this.draftGmsMode !== 'none';
       this.draftKeepAlive = snap.keepAlive;
+      this.draftCloseAction = normalizeCloseAction(snap.closeAction);
+      this.draftUseSharedApps = snap.useSharedApps !== false;
       this.draftPreventSleep = snap.preventSleep;
       this.draftAutoGamepad = snap.autoGamepad;
       this.draftCompactDisk = snap.compactDisk;
@@ -291,6 +296,8 @@ export struct DeviceSettingsSheet {
       this.draftEnableRoot !== b.enableRoot ||
       this.draftGmsMode !== normalizeGmsMode(b.gmsMode, b.enableGms) ||
       this.draftKeepAlive !== b.keepAlive ||
+      normalizeCloseAction(this.draftCloseAction) !== normalizeCloseAction(b.closeAction) ||
+      this.draftUseSharedApps !== (b.useSharedApps !== false) ||
       this.draftPreventSleep !== b.preventSleep ||
       this.draftAutoGamepad !== b.autoGamepad ||
       this.draftCompactDisk !== b.compactDisk ||
@@ -316,6 +323,8 @@ export struct DeviceSettingsSheet {
       this.draftEnableRoot !== true ||
       this.draftGmsMode !== 'none' ||
       this.draftKeepAlive !== true ||
+      this.draftCloseAction !== 'stop' ||
+      this.draftUseSharedApps !== true ||
       this.draftPreventSleep !== false ||
       this.draftAutoGamepad !== true ||
       this.draftCompactDisk !== false ||
@@ -717,6 +726,8 @@ export struct DeviceSettingsSheet {
       this.draftEnableGms = false;
       this.draftGmsMode = 'none';
       this.draftKeepAlive = true;
+      this.draftCloseAction = 'stop';
+      this.draftUseSharedApps = true;
       this.draftPreventSleep = false;
       this.draftAutoGamepad = true;
       this.draftCompactDisk = false;
@@ -756,6 +767,8 @@ export struct DeviceSettingsSheet {
     next.gmsMode = this.draftGmsMode;
     next.enableGms = this.draftGmsMode !== 'none';
     next.keepAlive = this.draftKeepAlive;
+    next.closeAction = normalizeCloseAction(this.draftCloseAction);
+    next.useSharedApps = this.draftUseSharedApps;
     next.preventSleep = this.draftPreventSleep;
     next.autoGamepad = this.draftAutoGamepad;
     next.compactDisk = this.draftCompactDisk;
@@ -816,8 +829,32 @@ export struct DeviceSettingsSheet {
             }
           })
           SettingsOptionPill({
+            label: '极省多开 (1核/1.5G/30Hz)',
+            active: this.draftProfile === 'Eco' && this.draftCpuCores === 1 && this.draftRefreshRate === 30,
+            onTap: () => {
+              this.animateOption(() => {
+                this.draftProfile = 'Eco';
+                this.draftCpuCores = 1;
+                this.draftMemMb = 1536;
+                this.draftRefreshRate = 30;
+              });
+            }
+          })
+          SettingsOptionPill({
+            label: '多开游戏 (2核/2G/30Hz)',
+            active: this.draftProfile === 'Eco' && this.draftCpuCores === 2 && this.draftRefreshRate === 30,
+            onTap: () => {
+              this.animateOption(() => {
+                this.draftProfile = 'Eco';
+                this.draftCpuCores = 2;
+                this.draftMemMb = 2048;
+                this.draftRefreshRate = 30;
+              });
+            }
+          })
+          SettingsOptionPill({
             label: '节能模式',
-            active: this.draftProfile === 'Eco',
+            active: this.draftProfile === 'Eco' && this.draftRefreshRate !== 30,
             onTap: () => {
               this.animateOption(() => {
                 this.draftProfile = 'Eco';
@@ -850,6 +887,11 @@ export struct DeviceSettingsSheet {
               wrap: FlexWrap.Wrap,
               space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
             }) {
+              SettingsOptionPill({
+                label: '1 核',
+                active: this.draftCpuCores === 1,
+                onTap: () => { this.animateOption(() => { this.draftCpuCores = 1; }); }
+              })
               SettingsOptionPill({
                 label: '2 核',
                 active: this.draftCpuCores === 2,
@@ -885,6 +927,11 @@ export struct DeviceSettingsSheet {
               wrap: FlexWrap.Wrap,
               space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
             }) {
+              SettingsOptionPill({
+                label: '1 核',
+                active: this.draftCpuCores === 1,
+                onTap: () => { this.animateOption(() => { this.draftCpuCores = 1; }); }
+              })
               SettingsOptionPill({
                 label: '2 核',
                 active: this.draftCpuCores === 2,
@@ -930,9 +977,24 @@ export struct DeviceSettingsSheet {
               space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
             }) {
               SettingsOptionPill({
+                label: '1 GB',
+                active: this.draftMemMb === 1024,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 1024; }); }
+              })
+              SettingsOptionPill({
+                label: '1.5 GB',
+                active: this.draftMemMb === 1536,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 1536; }); }
+              })
+              SettingsOptionPill({
                 label: '2 GB',
                 active: this.draftMemMb === 2048,
                 onTap: () => { this.animateOption(() => { this.draftMemMb = 2048; }); }
+              })
+              SettingsOptionPill({
+                label: '3 GB',
+                active: this.draftMemMb === 3072,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 3072; }); }
               })
               SettingsOptionPill({
                 label: '4 GB',
@@ -965,9 +1027,24 @@ export struct DeviceSettingsSheet {
               space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
             }) {
               SettingsOptionPill({
+                label: '1 GB',
+                active: this.draftMemMb === 1024,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 1024; }); }
+              })
+              SettingsOptionPill({
+                label: '1.5 GB',
+                active: this.draftMemMb === 1536,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 1536; }); }
+              })
+              SettingsOptionPill({
                 label: '2 GB',
                 active: this.draftMemMb === 2048,
                 onTap: () => { this.animateOption(() => { this.draftMemMb = 2048; }); }
+              })
+              SettingsOptionPill({
+                label: '3 GB',
+                active: this.draftMemMb === 3072,
+                onTap: () => { this.animateOption(() => { this.draftMemMb = 3072; }); }
               })
               SettingsOptionPill({
                 label: '4 GB',
@@ -2326,6 +2403,46 @@ export struct DeviceSettingsSheet {
           checked: this.draftEnableRoot,
           onToggle: (v: boolean) => { this.draftEnableRoot = v; }
         })
+        Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+        SettingsToggleRow({
+          title: '启用共享应用库（单次安装多容器共用）',
+          desc: '以只读层零拷贝挂载公共游戏/应用库，每个容器仍拥有完全独立的账号与存档数据（重启生效）',
+          checked: this.draftUseSharedApps,
+          onToggle: (v: boolean) => { this.draftUseSharedApps = v; }
+        })
+        Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+        Column({ space: Spacing.SM }) {
+          Text('关闭窗口 (×) 行为（PC 独立多开窗口）')
+            .fontSize(FontSize.BODY_MD)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.font_primary'))
+          Text('单独配置点击该设备模拟器窗口右上角「×」时的动作，保存后实时生效')
+            .fontSize(FontSize.MICRO)
+            .fontColor($r('sys.color.font_tertiary'))
+          Flex({
+            wrap: FlexWrap.Wrap,
+            space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+          }) {
+            SettingsOptionPill({
+              label: '直接停止设备',
+              active: this.draftCloseAction === 'stop',
+              onTap: () => { this.animateOption(() => { this.draftCloseAction = 'stop'; }); }
+            })
+            SettingsOptionPill({
+              label: '最小化到后台挂机',
+              active: this.draftCloseAction === 'background',
+              onTap: () => { this.animateOption(() => { this.draftCloseAction = 'background'; }); }
+            })
+            SettingsOptionPill({
+              label: '每次关闭时询问',
+              active: this.draftCloseAction === 'ask',
+              onTap: () => { this.animateOption(() => { this.draftCloseAction = 'ask'; }); }
+            })
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
         Divider().color($r('sys.color.comp_divider')).opacity(0.35)
         SettingsToggleRow({
           title: '后台保活运行',

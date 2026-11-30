@@ -386,7 +386,7 @@ void GfxstreamBridge::SetVisible(bool visible) {
 }
 
 void GfxstreamBridge::SetRefreshRate(int32_t hz) {
-    if (hz != 60 && hz != 90 && hz != 120) hz = 60;
+    if (hz != 30 && hz != 45 && hz != 60 && hz != 90 && hz != 120) hz = 60;
     std::lock_guard<std::mutex> lk(mu_);
     targetHz_ = hz;
     if (active_.load(std::memory_order_acquire) && fnSetVsyncHz_) {

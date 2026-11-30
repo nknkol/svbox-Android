@@ -1,9 +1,9 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { KeyboardAvoidMode, window } from '@kit.ArkUI';
-import native from 'libentry.so';
+import { KeyboardAvoidMode, promptAction, window } from '@kit.ArkUI';
+import native, { RuntimeStatus } from 'libentry.so';
 import { findPresetByKey, InstanceConfig, instanceConfigStore, ResolutionPresetItem } from '../common/AppWindowPrefs';
-import { getDeviceFormFactor } from '../common/DeviceProfile';
+import { getDeviceFormFactor, isPcDevice } from '../common/DeviceProfile';
 import {
   applyImmersiveDecor,
   registerSlotWindow,
@@ -12,6 +12,7 @@ import {
   updateDecorButtonTheme
 } from '../common/WindowHelper';
 import { hostImeManager } from '../common/HostImeController';
+import { DeviceInstance, instanceManager, normalizeCloseAction } from '../model/InstanceModel';
 
 const TAG: string = 'SvboxEmuWin';
 const EMU_TOP_BAR_VP: number = 40;
@@ -21,6 +22,106 @@ export default class EmulatorWindowAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
   private initialPresetW: number = 720;
   private initialPresetH: number = 1280;
+  private closePromptBusy: boolean = false;
+  private allowCloseDirectly: boolean = false;
+
+  private getCurrentInstanceId(): string {
+    const id: string | undefined = this.localStorage.get<string>('emuInstanceId');
+    return id && id.length > 0 ? id : 'inst_0';
+  }
+
+  private resolveCloseAction(): string {
+    try {
+      const inst: DeviceInstance | undefined = instanceManager.getFreshById(
+        this.context.filesDir,
+        this.getCurrentInstanceId()
+      );
+      if (inst) {
+        return normalizeCloseAction(inst.closeAction);
+      }
+    } catch (_e) {
+    }
+    return 'stop';
+  }
+
+  private async handleWindowWillClose(win: window.Window): Promise<boolean> {
+    if (this.allowCloseDirectly || !isPcDevice()) {
+      return false;
+    }
+    let st: RuntimeStatus | undefined = undefined;
+    try {
+      st = native.getStatus(false);
+    } catch (_e) {
+    }
+    if (!st || !st.running || native.isStopRequestedByCtrl()) {
+      return false;
+    }
+
+    const action: string = this.resolveCloseAction();
+    if (action === 'background') {
+      try {
+        native.setDisplayVisible(0, false);
+        await win.minimize();
+      } catch (_e) {
+      }
+      return true;
+    }
+    if (action === 'stop') {
+      this.allowCloseDirectly = true;
+      try {
+        await native.stopContainerAsync();
+      } catch (_e) {
+        try {
+          native.fastKillContainer();
+        } catch (_e2) {
+        }
+      }
+      return false;
+    }
+
+    // action === 'ask'
+    if (this.closePromptBusy) {
+      return true;
+    }
+    this.closePromptBusy = true;
+    try {
+      const title: string = this.localStorage.get<string>('emuInstanceName') ?? '当前设备';
+      const resp: promptAction.ShowDialogSuccessResponse = await win.getUIContext().getPromptAction().showDialog({
+        title: `关闭「${title}」`,
+        message: '选择关闭窗口后的行为（可在设备设置中修改此设备的默认关闭动作）',
+        buttons: [
+          { text: '后台挂机', color: '#0A59F7' },
+          { text: '停止设备', color: '#E84026' },
+          { text: '取消', color: '#666666' },
+        ],
+      });
+      if (resp.index === 0) {
+        try {
+          native.setDisplayVisible(0, false);
+          await win.minimize();
+        } catch (_e) {
+        }
+        return true;
+      }
+      if (resp.index === 1) {
+        this.allowCloseDirectly = true;
+        try {
+          await native.stopContainerAsync();
+        } catch (_e) {
+          try {
+            native.fastKillContainer();
+          } catch (_e2) {
+          }
+        }
+        return false;
+      }
+      return true;
+    } catch (_e) {
+      return true;
+    } finally {
+      this.closePromptBusy = false;
+    }
+  }
 
   private applyWant(want: Want): void {
     const params = want.parameters;
@@ -64,6 +165,10 @@ export default class EmulatorWindowAbility extends UIAbility {
     hilog.info(0x0000, TAG, 'EmulatorWindowAbility onNewWant');
     this.applyWant(want);
     try {
+      if (this.mainWindow) {
+        this.mainWindow.showWindow().catch(() => {});
+      }
+      native.setDisplayVisible(0, true);
       native.notifyWindowActive(0, true);
       hostImeManager.setWindowActive(0, true);
       if (native.isWmAgentReady()) {
@@ -131,6 +236,13 @@ export default class EmulatorWindowAbility extends UIAbility {
           hostImeManager.setWindowActive(0, false);
         }
       });
+      try {
+        win.on('windowWillClose', (): Promise<boolean> => {
+          return this.handleWindowWillClose(win);
+        });
+      } catch (wErr) {
+        hilog.warn(0x0000, TAG, 'windowWillClose registration skipped: %{public}s', String(wErr));
+      }
     } catch (err) {
       hilog.error(0x0000, TAG, 'windowStage setup error: %{public}s', String(err));
     }
@@ -165,6 +277,12 @@ export default class EmulatorWindowAbility extends UIAbility {
     unregisterSlotWindow(0);
     try {
       native.setDisplayVisible(0, false);
+      if (isPcDevice()) {
+        const st: RuntimeStatus = native.getStatus(false);
+        if (st.running) {
+          native.fastKillContainer();
+        }
+      }
     } catch (_e) {
     }
   }

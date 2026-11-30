@@ -47,7 +47,8 @@ std::string ResolveCpuset(const std::string& profile,
                           const std::string& customCpuset,
                           int32_t targetCores,
                           int32_t* outNice,
-                          std::string* outSched);
+                          std::string* outSched,
+                          int32_t instanceSlot = 0);
 
 // Re-apply fast-cluster CPU affinity (excluding slow little cores) to host
 // interactive/GPU threads and same-UID container child threads when HarmonyOS

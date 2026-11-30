@@ -36,6 +36,7 @@ import {
 import {
   getDeviceFormLabel,
   isMobileDevice,
+  isPcDevice,
   supportsMultiInstance
 } from '../common/DeviceProfile';
 import {
@@ -52,6 +53,7 @@ import { GmsRegisterSheet } from '../components/GmsRegisterDialog';
 import { RenameDialog } from '../components/RenameDialog';
 import { BackupRestoreSheet } from '../components/BackupRestoreDialog';
 import { GlobalSettingsSheet } from '../components/GlobalSettingsDialog';
+import { RunningInstanceBrief, SharedAppPoolDialog } from '../components/SharedAppPoolDialog';
 
 const TAG: string = 'SvboxMain';
 const NAV_RAIL_ITEM_H: number = 58;
@@ -112,6 +114,8 @@ struct Index {
   @State private statusText: string = '就绪';
   @State private cloningBusy: boolean = false;
   @State private stoppingBusy: boolean = false;
+  @State private runningInstances: RunningInstanceBrief[] = [];
+  @State private showSharedPoolSheet: boolean = false;
 
   // Integrated Apps Center State
   @State private iconsDir: string = '';
@@ -179,8 +183,41 @@ struct Index {
     return undefined;
   }
 
+  private findRunningInstance(id: string): RunningInstanceBrief | undefined {
+    for (let i: number = 0; i < this.runningInstances.length; i++) {
+      if (this.runningInstances[i].instanceId === id && this.runningInstances[i].running) {
+        return this.runningInstances[i];
+      }
+    }
+    return undefined;
+  }
+
   private isInstanceRunning(inst: DeviceInstance): boolean {
+    if (this.findRunningInstance(inst.id) !== undefined) {
+      return true;
+    }
     return this.running && this.activeInstanceId === inst.id;
+  }
+
+  private getRunningInstanceCount(): number {
+    let count: number = 0;
+    for (let i: number = 0; i < this.instances.length; i++) {
+      if (this.isInstanceRunning(this.instances[i])) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  private refreshRunningInstances(): void {
+    try {
+      const raw: string = native.listRunningInstances(this.getSandboxTempDir());
+      const parsed: RunningInstanceBrief[] = JSON.parse(raw) as RunningInstanceBrief[];
+      if (Array.isArray(parsed)) {
+        this.runningInstances = parsed;
+      }
+    } catch (_e) {
+    }
   }
 
   private isSelected(id: string): boolean {
@@ -411,6 +448,9 @@ struct Index {
       }
 
       const entryFg: boolean = AppStorage.get<boolean>('entryForeground') ?? true;
+      if (isPcDevice()) {
+        this.refreshRunningInstances();
+      }
       const st: RuntimeStatus = native.getStatus(entryFg);
       const runningChanged: boolean = st.running !== this.running;
       if (runningChanged) {
@@ -645,6 +685,18 @@ struct Index {
   }
 
   private startDeviceInstance(inst: DeviceInstance, bootMode: string): void {
+    // On HarmonyOS PC (2in1), every device instance runs in its own isolated
+    // UIAbility process (org.svbox.android:emu_<instId>) so multiple Android
+    // containers & games can run concurrently side-by-side without interfering.
+    if (isPcDevice()) {
+      this.activeInstanceId = inst.id;
+      instanceManager.markLastRun(this.getSandboxFilesDir(), inst.id);
+      const alreadyRunning: boolean = this.findRunningInstance(inst.id) !== undefined;
+      this.openEmulatorWindow(inst);
+      this.showToast(alreadyRunning ? `已唤起「${inst.name}」窗口` : `正在独立窗口中启动「${inst.name}」`);
+      return;
+    }
+
     if (this.running && this.activeInstanceId !== inst.id) {
       const runningInst: DeviceInstance | undefined = this.getInstanceById(this.activeInstanceId);
       const curName: string = runningInst ? runningInst.name : '当前设备';
@@ -688,7 +740,8 @@ struct Index {
         inst.adbPort,
         inst.enableGms,
         inst.gmsMode,
-        inst.baseImageId
+        inst.baseImageId,
+        inst.useSharedApps
       );
       native.setResourceConfig(inst.profile, '', inst.memLimitMb, inst.diskLimitGb, inst.cpuCores);
       native.setGpuMode(inst.gpuMode);
@@ -716,6 +769,73 @@ struct Index {
     } catch (e) {
       hilog.error(0x0000, TAG, 'doStartDeviceInstance error: %{public}s', String(e));
       this.showToast(`启动失败：${String(e)}`);
+    }
+  }
+
+  private async stopInstanceById(inst: DeviceInstance): Promise<void> {
+    if (this.findRunningInstance(inst.id) !== undefined) {
+      this.showToast(`正在停止「${inst.name}」...`);
+      try {
+        await native.sendInstanceCtrlAsync(this.getSandboxTempDir(), inst.id, 'STOP', 15000);
+        setTimeout(() => { this.refreshRunningInstances(); }, 600);
+      } catch (e) {
+        this.showToast(`停止「${inst.name}」失败：${String(e)}`);
+      }
+      return;
+    }
+    if (this.running && this.activeInstanceId === inst.id) {
+      await this.stopActiveInstance();
+    }
+  }
+
+  private async stopAllRunningInstances(): Promise<void> {
+    const tempDir: string = this.getSandboxTempDir();
+    const targets: RunningInstanceBrief[] = this.runningInstances.slice();
+    if (targets.length > 0) {
+      this.showToast(`正在停止全部 ${targets.length} 台运行中的设备...`);
+      for (let i: number = 0; i < targets.length; i++) {
+        native.sendInstanceCtrlAsync(tempDir, targets[i].instanceId, 'STOP', 15000).catch(() => {});
+      }
+      setTimeout(() => { this.refreshRunningInstances(); }, 800);
+    }
+    if (this.running) {
+      await this.stopActiveInstance();
+    }
+  }
+
+  private batchStartSelected(): void {
+    const ids: string[] = this.selectedIds.slice();
+    if (ids.length === 0) return;
+    if (!isPcDevice()) {
+      const first: DeviceInstance | undefined = this.getInstanceById(ids[0]);
+      if (first) this.startDeviceInstance(first, 'full');
+      return;
+    }
+    const intervalMs: number = Math.max(1, this.globalSettings.batchStartIntervalSec) * 1000;
+    this.showToast(`正在按 ${Math.round(intervalMs / 1000)} 秒间隔批量启动 ${ids.length} 台设备...`);
+    for (let i: number = 0; i < ids.length; i++) {
+      const targetId: string = ids[i];
+      setTimeout(() => {
+        const target: DeviceInstance | undefined = this.getInstanceById(targetId);
+        if (target) {
+          this.startDeviceInstance(target, 'full');
+        }
+      }, i * intervalMs);
+    }
+  }
+
+  private async batchStopSelected(): Promise<void> {
+    const ids: string[] = this.selectedIds.slice();
+    let stopped: number = 0;
+    for (let i: number = 0; i < ids.length; i++) {
+      const target: DeviceInstance | undefined = this.getInstanceById(ids[i]);
+      if (target && this.isInstanceRunning(target)) {
+        await this.stopInstanceById(target);
+        stopped += 1;
+      }
+    }
+    if (stopped === 0) {
+      await this.stopAllRunningInstances();
     }
   }
 
@@ -1189,6 +1309,21 @@ struct Index {
   }
 
   @Builder
+  private sharedPoolSheetBuilder() {
+    SharedAppPoolDialog({
+      filesDir: this.getSandboxFilesDir(),
+      tempDir: this.getSandboxTempDir(),
+      instances: this.instances,
+      onClose: () => {
+        this.showSharedPoolSheet = false;
+      },
+      onToast: (msg: string) => {
+        this.showToast(msg);
+      },
+    })
+  }
+
+  @Builder
   private gmsRegisterSheetBuilder() {
     GmsRegisterSheet({
       instance: this.editingInstance,
@@ -1656,7 +1791,7 @@ struct Index {
           .backgroundColor('#1AE84026')
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
           .onClick(() => {
-            this.stopActiveInstance();
+            this.stopInstanceById(inst);
           })
         } else {
           Button({ type: ButtonType.Capsule }) {
@@ -1944,7 +2079,7 @@ struct Index {
           .hoverEffect(HoverEffect.Highlight)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
           .onClick(() => {
-            this.stopActiveInstance();
+            this.stopInstanceById(inst);
           })
         } else {
           Button({ type: ButtonType.Circle }) {
@@ -2050,7 +2185,7 @@ struct Index {
         .backgroundColor('#1AE84026')
         .hoverEffect(HoverEffect.Highlight)
         .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
-        .onClick(() => { this.stopActiveInstance(); })
+        .onClick(() => { this.stopInstanceById(inst); })
       } else {
         Button({ type: ButtonType.Circle }) {
           SymbolGlyph($r('sys.symbol.play_fill'))
@@ -2146,6 +2281,56 @@ struct Index {
               .onClick(() => {
                 this.setBatchModeAnimated(true);
               })
+
+              Button({ type: ButtonType.Capsule }) {
+                Row({ space: Spacing.XS + 2 }) {
+                  SymbolGlyph($r('sys.symbol.square_grid_2x2'))
+                    .fontSize(IconSize.SM)
+                    .fontColor([$r('sys.color.icon_emphasize')])
+                  Text(this.bp === 'sm' ? '共享库' : '共享应用库')
+                    .fontSize(FontSize.BODY_MD)
+                    .fontColor($r('sys.color.font_primary'))
+                }
+              }
+              .height(ControlSize.BTN_MD)
+              .padding({ left: Spacing.MD, right: Spacing.MD })
+              .backgroundColor($r('sys.color.comp_background_primary'))
+              .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+              .onClick(() => {
+                this.showSharedPoolSheet = true;
+              })
+              .bindSheet($$this.showSharedPoolSheet, this.sharedPoolSheetBuilder(), {
+                preferType: this.computeSheetType(),
+                width: this.computeSheetWidth(760),
+                height: this.bp === 'sm' ? SheetSize.LARGE : 620,
+                blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+                dragBar: false,
+                showClose: false,
+                shadow: ShadowStyle.OUTER_DEFAULT_LG
+              })
+
+              if (this.getRunningInstanceCount() > 1) {
+                Button({ type: ButtonType.Capsule }) {
+                  Row({ space: Spacing.XS + 2 }) {
+                    SymbolGlyph($r('sys.symbol.power'))
+                      .fontSize(IconSize.SM)
+                      .fontColor([$r('sys.color.warning')])
+                    Text(`全部停止 (${this.getRunningInstanceCount()})`)
+                      .fontSize(FontSize.BODY_MD)
+                      .fontColor($r('sys.color.warning'))
+                  }
+                }
+                .height(ControlSize.BTN_MD)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .backgroundColor('#1AE84026')
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                .onClick(() => {
+                  this.stopAllRunningInstances();
+                })
+              }
             } else {
               Text('移动设备单容器模式 · 自由多窗')
                 .fontSize(FontSize.CAPTION)
@@ -2286,8 +2471,7 @@ struct Index {
               .hoverEffect(HoverEffect.Highlight)
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
               .onClick(() => {
-                const first: DeviceInstance | undefined = this.getInstanceById(this.selectedIds[0]);
-                if (first) this.startDeviceInstance(first, 'full');
+                this.batchStartSelected();
               })
 
             Button('关闭', { type: ButtonType.Capsule })
@@ -2297,10 +2481,10 @@ struct Index {
               .fontColor($r('sys.color.font_primary'))
               .backgroundColor($r('sys.color.comp_background_primary'))
               .border({ width: 0.6, color: $r('sys.color.comp_divider') })
-              .enabled(this.running)
+              .enabled(this.getRunningInstanceCount() > 0)
               .hoverEffect(HoverEffect.Highlight)
               .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-              .onClick(() => { this.stopActiveInstance(); })
+              .onClick(() => { this.batchStopSelected(); })
 
             Button({ type: ButtonType.Capsule }) {
               Row({ space: Spacing.XS }) {
@@ -2951,7 +3135,7 @@ struct Index {
         })
       } else {
         Row({ space: Spacing.MD }) {
-          Text(`共 ${this.instances.length} 台设备 · ${this.running ? '1 台运行中' : '全部已停止'}`)
+          Text(`共 ${this.instances.length} 台设备 · ${this.getRunningInstanceCount() > 0 ? `${this.getRunningInstanceCount()} 台运行中` : '全部已停止'}`)
             .fontSize(FontSize.MICRO)
             .fontColor($r('sys.color.font_secondary'))
 

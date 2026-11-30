@@ -4,6 +4,7 @@
  * graphics HALs, SurfaceFlinger, and either BootAnimation demo or full
  * Android 14 (Zygote64 -> system_server) using svbox. */
 #include "android_runtime.h"
+#include "shared_app_pool.h"
 #include "userspace_exec.h"
 #include "ohos_bridge/audio_bridge.h"
 #include "ohos_bridge/gpu_bridge.h"
@@ -43,6 +44,71 @@
 #define LOG_TAG "SvboxRuntime"
 
 namespace {
+
+std::string SanitizeInstanceTag(const std::string& raw) {
+    std::string out;
+    out.reserve(20);
+    for (unsigned char c : raw) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out.push_back(static_cast<char>(c));
+        }
+    }
+    if (out.empty()) return "inst_0";
+    if (out.size() <= 20) return out;
+    // Preserve trailing unique digits/suffix when instanceId is long (e.g. inst_1795950841481_3)
+    uint32_t h = 2166136261u;
+    for (unsigned char c : out) { h ^= c; h *= 16777619u; }
+    char hbuf[16];
+    snprintf(hbuf, sizeof(hbuf), "i_%08x_", h);
+    std::string tail = out.substr(out.size() - 8);
+    return std::string(hbuf) + tail;
+}
+
+int32_t ComputeInstanceSlot(const std::string& id) {
+    if (id.empty() || id == "inst_0") return 0;
+    size_t pos = id.find_last_of('_');
+    if (pos != std::string::npos && pos + 1 < id.size()) {
+        int v = atoi(id.c_str() + pos + 1);
+        if (v > 0 && v < 64) return v;
+    }
+    uint32_t h = 2166136261u;
+    for (unsigned char c : id) { h ^= c; h *= 16777619u; }
+    return static_cast<int32_t>((h % 15u) + 1u);
+}
+
+int32_t ProbeFreeTcpPort(int32_t preferred) {
+    int32_t base = (preferred >= 1024 && preferred <= 65400) ? preferred : 5555;
+    for (int32_t off = 0; off < 64; ++off) {
+        int32_t cand = base + off;
+        int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (s < 0) return base;
+        int one = 1;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in sin = {};
+        sin.sin_family = AF_INET;
+        sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        sin.sin_port = htons(static_cast<uint16_t>(cand));
+        bool freePort = (bind(s, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin)) == 0);
+        close(s);
+        if (freePort) return cand;
+    }
+    return base;
+}
+
+std::string JsonEscapeRuntime(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c >= 0x20) out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
 
 constexpr const char* kBootClassPath =
     "/apex/com.android.art/javalib/core-oj.jar:"
@@ -1500,7 +1566,7 @@ bool AndroidRuntime::UseGfxstream() const {
 }
 
 void AndroidRuntime::SetRefreshRate(int32_t hz) {
-    if (hz != 60 && hz != 90 && hz != 120) hz = 60;
+    if (hz != 30 && hz != 45 && hz != 60 && hz != 90 && hz != 120) hz = 60;
     refreshRate_.store(hz);
     GfxstreamBridge::Instance().SetRefreshRate(hz);
     if (running_.load()) {
@@ -2143,6 +2209,10 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         args.push_back("--lower");
         args.push_back(gmsLayerDir_);
     }
+    if (useSharedApps_.load() && !sharedAppsLayerDir_.empty()) {
+        args.push_back("--lower");
+        args.push_back(sharedAppsLayerDir_);
+    }
     args.insert(args.end(), {
         "--lower", rootfs_,
         "-u", "0:0",
@@ -2170,6 +2240,10 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         "--owner-db", dataBase_ + "/owner.db",
         "--proctab", runBase_ + "/proctab.bin",
     });
+    if (!instanceTag_.empty()) {
+        args.push_back("--abstract-ns");
+        args.push_back(instanceTag_);
+    }
     if (!procCmdline_.empty()) {
         args.push_back("--proc-cmdline");
         args.push_back(procCmdline_);
@@ -2683,15 +2757,31 @@ int32_t AndroidRuntime::ReapOrphans(const std::string& sandboxFilesDir) {
     if (filesDir.empty()) {
         filesDir = sandboxFiles_.empty() ? "/data/storage/el2/base/haps/entry/files" : sandboxFiles_;
     }
-    const std::string pgidFile = filesDir + "/active_container_pgids.txt";
     const pid_t myPid = getpid();
     const pid_t myPgrp = getpgrp();
     const uid_t myUid = getuid();
     int32_t reaped = 0;
+    int32_t liveSiblingOwners = 0;
 
-    // Layer 1: Reap any process groups persisted in active_container_pgids.txt
-    if (FileExists(pgidFile)) {
-        std::ifstream in(pgidFile);
+    // Layer 1: Scan per-instance active_pgids_*.txt (and legacy active_container_pgids.txt).
+    // Only reap files whose owning host UIAbility process is dead; NEVER touch live sibling instances!
+    std::vector<std::string> pgidFiles;
+    if (DIR* fdDir = opendir(filesDir.c_str())) {
+        while (struct dirent* de = readdir(fdDir)) {
+            std::string nm(de->d_name);
+            if (nm == "active_container_pgids.txt" ||
+                (nm.rfind("active_pgids_", 0) == 0 && nm.size() > 17 &&
+                 nm.substr(nm.size() - 4) == ".txt")) {
+                pgidFiles.push_back(filesDir + "/" + nm);
+            }
+        }
+        closedir(fdDir);
+    }
+
+    for (const std::string& pfile : pgidFiles) {
+        std::vector<pid_t> filePgids;
+        bool ownerAlive = false;
+        std::ifstream in(pfile);
         std::string line;
         while (std::getline(in, line)) {
             if (line.empty() || line[0] == '#') continue;
@@ -2699,9 +2789,22 @@ int32_t AndroidRuntime::ReapOrphans(const std::string& sandboxFilesDir) {
             long pgidVal = 0;
             long ownerVal = 0;
             if (!(iss >> pgidVal)) continue;
-            (void)(iss >> ownerVal);
+            if ((iss >> ownerVal) && ownerVal > 1 && static_cast<pid_t>(ownerVal) != myPid) {
+                if (kill(static_cast<pid_t>(ownerVal), 0) == 0) {
+                    ownerAlive = true;
+                }
+            }
             pid_t pgid = static_cast<pid_t>(pgidVal);
-            if (pgid <= 1 || pgid == myPid || pgid == myPgrp || pgid == reaperPid_) continue;
+            if (pgid > 1 && pgid != myPid && pgid != myPgrp && pgid != reaperPid_) {
+                filePgids.push_back(pgid);
+            }
+        }
+        in.close();
+        if (ownerAlive) {
+            liveSiblingOwners++;
+            continue;
+        }
+        for (pid_t pgid : filePgids) {
             if (kill(-pgid, 0) == 0 || kill(pgid, 0) == 0) {
                 kill(-pgid, SIGCONT);
                 kill(pgid, SIGCONT);
@@ -2710,12 +2813,12 @@ int32_t AndroidRuntime::ReapOrphans(const std::string& sandboxFilesDir) {
                 reaped++;
             }
         }
-        unlink(pgidFile.c_str());
+        unlink(pfile.c_str());
     }
 
-    // Layer 2: Belt-and-suspenders scan of /proc for any stray container processes
-    // owned by our exact UID (never touches our own HAP process or reaper).
-    DIR* procDir = opendir("/proc");
+    // Layer 2: Belt-and-suspenders scan of /proc ONLY when no other live sibling
+    // container instances exist (prevents killing concurrent multi-open instances).
+    DIR* procDir = (liveSiblingOwners == 0) ? opendir("/proc") : nullptr;
     if (procDir) {
         static const char* kContainerTags[] = {
             "svbox-binderd",
@@ -2859,7 +2962,7 @@ void AndroidRuntime::FastKillForExit() {
 
     if (pgidFileCopy.empty()) {
         std::string fdir = sandboxFiles_.empty() ? "/data/storage/el2/base/haps/entry/files" : sandboxFiles_;
-        pgidFileCopy = fdir + "/active_container_pgids.txt";
+        pgidFileCopy = fdir + "/active_pgids_" + instanceTag_ + ".txt";
     }
     if (FileExists(pgidFileCopy)) {
         std::ifstream in(pgidFileCopy);
@@ -2906,10 +3009,12 @@ void AndroidRuntime::SetInstanceConfig(const std::string& instanceId,
                                        int32_t adbPort,
                                        bool enableGms,
                                        const std::string& gmsMode,
-                                       const std::string& baseImageId) {
+                                       const std::string& baseImageId,
+                                       bool useSharedApps) {
     std::lock_guard<std::mutex> lk(mu_);
     if (!instanceId.empty()) {
         activeInstanceId_ = instanceId;
+        instanceTag_ = SanitizeInstanceTag(instanceId);
     }
     if (baseImageId == "redroid14" || baseImageId == "redroid14_3264" || baseImageId == "aosp14_play") {
         baseImageId_ = baseImageId;
@@ -2925,6 +3030,7 @@ void AndroidRuntime::SetInstanceConfig(const std::string& instanceId,
     customDpi_.store(customDpi >= 120 && customDpi <= 640 ? customDpi : 0);
     enableAudio_.store(enableAudio);
     enableRoot_.store(enableRoot);
+    useSharedApps_.store(useSharedApps);
     std::string resolvedGms = gmsMode;
     if (resolvedGms != "none" && resolvedGms != "microg" && resolvedGms != "full") {
         resolvedGms = enableGms ? "full" : "none";
@@ -3162,15 +3268,23 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     }
 
     sandboxFiles_ = sandboxFiles;
-    runBase_ = sandboxTempDir + "/svbox-android14-hap";
     std::string activeSubdir;
+    std::string instTag;
+    int32_t instSlot = 0;
     {
         std::lock_guard<std::mutex> lk(mu_);
         activeSubdir = dataSubdir_.empty() ? "userdata14" : dataSubdir_;
+        if (instanceTag_.empty()) instanceTag_ = SanitizeInstanceTag(activeInstanceId_);
+        instTag = instanceTag_;
+        instSlot = ComputeInstanceSlot(activeInstanceId_);
     }
+    runBase_ = sandboxTempDir + "/svbox-inst-" + instTag;
     dataBase_ = sandboxFiles + "/" + activeSubdir;
     rootUpper_ = runBase_ + "/root_upper";
     injectLayer_ = runBase_ + "/inject_layer";
+    sharedAppsLayerDir_ = (useSharedApps_.load() && SharedAppPool::HasSharedApps(sandboxFiles))
+        ? SharedAppPool::LayerRoot(sandboxFiles) : "";
+    adbPort_.store(ProbeFreeTcpPort(adbPort_.load()));
     shareHostDir_ = FileExists("/storage/Users/currentUser/Download")
         ? "/storage/Users/currentUser/Download/svbox-share"
         : (sandboxFiles + "/share");
@@ -3260,24 +3374,26 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
         activeCpuset_ = SchedQos::ResolveCpuset(
             profile_, customCpuset_,
             static_cast<int32_t>(targetCpuCores_.load()),
-            &activeNice_, &activeSched_);
+            &activeNice_, &activeSched_, instSlot);
         activeGpuMode_ = gpuMode_;
         activeSyscallMode_ = syscallMode_;
         chosenGpu = activeGpuMode_;
     }
 
-    // Reap any leftover orphan container processes from an abnormal previous exit
-    // and arm the kernel pipe-EOF orphan reaper BEFORE spawning anything.
+    // Reap any leftover orphan container processes from dead instances only,
+    // then arm this instance's kernel pipe-EOF orphan reaper BEFORE spawning anything.
     ReapOrphans(sandboxFiles);
-    StartOrphanReaper(sandboxFiles + "/active_container_pgids.txt");
+    StartOrphanReaper(sandboxFiles + "/active_pgids_" + instTag + ".txt");
 
     paused_.store(false);
+    stopRequestedByCtrl_.store(false);
     zygotePid_.store(-1);
     zygote32Pid_.store(-1);
     running_.store(true);
     SetStatus("Booting Android 14 (" + mode + " · " + chosenGpu + " · " +
               std::to_string(width) + "x" + std::to_string(height) + "@" +
               std::to_string(refreshRate_.load()) + "Hz)...");
+    StartHostCtrlServer();
     bootThread_ = std::thread(&AndroidRuntime::BootWorker, this, mode, width, height);
     return StatusText();
 }
@@ -4393,9 +4509,12 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     }
     wmAgentReady_.store(false);
 
-    const std::string logDir = FileExists(androidDir_)
+    const std::string logBase = FileExists(androidDir_)
         ? (androidDir_ + "/hap_logs")
         : (sandboxFiles_ + "/hap_logs");
+    const std::string logDir = (instanceTag_.empty() || instanceTag_ == "inst_0")
+        ? logBase
+        : (logBase + "/" + instanceTag_);
     MkdirP(logDir);
     int bootLogFd = open((logDir + "/boot.log").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     struct ScopedFd { int fd; ~ScopedFd() { if (fd >= 0) close(fd); } } bootLogGuard{bootLogFd};
@@ -5607,6 +5726,7 @@ std::string AndroidRuntime::Stop() {
     }
 
     GfxstreamBridge::Instance().Stop();
+    StopHostCtrlServer();
     StopOrphanReaper(true);
     SetStatus("Stopped");
     return "Stopped";
@@ -5731,6 +5851,307 @@ std::string AndroidRuntime::InstallApkSync(const std::string& guestApkPath) {
     return output.empty() ? "ERROR: pm install 返回空结果" : ("ERROR: " + output);
 }
 
+std::string AndroidRuntime::InstallSharedPkgSync(const std::string& hostPkgDir) {
+    if (!running_.load()) return "ERROR: 容器未运行";
+    std::vector<std::string> apks;
+    if (DIR* d = opendir(hostPkgDir.c_str())) {
+        while (struct dirent* de = readdir(d)) {
+            std::string nm(de->d_name);
+            if (nm.size() > 4 && nm.substr(nm.size() - 4) == ".apk") {
+                apks.push_back(nm);
+            }
+        }
+        closedir(d);
+    }
+    if (apks.empty()) return "ERROR: 共享目录中未找到 APK";
+    std::sort(apks.begin(), apks.end(), [](const std::string& a, const std::string& b) {
+        if (a == "base.apk") return true;
+        if (b == "base.apk") return false;
+        return a < b;
+    });
+
+    const std::string tmpDir = dataBase_ + "/data/local/tmp/shared_sync_" + std::to_string(getpid());
+    MkdirP(tmpDir);
+    chmod((dataBase_ + "/data/local").c_str(), 0755);
+    chmod((dataBase_ + "/data/local/tmp").c_str(), 0771);
+    chmod(tmpDir.c_str(), 0771);
+
+    std::vector<std::string> stagedHost;
+    std::vector<std::string> stagedGuest;
+    for (const auto& nm : apks) {
+        std::string hDst = tmpDir + "/" + nm;
+        unlink(hDst.c_str());
+        if (link((hostPkgDir + "/" + nm).c_str(), hDst.c_str()) != 0) {
+            if (!CopyRegularFile(hostPkgDir + "/" + nm, hDst)) continue;
+        }
+        chmod(hDst.c_str(), 0644);
+        stagedHost.push_back(hDst);
+        stagedGuest.push_back("/data/local/tmp/shared_sync_" + std::to_string(getpid()) + "/" + nm);
+    }
+    if (stagedGuest.empty()) {
+        RemoveDirRecursive(tmpDir);
+        return "ERROR: 暂存共享 APK 失败";
+    }
+    ForgetOwnerDbTree(dataBase_ + "/owner.db", stagedHost);
+
+    std::string res;
+    if (stagedGuest.size() == 1) {
+        res = InstallApkSync(stagedGuest[0]);
+    } else {
+        std::ostringstream sh;
+        sh << "SESS=$(cmd package install-create -r --bypass-low-target-sdk-block 2>&1 | sed -n 's/.*\\[\\([0-9]*\\)\\].*/\\1/p'); "
+           << "if [ -z \"$SESS\" ]; then echo ERR_CREATE; exit 1; fi; ";
+        for (size_t i = 0; i < stagedGuest.size(); ++i) {
+            sh << "cmd package install-write \"$SESS\" split_" << i << ".apk \"" << stagedGuest[i] << "\" || exit 2; ";
+        }
+        sh << "cmd package install-commit \"$SESS\"";
+        std::vector<std::string> argv = BaseSvboxArgs();
+        argv.push_back("--");
+        argv.push_back("system/bin/sh");
+        argv.push_back("-c");
+        argv.push_back(sh.str());
+        const std::string logPath = runBase_ + "/shared_install.log";
+        pid_t p = Spawn(argv, false, logPath);
+        if (p > 0) {
+            int st = 0;
+            waitpid(p, &st, 0);
+            std::lock_guard<std::mutex> lk(procMu_);
+            for (auto it = pids_.begin(); it != pids_.end(); ++it) {
+                if (*it == p) { pids_.erase(it); break; }
+            }
+        }
+        std::ifstream lf(logPath);
+        std::string out((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+        res = (out.find("Success") != std::string::npos) ? "OK" : ("ERROR: " + out);
+    }
+    RemoveDirRecursive(tmpDir);
+    return res;
+}
+
+void AndroidRuntime::WriteHostStateSnapshot() {
+    if (hostStatePath_.empty()) return;
+    std::string instId, stText;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        instId = activeInstanceId_;
+        stText = status_;
+    }
+    int32_t fps = GfxstreamBridge::Instance().IsActive()
+        ? GfxstreamBridge::Instance().Fps()
+        : HwcRenderer::Instance().Fps();
+    SchedQos::Telemetry tel = GetTelemetry(true);
+    int64_t nowMs = static_cast<int64_t>(time(nullptr)) * 1000ll;
+
+    std::ostringstream oss;
+    oss << "{\"instanceId\":\"" << JsonEscapeRuntime(instId) << "\""
+        << ",\"instanceTag\":\"" << JsonEscapeRuntime(instanceTag_) << "\""
+        << ",\"hostPid\":" << static_cast<int>(getpid())
+        << ",\"running\":" << (running_.load() ? "true" : "false")
+        << ",\"paused\":" << (paused_.load() ? "true" : "false")
+        << ",\"wmAgentReady\":" << (wmAgentReady_.load() ? "true" : "false")
+        << ",\"fps\":" << fps
+        << ",\"adbPort\":" << adbPort_.load()
+        << ",\"memMb\":" << (tel.containerRssMb + tel.hostNativeRssMb)
+        << ",\"cpuPct\":" << static_cast<int>(tel.appCpuPercent + 0.5)
+        << ",\"activeProcs\":" << tel.activeProcs
+        << ",\"statusText\":\"" << JsonEscapeRuntime(stText) << "\""
+        << ",\"updatedMs\":" << nowMs << "}\n";
+
+    std::string tmpPath = hostStatePath_ + ".tmp";
+    int fd = open(tmpPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        std::string body = oss.str();
+        (void)write(fd, body.data(), body.size());
+        close(fd);
+        rename(tmpPath.c_str(), hostStatePath_.c_str());
+    }
+}
+
+void AndroidRuntime::StartHostCtrlServer() {
+    StopHostCtrlServer();
+    MkdirP(runBase_);
+    hostStatePath_ = runBase_ + "/host_state.json";
+    hostCtrlSockPath_ = runBase_ + "/host_ctrl.sock";
+    unlink(hostCtrlSockPath_.c_str());
+
+    int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (sfd >= 0) {
+        struct sockaddr_un sa = {};
+        sa.sun_family = AF_UNIX;
+        if (hostCtrlSockPath_.size() < sizeof(sa.sun_path)) {
+            strncpy(sa.sun_path, hostCtrlSockPath_.c_str(), sizeof(sa.sun_path) - 1);
+            if (bind(sfd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) == 0 &&
+                listen(sfd, 16) == 0) {
+                hostCtrlListenFd_ = sfd;
+            } else {
+                close(sfd);
+            }
+        } else {
+            close(sfd);
+        }
+    }
+    hostCtrlStop_.store(false);
+    WriteHostStateSnapshot();
+    hostCtrlThread_ = std::thread(&AndroidRuntime::HostCtrlLoop, this);
+}
+
+void AndroidRuntime::StopHostCtrlServer() {
+    hostCtrlStop_.store(true);
+    if (hostCtrlListenFd_ >= 0) {
+        shutdown(hostCtrlListenFd_, SHUT_RDWR);
+        close(hostCtrlListenFd_);
+        hostCtrlListenFd_ = -1;
+    }
+    if (hostCtrlThread_.joinable()) {
+        if (hostCtrlThread_.get_id() != std::this_thread::get_id()) {
+            hostCtrlThread_.join();
+        } else {
+            hostCtrlThread_.detach();
+        }
+    }
+    if (!hostCtrlSockPath_.empty()) {
+        unlink(hostCtrlSockPath_.c_str());
+    }
+    if (!hostStatePath_.empty()) {
+        unlink(hostStatePath_.c_str());
+    }
+}
+
+void AndroidRuntime::HostCtrlLoop() {
+    while (!hostCtrlStop_.load()) {
+        WriteHostStateSnapshot();
+        if (hostCtrlListenFd_ < 0) {
+            for (int i = 0; i < 10 && !hostCtrlStop_.load(); ++i) usleep(80000);
+            continue;
+        }
+        struct pollfd pfd = {};
+        pfd.fd = hostCtrlListenFd_;
+        pfd.events = POLLIN;
+        int prc = poll(&pfd, 1, 800);
+        if (prc <= 0 || hostCtrlStop_.load()) continue;
+        int cfd = accept(hostCtrlListenFd_, nullptr, nullptr);
+        if (cfd < 0) continue;
+
+        struct timeval tv = { 3, 0 };
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        char buf[4096] = {};
+        ssize_t n = read(cfd, buf, sizeof(buf) - 1);
+        std::string reply = "ERR:EMPTY";
+        if (n > 0) {
+            std::string cmd(buf, static_cast<size_t>(n));
+            while (!cmd.empty() && (cmd.back() == '\n' || cmd.back() == '\r')) cmd.pop_back();
+            if (cmd == "PING") {
+                reply = "PONG";
+            } else if (cmd == "STOP") {
+                stopRequestedByCtrl_.store(true);
+                reply = "OK";
+                (void)write(cfd, reply.data(), reply.size());
+                close(cfd);
+                std::thread([this]() { this->Stop(); }).detach();
+                continue;
+            } else if (cmd == "PAUSE") {
+                reply = SetPaused(true);
+            } else if (cmd == "RESUME") {
+                reply = SetPaused(false);
+            } else if (cmd == "TRIM") {
+                reply = TrimMemory();
+            } else if (cmd.rfind("WM ", 0) == 0) {
+                reply = WmRpc(cmd.substr(3), 15000);
+            } else if (cmd.rfind("INSTALL_SHARED_PKG ", 0) == 0) {
+                reply = InstallSharedPkgSync(cmd.substr(19));
+            } else if (cmd.rfind("GUEST_CMD ", 0) == 0) {
+                std::string rest = cmd.substr(10);
+                size_t tab = rest.find('\t');
+                if (tab != std::string::npos) {
+                    bool ok = RunGuestCmd(rest.substr(tab + 1), rest.substr(0, tab));
+                    reply = ok ? "OK" : "ERR";
+                } else {
+                    bool ok = RunGuestCmd(rest, "");
+                    reply = ok ? "OK" : "ERR";
+                }
+            } else {
+                reply = "ERR:UNKNOWN_CMD";
+            }
+        }
+        (void)write(cfd, reply.data(), reply.size());
+        close(cfd);
+    }
+}
+
+std::string AndroidRuntime::ListRunningInstancesJson(const std::string& sandboxTempDir) {
+    std::ostringstream oss;
+    oss << "[";
+    bool first = true;
+    DIR* d = opendir(sandboxTempDir.c_str());
+    if (d) {
+        while (struct dirent* de = readdir(d)) {
+            std::string nm(de->d_name);
+            if (nm.rfind("svbox-inst-", 0) != 0) continue;
+            std::string sp = sandboxTempDir + "/" + nm + "/host_state.json";
+            std::ifstream in(sp);
+            if (!in) continue;
+            std::string body((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+            in.close();
+            if (body.empty()) continue;
+
+            // Validate hostPid is still alive; prune stale state file if process exited abnormally.
+            size_t pidPos = body.find("\"hostPid\":");
+            if (pidPos == std::string::npos) continue;
+            long hpid = atol(body.c_str() + pidPos + 10);
+            if (hpid <= 1 || kill(static_cast<pid_t>(hpid), 0) != 0) {
+                unlink(sp.c_str());
+                unlink((sandboxTempDir + "/" + nm + "/host_ctrl.sock").c_str());
+                continue;
+            }
+            if (body.find("\"running\":true") == std::string::npos) continue;
+            while (!body.empty() && (body.back() == '\n' || body.back() == '\r')) body.pop_back();
+            if (!first) oss << ",";
+            oss << body;
+            first = false;
+        }
+        closedir(d);
+    }
+    oss << "]";
+    return oss.str();
+}
+
+std::string AndroidRuntime::SendInstanceCtrl(const std::string& sandboxTempDir,
+                                             const std::string& instanceId,
+                                             const std::string& cmd,
+                                             int timeoutMs) {
+    std::string tag = SanitizeInstanceTag(instanceId);
+    std::string sockPath = sandboxTempDir + "/svbox-inst-" + tag + "/host_ctrl.sock";
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return "ERR:SOCKET";
+    struct timeval tv = { timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    struct sockaddr_un sa = {};
+    sa.sun_family = AF_UNIX;
+    if (sockPath.size() >= sizeof(sa.sun_path)) {
+        close(fd);
+        return "ERR:PATH_TOO_LONG";
+    }
+    strncpy(sa.sun_path, sockPath.c_str(), sizeof(sa.sun_path) - 1);
+    if (connect(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) != 0) {
+        close(fd);
+        return "ERR:NOT_RUNNING";
+    }
+    std::string msg = cmd + "\n";
+    (void)write(fd, msg.data(), msg.size());
+    shutdown(fd, SHUT_WR);
+
+    std::string out;
+    char buf[2048];
+    ssize_t n = 0;
+    while ((n = read(fd, buf, sizeof(buf))) > 0 && out.size() < 65536) {
+        out.append(buf, static_cast<size_t>(n));
+    }
+    close(fd);
+    return out;
+}
+
 std::string AndroidRuntime::GetGsfAndroidId(const std::string& filesDir, const std::string& dataSubdir) const {
     std::string base;
     if (!filesDir.empty() && !dataSubdir.empty() &&
@@ -5799,9 +6220,12 @@ std::string AndroidRuntime::GetGsfAndroidId(const std::string& filesDir, const s
 
 std::string AndroidRuntime::ResetGmsPlayCacheSync() {
     if (!running_.load()) return "ERROR: 容器未运行，请先启动设备";
-    const std::string logDir = FileExists(androidDir_)
+    const std::string logBase = FileExists(androidDir_)
         ? (androidDir_ + "/hap_logs")
         : (sandboxFiles_ + "/hap_logs");
+    const std::string logDir = (instanceTag_.empty() || instanceTag_ == "inst_0")
+        ? logBase
+        : (logBase + "/" + instanceTag_);
     MkdirP(logDir);
     const std::string logPath = logDir + "/gms_reset.log";
 

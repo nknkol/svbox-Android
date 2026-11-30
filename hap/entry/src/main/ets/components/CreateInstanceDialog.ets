@@ -845,16 +845,18 @@ export struct CreateInstanceSheet {
               .fontColor($r('sys.color.font_secondary'))
             if (this.compactLayout) {
               Column({ space: Spacing.SM }) {
-                this.scenarioCard('normal', '普通多开', '4 核 · 4 GB', '日常应用均衡流畅')
-                this.scenarioCard('performance', '性能模式', '8 核 · 6 GB', '高帧率满血体验')
-                this.scenarioCard('extreme', '极致多开', '2 核 · 2 GB', '轻量低占用环境')
+                this.scenarioCard('multiopen', '多开游戏', '2 核 · 2 GB · 30Hz', '适合同时多开手游')
+                this.scenarioCard('extreme', '极致挂机', '1 核 · 1.5 GB · 30Hz', '最低占用批量挂机')
+                this.scenarioCard('normal', '均衡常规', '4 核 · 4 GB', '日常应用均衡流畅')
+                this.scenarioCard('performance', '性能满血', '8 核 · 6 GB', '高帧率单开体验')
               }
               .width('100%')
             } else {
               Row({ space: Spacing.MD }) {
-                this.scenarioCard('normal', '普通多开', '4 核 · 4 GB', '日常应用均衡流畅')
-                this.scenarioCard('performance', '性能模式', '8 核 · 6 GB', '高帧率满血体验')
-                this.scenarioCard('extreme', '极致多开', '2 核 · 2 GB', '轻量低占用环境')
+                this.scenarioCard('multiopen', '多开游戏', '2 核 · 2 GB · 30Hz', '适合同时多开手游')
+                this.scenarioCard('extreme', '极致挂机', '1 核 · 1.5 GB · 30Hz', '最低占用批量挂机')
+                this.scenarioCard('normal', '均衡常规', '4 核 · 4 GB', '日常应用均衡流畅')
+                this.scenarioCard('performance', '性能满血', '8 核 · 6 GB', '高帧率单开体验')
               }
               .width('100%')
             }

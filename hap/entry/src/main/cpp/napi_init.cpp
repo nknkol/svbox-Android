@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "android_runtime.h"
+#include "shared_app_pool.h"
 #include "xz_tiny.h"
 #include "ohos_bridge/audio_bridge.h"
 #include "ohos_bridge/gpu_bridge.h"
@@ -529,7 +530,7 @@ napi_value SetRefreshRateNapi(napi_env env, napi_callback_info info) {
     napi_value args[1] = {};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int32_t hz = argc > 0 ? GetInt32Arg(env, args[0], 60) : 60;
-    if (hz != 60 && hz != 90 && hz != 120) hz = 60;
+    if (hz != 30 && hz != 45 && hz != 60 && hz != 90 && hz != 120) hz = 60;
     AndroidRuntime::Instance().SetRefreshRate(hz);
     {
         std::lock_guard<std::mutex> lk(g_xcMu);
@@ -547,7 +548,7 @@ napi_value SetDisplayRefreshRateNapi(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int32_t slot = argc > 0 ? GetInt32Arg(env, args[0], 0) : 0;
     int32_t hz = argc > 1 ? GetInt32Arg(env, args[1], 60) : 60;
-    if (hz != 60 && hz != 90 && hz != 120) hz = 60;
+    if (hz != 30 && hz != 45 && hz != 60 && hz != 90 && hz != 120) hz = 60;
     if (slot == 0) {
         AndroidRuntime::Instance().SetRefreshRate(hz);
     }
@@ -1052,8 +1053,8 @@ int RunTarCmd(const std::vector<std::string>& args) {
 }
 
 napi_value SetInstanceConfigNapi(napi_env env, napi_callback_info info) {
-    size_t argc = 11;
-    napi_value args[11] = {};
+    size_t argc = 12;
+    napi_value args[12] = {};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     std::string id = argc > 0 ? GetStringArg(env, args[0]) : "inst_0";
     std::string subdir = argc > 1 ? GetStringArg(env, args[1]) : "userdata14";
@@ -1066,10 +1067,202 @@ napi_value SetInstanceConfigNapi(napi_env env, napi_callback_info info) {
     bool enableGms = argc > 8 ? GetBoolArg(env, args[8], false) : false;
     std::string gmsMode = argc > 9 ? GetStringArg(env, args[9]) : "";
     std::string baseImageId = argc > 10 ? GetStringArg(env, args[10]) : "";
+    bool useSharedApps = argc > 11 ? GetBoolArg(env, args[11], true) : true;
     AndroidRuntime::Instance().SetInstanceConfig(
-        id, subdir, dpi, audio, root, brand, model, adbPort, enableGms, gmsMode, baseImageId);
+        id, subdir, dpi, audio, root, brand, model, adbPort, enableGms, gmsMode, baseImageId, useSharedApps);
     napi_value out = nullptr;
     napi_get_boolean(env, true, &out);
+    return out;
+}
+
+napi_value ListRunningInstancesNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string tempDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string json = AndroidRuntime::ListRunningInstancesJson(tempDir);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, json.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value IsStopRequestedByCtrlNapi(napi_env env, napi_callback_info) {
+    napi_value out = nullptr;
+    napi_get_boolean(env, AndroidRuntime::Instance().StopRequestedByCtrl(), &out);
+    return out;
+}
+
+struct SendInstanceCtrlWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string tempDir;
+    std::string instanceId;
+    std::string cmd;
+    int timeoutMs = 15000;
+    std::string result;
+};
+
+napi_value SendInstanceCtrlAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* w = new SendInstanceCtrlWork();
+    w->tempDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    w->instanceId = argc > 1 ? GetStringArg(env, args[1]) : "";
+    w->cmd = argc > 2 ? GetStringArg(env, args[2]) : "";
+    w->timeoutMs = argc > 3 ? GetInt32Arg(env, args[3], 15000) : 15000;
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &w->deferred, &promise);
+    napi_value resName = nullptr;
+    napi_create_string_utf8(env, "SendInstanceCtrlAsync", NAPI_AUTO_LENGTH, &resName);
+    napi_create_async_work(
+        env, nullptr, resName,
+        [](napi_env, void* data) {
+            auto* ww = static_cast<SendInstanceCtrlWork*>(data);
+            ww->result = AndroidRuntime::SendInstanceCtrl(ww->tempDir, ww->instanceId, ww->cmd, ww->timeoutMs);
+        },
+        [](napi_env e, napi_status, void* data) {
+            auto* ww = static_cast<SendInstanceCtrlWork*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(e, ww->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(e, ww->deferred, val);
+            napi_delete_async_work(e, ww->work);
+            delete ww;
+        },
+        w, &w->work);
+    napi_queue_async_work(env, w->work);
+    return promise;
+}
+
+struct SharedAppAddWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string filesDir;
+    std::string srcPath;
+    std::string hintLabel;
+    std::string result;
+};
+
+napi_value AddSharedAppAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* w = new SharedAppAddWork();
+    w->filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    w->srcPath = argc > 1 ? GetStringArg(env, args[1]) : "";
+    w->hintLabel = argc > 2 ? GetStringArg(env, args[2]) : "";
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &w->deferred, &promise);
+    napi_value resName = nullptr;
+    napi_create_string_utf8(env, "AddSharedAppAsync", NAPI_AUTO_LENGTH, &resName);
+    napi_create_async_work(
+        env, nullptr, resName,
+        [](napi_env, void* data) {
+            auto* ww = static_cast<SharedAppAddWork*>(data);
+            ww->result = SharedAppPool::AddFromPackageFile(ww->filesDir, ww->srcPath, ww->hintLabel);
+        },
+        [](napi_env e, napi_status, void* data) {
+            auto* ww = static_cast<SharedAppAddWork*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(e, ww->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(e, ww->deferred, val);
+            napi_delete_async_work(e, ww->work);
+            delete ww;
+        },
+        w, &w->work);
+    napi_queue_async_work(env, w->work);
+    return promise;
+}
+
+struct ShareFromInstWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string filesDir;
+    std::string dataSubdir;
+    std::string pkg;
+    std::string hintLabel;
+    std::string result;
+};
+
+napi_value ShareInstanceAppAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* w = new ShareFromInstWork();
+    w->filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    w->dataSubdir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    w->pkg = argc > 2 ? GetStringArg(env, args[2]) : "";
+    w->hintLabel = argc > 3 ? GetStringArg(env, args[3]) : "";
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &w->deferred, &promise);
+    napi_value resName = nullptr;
+    napi_create_string_utf8(env, "ShareInstanceAppAsync", NAPI_AUTO_LENGTH, &resName);
+    napi_create_async_work(
+        env, nullptr, resName,
+        [](napi_env, void* data) {
+            auto* ww = static_cast<ShareFromInstWork*>(data);
+            ww->result = SharedAppPool::ShareFromInstance(ww->filesDir, ww->dataSubdir, ww->pkg, ww->hintLabel);
+        },
+        [](napi_env e, napi_status, void* data) {
+            auto* ww = static_cast<ShareFromInstWork*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(e, ww->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(e, ww->deferred, val);
+            napi_delete_async_work(e, ww->work);
+            delete ww;
+        },
+        w, &w->work);
+    napi_queue_async_work(env, w->work);
+    return promise;
+}
+
+napi_value RemoveSharedAppNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string pkg = argc > 1 ? GetStringArg(env, args[1]) : "";
+    std::string r = SharedAppPool::Remove(filesDir, pkg);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, r.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value ListSharedAppsNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string r = SharedAppPool::ListJson(filesDir);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, r.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value ListInstanceUserAppsNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string dataSubdir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    std::string r = SharedAppPool::ListInstanceUserAppsJson(filesDir, dataSubdir);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, r.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value GetSharedPkgDirNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string pkg = argc > 1 ? GetStringArg(env, args[1]) : "";
+    std::string r = SharedAppPool::GetSharedPkgDir(filesDir, pkg);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, r.c_str(), NAPI_AUTO_LENGTH, &out);
     return out;
 }
 
@@ -2220,6 +2413,15 @@ napi_value Init(napi_env env, napi_value exports) {
         { "setCtrlVHandler", nullptr, SetCtrlVHandlerNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "clearCtrlVHandler", nullptr, ClearCtrlVHandlerNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getStatus", nullptr, GetStatusNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "listRunningInstances", nullptr, ListRunningInstancesNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "sendInstanceCtrlAsync", nullptr, SendInstanceCtrlAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "isStopRequestedByCtrl", nullptr, IsStopRequestedByCtrlNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "addSharedAppAsync", nullptr, AddSharedAppAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "shareInstanceAppAsync", nullptr, ShareInstanceAppAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "removeSharedApp", nullptr, RemoveSharedAppNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "listSharedApps", nullptr, ListSharedAppsNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "listInstanceUserApps", nullptr, ListInstanceUserAppsNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getSharedPkgDir", nullptr, GetSharedPkgDirNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
 

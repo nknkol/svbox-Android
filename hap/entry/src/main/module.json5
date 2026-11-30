@@ -61,6 +61,7 @@
         "icon": "$media:layered_image",
         "label": "$string:EntryAbility_label",
         "launchType": "specified",
+        "isolationProcess": true,
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true
@@ -71,7 +72,8 @@
         "description": "$string:EntryAbility_desc",
         "icon": "$media:layered_image",
         "label": "$string:EntryAbility_label",
-        "launchType": "singleton",
+        "launchType": "specified",
+        "isolationProcess": true,
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true

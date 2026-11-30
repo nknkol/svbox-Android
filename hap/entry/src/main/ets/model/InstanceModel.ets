@@ -76,15 +76,17 @@ export interface DeviceInstance {
   syscallMode: string;     // 'adaptive' | 'pure_seccomp' | 'hybrid'
   arm32TranslatorMode: string; // 'auto' | 'qemu'
   profile: string;         // 'Performance' | 'Balanced' | 'Eco'
-  cpuCores: number;        // 2 | 4 | 6 | 8
-  memLimitMb: number;      // 2048 | 4096 | 6144 | 8192
+  cpuCores: number;        // 1 | 2 | 4 | 6 | 8
+  memLimitMb: number;      // 1024 | 1536 | 2048 | 3072 | 4096 | 6144 | 8192
   diskLimitGb: number;     // 8 | 16 | 32 | 64 | 128
-  scenario: string;        // 'normal' | 'extreme' | 'performance'
+  scenario: string;        // 'normal' | 'multiopen' | 'extreme' | 'performance'
   compactDisk: boolean;
   enableAudio: boolean;
   enableRoot: boolean;
   enableGms: boolean;
   gmsMode: string;         // 'none' | 'microg' | 'full'
+  useSharedApps: boolean;  // true: mount shared_apps_layer read-only
+  closeAction: string;     // 'stop' | 'background' | 'ask'
   keepAlive: boolean;
   preventSleep: boolean;
   autoGamepad: boolean;
@@ -137,6 +139,27 @@ export function defaultGlobalSettings(): GlobalSettings {
   };
 }
 
+export function normalizeCloseAction(action: string | undefined): string {
+  if (action === 'background' || action === 'stop' || action === 'ask') {
+    return action;
+  }
+  return 'stop';
+}
+
+export function formatCloseActionLabel(action: string | undefined): string {
+  const norm: string = normalizeCloseAction(action);
+  if (norm === 'background') return '最小化到后台挂机';
+  if (norm === 'ask') return '每次关闭时询问';
+  return '直接停止设备';
+}
+
+export function normalizeRefreshRate(hz: number | undefined): number {
+  if (hz === 30 || hz === 45 || hz === 60 || hz === 90 || hz === 120) {
+    return hz;
+  }
+  return 60;
+}
+
 export function cloneInstanceRecord(src: DeviceInstance): DeviceInstance {
   const resolvedGmsMode: string = normalizeGmsMode(src.gmsMode, src.enableGms);
   return {
@@ -152,7 +175,7 @@ export function cloneInstanceRecord(src: DeviceInstance): DeviceInstance {
     width: src.width,
     height: src.height,
     dpi: src.dpi,
-    refreshRate: src.refreshRate,
+    refreshRate: normalizeRefreshRate(src.refreshRate),
     gpuMode: src.gpuMode,
     syscallMode: normalizeSyscallMode(src.syscallMode),
     arm32TranslatorMode: normalizeArm32TranslatorMode(src.arm32TranslatorMode),
@@ -166,6 +189,8 @@ export function cloneInstanceRecord(src: DeviceInstance): DeviceInstance {
     enableRoot: src.enableRoot,
     enableGms: resolvedGmsMode !== 'none',
     gmsMode: resolvedGmsMode,
+    useSharedApps: src.useSharedApps !== false,
+    closeAction: normalizeCloseAction(src.closeAction),
     keepAlive: src.keepAlive,
     preventSleep: src.preventSleep,
     autoGamepad: src.autoGamepad,
@@ -253,7 +278,7 @@ class InstanceManagerStore {
       width: preset.w,
       height: preset.h,
       dpi: computeDpiForSize(preset.w, preset.h),
-      refreshRate: legacy.refreshRate === 120 ? 120 : (legacy.refreshRate === 90 ? 90 : 60),
+      refreshRate: normalizeRefreshRate(legacy.refreshRate),
       gpuMode: legacy.gpuMode,
       syscallMode: 'adaptive',
       arm32TranslatorMode: 'auto',
@@ -267,6 +292,8 @@ class InstanceManagerStore {
       enableRoot: true,
       enableGms: false,
       gmsMode: 'none',
+      useSharedApps: true,
+      closeAction: 'stop',
       keepAlive: true,
       preventSleep: false,
       autoGamepad: true,
@@ -360,6 +387,32 @@ class InstanceManagerStore {
     return list;
   }
 
+  public reloadFromDisk(filesDir: string): void {
+    this.loaded = false;
+    this.ensureLoaded(filesDir);
+  }
+
+  public getFreshById(filesDir: string, id: string): DeviceInstance | undefined {
+    this.reloadFromDisk(filesDir);
+    return this.getById(filesDir, id);
+  }
+
+  private allocateAdbPort(): number {
+    let port: number = 5555;
+    for (let attempt: number = 0; attempt < 200; attempt++) {
+      let used: boolean = false;
+      for (let i: number = 0; i < this.instances.length; i++) {
+        if (this.instances[i].adbPort === port) {
+          used = true;
+          break;
+        }
+      }
+      if (!used) return port;
+      port += 1;
+    }
+    return 5555 + this.instances.length;
+  }
+
   public getById(filesDir: string, id: string): DeviceInstance | undefined {
     this.ensureLoaded(filesDir);
     for (let i: number = 0; i < this.instances.length; i++) {
@@ -375,17 +428,27 @@ class InstanceManagerStore {
     const created: DeviceInstance[] = [];
     const total: number = Math.max(1, Math.min(5, opts.count));
     const isTablet: boolean = opts.deviceType === 'tablet';
-    const resKey: string = isTablet ? '1600x900' : '720x1280';
-    const w: number = isTablet ? 1600 : 720;
-    const h: number = isTablet ? 900 : 1280;
-    const dpi: number = isTablet ? 280 : 320;
+    const isLowSpec: boolean = opts.scenario === 'extreme' || opts.scenario === 'multiopen';
+    const resKey: string = isLowSpec
+      ? (isTablet ? '960x540' : '540x960')
+      : (isTablet ? '1600x900' : '720x1280');
+    const w: number = isLowSpec ? (isTablet ? 960 : 540) : (isTablet ? 1600 : 720);
+    const h: number = isLowSpec ? (isTablet ? 540 : 960) : (isTablet ? 900 : 1280);
+    const dpi: number = isLowSpec ? 240 : (isTablet ? 280 : 320);
     let profile: string = 'Balanced';
     let cpuCores: number = 4;
     let memMb: number = 4096;
+    let hz: number = normalizeRefreshRate(opts.refreshRate);
     if (opts.scenario === 'extreme') {
+      profile = 'Eco';
+      cpuCores = 1;
+      memMb = 1536;
+      hz = 30;
+    } else if (opts.scenario === 'multiopen') {
       profile = 'Eco';
       cpuCores = 2;
       memMb = 2048;
+      hz = 30;
     } else if (opts.scenario === 'performance') {
       profile = 'Performance';
       cpuCores = 8;
@@ -416,7 +479,7 @@ class InstanceManagerStore {
         width: w,
         height: h,
         dpi: dpi,
-        refreshRate: opts.refreshRate,
+        refreshRate: hz,
         gpuMode: opts.gpuMode,
         syscallMode: 'adaptive',
         arm32TranslatorMode: 'auto',
@@ -430,12 +493,14 @@ class InstanceManagerStore {
         enableRoot: true,
         enableGms: resolvedGmsMode !== 'none',
         gmsMode: resolvedGmsMode,
+        useSharedApps: true,
+        closeAction: 'stop',
         keepAlive: true,
         preventSleep: false,
         autoGamepad: true,
         deviceBrand: '',
         deviceModel: '',
-        adbPort: 5555,
+        adbPort: this.allocateAdbPort(),
         createdAt: now,
         lastRunAt: 0,
       };
@@ -457,6 +522,7 @@ class InstanceManagerStore {
     copy.index = idx;
     copy.name = `${src.name} 副本`;
     copy.dataSubdir = `instances/${id}`;
+    copy.adbPort = this.allocateAdbPort();
     copy.createdAt = now;
     copy.lastRunAt = 0;
     this.instances.push(copy);

@@ -44,7 +44,15 @@ public:
                            int32_t adbPort,
                            bool enableGms = false,
                            const std::string& gmsMode = "",
-                           const std::string& baseImageId = "");
+                           const std::string& baseImageId = "",
+                           bool useSharedApps = true);
+    static std::string ListRunningInstancesJson(const std::string& sandboxTempDir);
+    static std::string SendInstanceCtrl(const std::string& sandboxTempDir,
+                                        const std::string& instanceId,
+                                        const std::string& cmd,
+                                        int timeoutMs = 15000);
+    bool StopRequestedByCtrl() const { return stopRequestedByCtrl_.load(); }
+    int32_t ActiveAdbPort() const { return adbPort_.load(); }
     std::string ActiveInstanceId() const;
     std::string DataSubdir() const;
     std::string ShareHostDir() const;
@@ -90,6 +98,7 @@ public:
     std::string TrimMemory();
     bool RunGuestCmd(const std::string& shCmd, const std::string& outPath);
     std::string InstallApkSync(const std::string& guestApkPath);
+    std::string InstallSharedPkgSync(const std::string& hostPkgDir);
     std::string GetGsfAndroidId(const std::string& filesDir, const std::string& dataSubdir) const;
     std::string ResetGmsPlayCacheSync();
     std::string ExportGsfIdentitySync(const std::string& filesDir,
@@ -158,6 +167,10 @@ private:
     void LogdwLoop(std::string sockPath, std::string outPath);
     void DnsProxyLoop(int listenFd);
     void WmEventLoop(std::string sockPath);
+    void StartHostCtrlServer();
+    void StopHostCtrlServer();
+    void HostCtrlLoop();
+    void WriteHostStateSnapshot();
     bool SleepCancelableMs(int totalMs) const;
     bool WaitForConditionMs(int maxMs, const std::function<bool()>& pred) const;
     void SetStatus(const std::string& s);
@@ -271,4 +284,15 @@ private:
     ImeState imeState_;
     mutable std::mutex slotMapMu_;
     std::string slotPkg_[9];
+
+    // Multi-instance isolation & cross-process host control hub
+    std::atomic<bool> useSharedApps_{true};
+    std::string sharedAppsLayerDir_;
+    std::string instanceTag_ = "inst_0";
+    std::string hostStatePath_;
+    std::string hostCtrlSockPath_;
+    int hostCtrlListenFd_ = -1;
+    std::thread hostCtrlThread_;
+    std::atomic<bool> hostCtrlStop_{false};
+    std::atomic<bool> stopRequestedByCtrl_{false};
 };
