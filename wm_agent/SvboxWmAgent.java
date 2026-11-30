@@ -601,6 +601,10 @@ public class SvboxWmAgent {
                 int topPx = Integer.parseInt(parts[2]);
                 int bottomPx = Integer.parseInt(parts[3]);
                 return cmdSetInsets(slot, topPx, bottomPx);
+            } else if ("WAIT_FRAME".equals(cmd) && parts.length >= 2) {
+                int slot = Integer.parseInt(parts[1]);
+                int maxMs = parts.length >= 3 ? Integer.parseInt(parts[2]) : 1800;
+                return cmdWaitFrame(slot, maxMs);
             } else if ("DESTROY_DISPLAY".equals(cmd) && parts.length >= 2) {
                 int slot = Integer.parseInt(parts[1]);
                 return cmdDestroyDisplay(slot);
@@ -1039,6 +1043,18 @@ public class SvboxWmAgent {
             }
         });
         return resultOut[0];
+    }
+
+    private String cmdWaitFrame(int slot, int maxMs) {
+        if (maxMs < 100) maxMs = 100;
+        if (maxMs > 3000) maxMs = 3000;
+        long start = System.currentTimeMillis();
+        long frames = getSlotFrames(slot);
+        while (frames <= 0 && (System.currentTimeMillis() - start) < maxMs) {
+            try { Thread.sleep(25); } catch (InterruptedException ignored) { break; }
+            frames = getSlotFrames(slot);
+        }
+        return "{\"ok\":true,\"frames\":" + frames + "}";
     }
 
     private void systemBarWatchLoop() {
