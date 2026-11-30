@@ -3,7 +3,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { KeyboardAvoidMode, promptAction, window } from '@kit.ArkUI';
 import native, { RuntimeStatus } from 'libentry.so';
 import { findPresetByKey, InstanceConfig, instanceConfigStore, ResolutionPresetItem } from '../common/AppWindowPrefs';
-import { getDeviceFormFactor, isPcDevice } from '../common/DeviceProfile';
+import { getDeviceFormFactor, supportsConcurrentRunning } from '../common/DeviceProfile';
 import {
   applyImmersiveDecor,
   registerSlotWindow,
@@ -45,7 +45,7 @@ export default class EmulatorWindowAbility extends UIAbility {
   }
 
   private async handleWindowWillClose(win: window.Window): Promise<boolean> {
-    if (this.allowCloseDirectly || !isPcDevice()) {
+    if (this.allowCloseDirectly || !supportsConcurrentRunning()) {
       return false;
     }
     let st: RuntimeStatus | undefined = undefined;
@@ -277,7 +277,7 @@ export default class EmulatorWindowAbility extends UIAbility {
     unregisterSlotWindow(0);
     try {
       native.setDisplayVisible(0, false);
-      if (isPcDevice()) {
+      if (supportsConcurrentRunning()) {
         const st: RuntimeStatus = native.getStatus(false);
         if (st.running) {
           native.fastKillContainer();

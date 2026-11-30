@@ -678,11 +678,11 @@ export struct CreateInstanceSheet {
             .alignItems(VerticalAlign.Center)
 
             ImageDownloadCard({
-              title: 'Redroid 14 ARM64（默认推荐）',
-              desc: 'Docker Hub redroid:14.0.0_64only-latest · 纯净无 GMS，轻量原生 64 位 Maleoon Vulkan 加速与自由多窗',
-              archTag: '仅 64 位',
+              title: 'Android 14 标准版（默认推荐）',
+              desc: '纯净轻量 64 位系统，原生硬件图形加速，内存占用更低、启动更快',
+              archTag: '64 位',
               supports32Bit: false,
-              gmsTag: '无 GMS',
+              gmsTag: '纯净版',
               estSizeLabel: '约 643 MB',
               selected: this.baseImageId === 'redroid14',
               installed: this.statusRedroid.installed,
@@ -704,11 +704,11 @@ export struct CreateInstanceSheet {
             })
 
             ImageDownloadCard({
-              title: 'Redroid 14 ARM64 + ARM32（多架构兼容）',
-              desc: 'Docker Hub redroid:14.0.0-latest · 纯净无 GMS，内置 zygote32 与 32 位运行库，配合用户态二进制翻译运行 32 位应用',
-              archTag: '支持 32/64 位',
+              title: 'Android 14 兼容版（支持 32/64 位应用）',
+              desc: '完整兼容 32 位与 64 位应用及游戏，支持配合加速引擎提升老游戏运行流畅度',
+              archTag: '32/64 位',
               supports32Bit: true,
-              gmsTag: '无 GMS',
+              gmsTag: '全兼容',
               estSizeLabel: '约 763 MB',
               selected: this.baseImageId === 'redroid14_3264',
               installed: this.statusRedroid3264.installed,
@@ -730,11 +730,11 @@ export struct CreateInstanceSheet {
             })
 
             ImageDownloadCard({
-              title: 'Android 14 Google Play 官方镜像（API 34）',
-              desc: '直连 dl.google.com 下载官方镜像，支持 64 位大文件流式解压与独立清理（raw .img 底座转换适配中，当前启动时若无 rootfs 将回退 Redroid 14）',
-              archTag: '仅 64 位',
+              title: 'Android 14 Google Play 版',
+              desc: '内置官方 Google Play 商店环境（适配中，若未就绪将自动使用标准版启动）',
+              archTag: '64 位',
               supports32Bit: false,
-              gmsTag: '含官方 Play',
+              gmsTag: '含 Play',
               estSizeLabel: '约 1.44 GB',
               selected: this.baseImageId === 'aosp14_play',
               installed: this.statusAospPlay.installed,
@@ -755,7 +755,7 @@ export struct CreateInstanceSheet {
               onDeleteInstalled: () => { this.handleDeleteInstalled('aosp14_play'); },
             })
 
-            Text('Google 服务扩展层（默认关闭 · 可按需叠加只读 Overlay）')
+            Text('Google 服务扩展包（默认关闭 · 可按需启用）')
               .fontSize(FontSize.CAPTION)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.font_secondary'))
@@ -927,26 +927,14 @@ export struct CreateInstanceSheet {
             .alignItems(VerticalAlign.Center)
 
             Row({ space: Spacing.MD }) {
-              Text('窗口模式')
+              Text('运行模式')
                 .fontSize(FontSize.BODY_MD)
                 .fontColor($r('sys.color.font_secondary'))
                 .width(64)
-              Flex({
-                wrap: FlexWrap.Wrap,
-                space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
-              }) {
-                CreateSegmentChip({
-                  label: '传统模拟器',
-                  active: this.runMode === 'emulator',
-                  onTap: () => { this.animateSelection(() => { this.runMode = 'emulator'; }); }
-                })
-                CreateSegmentChip({
-                  label: '自由多窗',
-                  active: this.runMode === 'multiwindow',
-                  onTap: () => { this.animateSelection(() => { this.runMode = 'multiwindow'; }); }
-                })
-              }
-              .layoutWeight(1)
+              Text('默认以「传统模式」创建，如需切换为「融合模式」（全局限 1 台）请在应用设置中绑定')
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_tertiary'))
+                .layoutWeight(1)
             }
             .width('100%')
             .alignItems(VerticalAlign.Center)

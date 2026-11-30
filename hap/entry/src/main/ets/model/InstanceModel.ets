@@ -7,6 +7,8 @@ import {
   instanceConfigStore,
   ResolutionPresetItem
 } from '../common/AppWindowPrefs';
+import { getDeviceFormFactor, getHostCapability } from '../common/DeviceProfile';
+import { HostCapabilityInfo } from 'libentry.so';
 
 export interface DeviceModelPreset {
   label: string;
@@ -40,9 +42,13 @@ export function normalizeBaseImageId(id: string | undefined): string {
 }
 
 export function formatBaseImageLabel(id: string): string {
-  if (id === 'redroid14_3264') return 'Redroid 14 (32/64位)';
-  if (id === 'aosp14_play') return 'Android 14 官方 Play (64位)';
-  return 'Redroid 14 (纯64位)';
+  if (id === 'redroid14_3264') return 'Android 14 兼容版 (32/64位)';
+  if (id === 'aosp14_play') return 'Android 14 Play 版 (64位)';
+  return 'Android 14 标准版 (64位)';
+}
+
+export function formatRunModeLabel(runMode: string): string {
+  return runMode === 'multiwindow' ? '融合模式' : '传统模式';
 }
 
 export function normalizeGmsMode(mode: string | undefined, legacyEnableGms?: boolean): string {
@@ -119,6 +125,7 @@ export interface GlobalSettings {
   backupDir: string;
   sortBy: string;            // 'index' | 'time' | 'name'
   viewMode: string;          // 'card' | 'compact'
+  fusionDeviceId: string;    // Global single Fusion Mode ('融合模式') device ID, or '' for none
 }
 
 interface PersistedStateV2 {
@@ -136,6 +143,7 @@ export function defaultGlobalSettings(): GlobalSettings {
     backupDir: '/storage/Users/currentUser/Download/svbox-backups',
     sortBy: 'index',
     viewMode: 'card',
+    fusionDeviceId: 'inst_0',
   };
 }
 
@@ -242,7 +250,7 @@ export function normalizeArm32TranslatorMode(mode: string | undefined): string {
 }
 
 export function formatArm32TranslatorModeLabel(mode: string): string {
-  return mode === 'qemu' ? '强制内置 QEMU' : '自动（优先外部翻译器）';
+  return mode === 'qemu' ? '内置通用兼容引擎' : '自动（优先高性能加速引擎）';
 }
 
 export function formatDiskSize(mb: number): string {
@@ -260,11 +268,34 @@ class InstanceManagerStore {
   private instances: DeviceInstance[] = [];
   private settings: GlobalSettings = defaultGlobalSettings();
 
+  private syncFusionRunModes(): void {
+    const fid: string = this.settings.fusionDeviceId;
+    let found: boolean = false;
+    for (let i: number = 0; i < this.instances.length; i++) {
+      if (fid.length > 0 && this.instances[i].id === fid) {
+        this.instances[i].runMode = 'multiwindow';
+        found = true;
+      } else {
+        this.instances[i].runMode = 'emulator';
+      }
+    }
+    if (fid.length > 0 && !found) {
+      this.settings.fusionDeviceId = '';
+    }
+  }
+
   private createDefaultPrimary(filesDir: string): DeviceInstance {
     const legacy: InstanceConfig = instanceConfigStore.get(filesDir);
     const preset: ResolutionPresetItem = findPresetByKey(legacy.resolutionKey);
-    const isTablet: boolean = preset.w > preset.h;
+    const form: string = getDeviceFormFactor();
+    const cap: HostCapabilityInfo = getHostCapability(filesDir);
+    const isTablet: boolean = form === 'tablet' ? true : (preset.w > preset.h);
     const now: number = Date.now();
+    // Foldable flagship devices use conservative thermal defaults (Balanced, <=4 cores, 60 Hz)
+    const rawCores: number = form === 'foldable' ? Math.min(4, cap.maxGuestCores) : Math.min(profileToCpuCores(legacy.profile), cap.maxGuestCores);
+    const clampedCores: number = Math.max(1, rawCores);
+    const clampedMem: number = Math.min(4096, Math.max(1536, cap.maxSingleInstanceMemMb));
+    const clampedHz: number = form === 'foldable' ? 60 : normalizeRefreshRate(legacy.refreshRate);
     return {
       id: 'inst_0',
       index: 0,
@@ -278,13 +309,13 @@ class InstanceManagerStore {
       width: preset.w,
       height: preset.h,
       dpi: computeDpiForSize(preset.w, preset.h),
-      refreshRate: normalizeRefreshRate(legacy.refreshRate),
+      refreshRate: clampedHz,
       gpuMode: legacy.gpuMode,
       syscallMode: 'adaptive',
       arm32TranslatorMode: 'auto',
-      profile: legacy.profile,
-      cpuCores: profileToCpuCores(legacy.profile),
-      memLimitMb: 4096,
+      profile: form === 'foldable' ? 'Balanced' : legacy.profile,
+      cpuCores: clampedCores,
+      memLimitMb: clampedMem,
       diskLimitGb: 64,
       scenario: 'normal',
       compactDisk: false,
@@ -322,8 +353,18 @@ class InstanceManagerStore {
           if (parsed && Array.isArray(parsed.instances) && parsed.instances.length > 0) {
             this.instances = parsed.instances.map((item: DeviceInstance): DeviceInstance => cloneInstanceRecord(item));
             this.nextIndex = parsed.nextIndex > 0 ? parsed.nextIndex : parsed.instances.length;
+            const def: GlobalSettings = defaultGlobalSettings();
             if (parsed.globalSettings) {
-              const def: GlobalSettings = defaultGlobalSettings();
+              let migratedFusionId: string | undefined = parsed.globalSettings.fusionDeviceId;
+              if (migratedFusionId === undefined) {
+                migratedFusionId = '';
+                for (let i: number = 0; i < this.instances.length; i++) {
+                  if (this.instances[i].runMode === 'multiwindow') {
+                    migratedFusionId = this.instances[i].id;
+                    break;
+                  }
+                }
+              }
               this.settings = {
                 autoBootDefault: parsed.globalSettings.autoBootDefault ?? def.autoBootDefault,
                 batchStartIntervalSec: parsed.globalSettings.batchStartIntervalSec ?? def.batchStartIntervalSec,
@@ -331,17 +372,22 @@ class InstanceManagerStore {
                 backupDir: parsed.globalSettings.backupDir ?? def.backupDir,
                 sortBy: parsed.globalSettings.sortBy ?? def.sortBy,
                 viewMode: parsed.globalSettings.viewMode ?? def.viewMode,
+                fusionDeviceId: migratedFusionId,
               };
             }
+            this.syncFusionRunModes();
             return;
           }
         }
       }
     } catch (_e) {
     }
-    this.instances = [this.createDefaultPrimary(filesDir)];
+    const primary: DeviceInstance = this.createDefaultPrimary(filesDir);
+    this.instances = [primary];
     this.nextIndex = 1;
     this.settings = defaultGlobalSettings();
+    this.settings.fusionDeviceId = primary.runMode === 'multiwindow' ? primary.id : '';
+    this.syncFusionRunModes();
     this.persist();
   }
 
@@ -439,6 +485,7 @@ class InstanceManagerStore {
     let cpuCores: number = 4;
     let memMb: number = 4096;
     let hz: number = normalizeRefreshRate(opts.refreshRate);
+    const cap: HostCapabilityInfo = getHostCapability(filesDir);
     if (opts.scenario === 'extreme') {
       profile = 'Eco';
       cpuCores = 1;
@@ -451,9 +498,11 @@ class InstanceManagerStore {
       hz = 30;
     } else if (opts.scenario === 'performance') {
       profile = 'Performance';
-      cpuCores = 8;
-      memMb = 6144;
+      cpuCores = Math.min(8, Math.max(2, cap.maxGuestCores));
+      memMb = Math.min(6144, Math.max(2048, cap.maxSingleInstanceMemMb));
     }
+    cpuCores = Math.min(cpuCores, Math.max(1, cap.maxGuestCores));
+    memMb = Math.min(memMb, Math.max(1536, cap.maxSingleInstanceMemMb));
     const baseName: string = opts.namePrefix.trim().length > 0
       ? opts.namePrefix.trim()
       : (isTablet ? 'Android 14 · 平板设备' : 'Android 14 · 手机设备');
@@ -466,6 +515,13 @@ class InstanceManagerStore {
       this.nextIndex += 1;
       const now: number = Date.now() + i;
       const id: string = `inst_${now}_${idx}`;
+      // Globally only 1 device may be bound to Fusion Mode ('multiwindow').
+      const resolvedRunMode: string = (this.settings.fusionDeviceId.length === 0 && i === 0 && opts.runMode === 'multiwindow')
+        ? 'multiwindow'
+        : 'emulator';
+      if (resolvedRunMode === 'multiwindow') {
+        this.settings.fusionDeviceId = id;
+      }
       const inst: DeviceInstance = {
         id: id,
         index: idx,
@@ -474,7 +530,7 @@ class InstanceManagerStore {
         androidVersion: opts.androidVersion,
         baseImageId: baseImageId,
         dataSubdir: `instances/${id}`,
-        runMode: opts.runMode,
+        runMode: resolvedRunMode,
         resolutionKey: resKey,
         width: w,
         height: h,
@@ -522,6 +578,7 @@ class InstanceManagerStore {
     copy.index = idx;
     copy.name = `${src.name} 副本`;
     copy.dataSubdir = `instances/${id}`;
+    copy.runMode = 'emulator';
     copy.adbPort = this.allocateAdbPort();
     copy.createdAt = now;
     copy.lastRunAt = 0;
@@ -534,14 +591,17 @@ class InstanceManagerStore {
     this.ensureLoaded(filesDir);
     for (let i: number = 0; i < this.instances.length; i++) {
       if (this.instances[i].id === updated.id) {
-        this.instances[i] = cloneInstanceRecord(updated);
-        if (updated.id === 'inst_0') {
+        const saved: DeviceInstance = cloneInstanceRecord(updated);
+        // Preserve global single Fusion Mode device rule
+        saved.runMode = (this.settings.fusionDeviceId === saved.id) ? 'multiwindow' : 'emulator';
+        this.instances[i] = saved;
+        if (saved.id === 'inst_0') {
           instanceConfigStore.save(filesDir, {
-            runMode: updated.runMode,
-            resolutionKey: updated.resolutionKey,
-            refreshRate: updated.refreshRate,
-            gpuMode: updated.gpuMode,
-            profile: updated.profile,
+            runMode: saved.runMode,
+            resolutionKey: saved.resolutionKey,
+            refreshRate: saved.refreshRate,
+            gpuMode: saved.gpuMode,
+            profile: saved.profile,
           });
         }
         this.persist();
@@ -590,6 +650,10 @@ class InstanceManagerStore {
     }
     if (removed) {
       this.instances = next;
+      if (this.settings.fusionDeviceId === id) {
+        this.settings.fusionDeviceId = '';
+      }
+      this.syncFusionRunModes();
       this.persist();
     }
     return removed;
@@ -604,6 +668,7 @@ class InstanceManagerStore {
       backupDir: this.settings.backupDir,
       sortBy: this.settings.sortBy,
       viewMode: this.settings.viewMode,
+      fusionDeviceId: this.settings.fusionDeviceId,
     };
   }
 
@@ -616,7 +681,16 @@ class InstanceManagerStore {
       backupDir: next.backupDir,
       sortBy: next.sortBy,
       viewMode: next.viewMode,
+      fusionDeviceId: next.fusionDeviceId ?? '',
     };
+    this.syncFusionRunModes();
+    this.persist();
+  }
+
+  public setFusionDevice(filesDir: string, deviceId: string): void {
+    this.ensureLoaded(filesDir);
+    this.settings.fusionDeviceId = deviceId;
+    this.syncFusionRunModes();
     this.persist();
   }
 }

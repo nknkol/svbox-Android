@@ -78,6 +78,36 @@
         "startWindowBackground": "$color:start_window_background",
         "exported": true
       }
+    ],
+    "extensionAbilities": [
+      {
+        "name": "EmuEmbedSlot0",
+        "srcEntry": "./ets/entryability/EmbeddedEmulatorAbility.ets",
+        "type": "embeddedUI",
+        "process": ":embed0",
+        "exported": false
+      },
+      {
+        "name": "EmuEmbedSlot1",
+        "srcEntry": "./ets/entryability/EmbeddedEmulatorAbility.ets",
+        "type": "embeddedUI",
+        "process": ":embed1",
+        "exported": false
+      },
+      {
+        "name": "EmuEmbedSlot2",
+        "srcEntry": "./ets/entryability/EmbeddedEmulatorAbility.ets",
+        "type": "embeddedUI",
+        "process": ":embed2",
+        "exported": false
+      },
+      {
+        "name": "EmuEmbedSlot3",
+        "srcEntry": "./ets/entryability/EmbeddedEmulatorAbility.ets",
+        "type": "embeddedUI",
+        "process": ":embed3",
+        "exported": false
+      }
     ]
   }
 }

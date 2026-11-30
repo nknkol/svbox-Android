@@ -2339,6 +2339,50 @@ napi_value DecompressXzAsyncNapi(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+napi_value GetHostCapabilityNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    SchedQos::HostCapability cap = SchedQos::ProbeHostCapability(filesDir);
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    auto setI32 = [&](const char* k, int32_t v) {
+        napi_value nv = nullptr;
+        napi_create_int32(env, v, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    auto setU32 = [&](const char* k, uint32_t v) {
+        napi_value nv = nullptr;
+        napi_create_uint32(env, v, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    auto setBool = [&](const char* k, bool v) {
+        napi_value nv = nullptr;
+        napi_get_boolean(env, v, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    auto setStr = [&](const char* k, const std::string& v) {
+        napi_value nv = nullptr;
+        napi_create_string_utf8(env, v.c_str(), NAPI_AUTO_LENGTH, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    setI32("totalCores", cap.totalCores);
+    setI32("bigCores", cap.bigCores);
+    setI32("mediumCores", cap.mediumCores);
+    setI32("littleCores", cap.littleCores);
+    setI32("maxGuestCores", cap.maxGuestCores);
+    setU32("memTotalMb", cap.memTotalMb);
+    setU32("memAvailableMb", cap.memAvailableMb);
+    setU32("safeMemBudgetMb", cap.safeMemBudgetMb);
+    setU32("maxSingleInstanceMemMb", cap.maxSingleInstanceMemMb);
+    setU32("freeDiskMb", cap.freeDiskMb);
+    setBool("vulkanSupported", cap.vulkanSupported);
+    setBool("allowNativeResolution", cap.allowNativeResolution);
+    setStr("perfTier", cap.perfTier);
+    return obj;
+}
+
 napi_value Init(napi_env env, napi_value exports) {
     SchedQos::StartCoreTopologyProbeAsync();
 
@@ -2413,6 +2457,7 @@ napi_value Init(napi_env env, napi_value exports) {
         { "setCtrlVHandler", nullptr, SetCtrlVHandlerNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "clearCtrlVHandler", nullptr, ClearCtrlVHandlerNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getStatus", nullptr, GetStatusNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getHostCapability", nullptr, GetHostCapabilityNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "listRunningInstances", nullptr, ListRunningInstancesNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "sendInstanceCtrlAsync", nullptr, SendInstanceCtrlAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "isStopRequestedByCtrl", nullptr, IsStopRequestedByCtrlNapi, nullptr, nullptr, nullptr, napi_default, nullptr },

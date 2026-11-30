@@ -5952,6 +5952,7 @@ void AndroidRuntime::WriteHostStateSnapshot() {
         << ",\"fps\":" << fps
         << ",\"adbPort\":" << adbPort_.load()
         << ",\"memMb\":" << (tel.containerRssMb + tel.hostNativeRssMb)
+        << ",\"configuredMemMb\":" << memLimitMb_.load()
         << ",\"cpuPct\":" << static_cast<int>(tel.appCpuPercent + 0.5)
         << ",\"activeProcs\":" << tel.activeProcs
         << ",\"statusText\":\"" << JsonEscapeRuntime(stText) << "\""

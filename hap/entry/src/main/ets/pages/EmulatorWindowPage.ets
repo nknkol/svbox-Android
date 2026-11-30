@@ -62,6 +62,7 @@ struct EmulatorWindowPage {
   @LocalStorageProp('winPxH') @Watch('onWinPxChanged') winPxH: number = 0;
   @LocalStorageProp('emuInstanceName') emuInstanceName: string = '';
   @LocalStorageProp('emuInstanceId') emuInstanceId: string = '';
+  @LocalStorageProp('emuEmbedded') emuEmbedded: boolean = false;
   @StorageProp('hostImeAttachedSlot') hostImeAttachedSlot: number = -1;
 
   @State private running: boolean = false;
@@ -71,7 +72,7 @@ struct EmulatorWindowPage {
   @State private displayRotation: number = 0; // 0 = natural, 1 = rotated 90 deg CCW
   @State private fps: number = 0;
   @State private refreshRate: number = 120;
-  @State private statusText: string = '正在连接 Android 14 模拟器屏幕...';
+  @State private statusText: string = '正在连接设备画面...';
   @State private stageW: number = 380;
   @State private stageH: number = 675;
   @State private barVpW: number = 380;
@@ -157,6 +158,9 @@ struct EmulatorWindowPage {
   }
 
   private availBarVp(): number {
+    if (this.emuEmbedded) {
+      return Math.max(0, this.barVpW - 24);
+    }
     return Math.max(0, this.barVpW - Math.max(120, this.decorRightAvoidVp) - 20);
   }
 
@@ -206,7 +210,7 @@ struct EmulatorWindowPage {
   }
 
   private onWinPxChanged(): void {
-    if (getDeviceFormFactor() === 'phone') return;
+    if (this.emuEmbedded || getDeviceFormFactor() === 'phone') return;
     if (this.winPxW <= 100 || this.winPxH <= 100) return;
     if (Date.now() < this.ignoreSnapUntilMs) return;
     if (Math.abs(this.winPxW - this.lastSnapW) <= 1 && Math.abs(this.winPxH - this.lastSnapH) <= 1) {
@@ -222,7 +226,7 @@ struct EmulatorWindowPage {
   }
 
   private async runAspectSnap(): Promise<void> {
-    if (this.snapInFlight || getDeviceFormFactor() === 'phone') return;
+    if (this.emuEmbedded || this.snapInFlight || getDeviceFormFactor() === 'phone') return;
     const win: window.Window | undefined = getSlotWindow(0);
     if (!win) return;
     this.snapInFlight = true;
@@ -248,7 +252,7 @@ struct EmulatorWindowPage {
   }
 
   private async applyEmulatorAspectLock(resizeWindow: boolean): Promise<void> {
-    if (getDeviceFormFactor() === 'phone') return;
+    if (this.emuEmbedded || getDeviceFormFactor() === 'phone') return;
     const win: window.Window | undefined = getSlotWindow(0);
     if (!win) return;
     const vw: number = this.visualW();
@@ -549,8 +553,8 @@ struct EmulatorWindowPage {
       MenuItem({ content: this.isRotated90() ? '旋转回竖屏' : '旋转为横屏' })
         .enabled(this.wmAgentReady)
         .onClick(() => { this.handleToggleRotation(); })
-      if (!this.showPopOutInBar()) {
-        MenuItem({ content: '拆出前台应用到独立窗口' })
+      if (!this.showPopOutInBar() && !this.emuEmbedded) {
+        MenuItem({ content: '拆出前台应用到融合窗口' })
           .enabled(this.wmAgentReady)
           .onClick(() => { this.handlePopOutCurrentApp(); })
       }
@@ -610,12 +614,12 @@ struct EmulatorWindowPage {
 
   private async handlePasteClipboard(): Promise<void> {
     if (!this.wmAgentReady) {
-      this.showToast('等待窗口代理就绪');
+      this.showToast('等待系统服务就绪');
       return;
     }
     const ok: boolean = await pasteHostClipboardToAndroid(0);
     if (!ok) {
-      this.showToast('鸿蒙剪贴板为空或未读取到文本');
+      this.showToast('剪贴板为空或未读取到文本');
     }
   }
 
@@ -709,7 +713,7 @@ struct EmulatorWindowPage {
           this.topIconBtn($r('sys.symbol.screen_rotation'), this.isRotated90(), () => {
             this.handleToggleRotation();
           })
-          if (this.showPopOutInBar()) {
+          if (this.showPopOutInBar() && !this.emuEmbedded) {
             this.topIconBtn($r('sys.symbol.arrow_up_right'), false, () => { this.handlePopOutCurrentApp(); })
           }
 
@@ -751,7 +755,7 @@ struct EmulatorWindowPage {
       }
       .width('100%')
       .height(ControlSize.EMU_BAR_H)
-      .padding({ left: Spacing.MD, right: Math.max(120, this.decorRightAvoidVp) })
+      .padding({ left: Spacing.MD, right: this.emuEmbedded ? Spacing.MD : Math.max(120, this.decorRightAvoidVp) })
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: { bottom: 0.6 }, color: $r('sys.color.comp_divider') })
       .alignItems(VerticalAlign.Center)
