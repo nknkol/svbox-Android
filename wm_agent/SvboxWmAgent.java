@@ -77,6 +77,13 @@ public class SvboxWmAgent {
         long readerHandle;
         Surface surface;
         IVirtualDisplayCallback.Stub callback;
+        Object barWm;
+        Object barOwnerToken;
+        Object statusBarView;
+        Object navBarView;
+        int insetTopPx;
+        int insetBottomPx;
+        int lastBarSig = -1;
     }
 
     private final String ctrlSockPath;
@@ -186,6 +193,15 @@ public class SvboxWmAgent {
             }, "svbox-notif-watch");
             notifWatchThread.setDaemon(true);
             notifWatchThread.start();
+
+            Thread sysBarWatchThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    systemBarWatchLoop();
+                }
+            }, "svbox-sysbar-watch");
+            sysBarWatchThread.setDaemon(true);
+            sysBarWatchThread.start();
 
             log("SvboxWmAgent ready: ctrl=" + ctrlSockPath + " present=" + presentSockPath);
             looperCls.getMethod("loop").invoke(null);
@@ -580,6 +596,11 @@ public class SvboxWmAgent {
                 int h = Integer.parseInt(parts[3]);
                 int dpi = Integer.parseInt(parts[4]);
                 return cmdResizeDisplay(slot, w, h, dpi);
+            } else if ("SET_INSETS".equals(cmd) && parts.length >= 4) {
+                int slot = Integer.parseInt(parts[1]);
+                int topPx = Integer.parseInt(parts[2]);
+                int bottomPx = Integer.parseInt(parts[3]);
+                return cmdSetInsets(slot, topPx, bottomPx);
             } else if ("DESTROY_DISPLAY".equals(cmd) && parts.length >= 2) {
                 int slot = Integer.parseInt(parts[1]);
                 return cmdDestroyDisplay(slot);
@@ -802,6 +823,306 @@ public class SvboxWmAgent {
                 + ",\"width\":" + w + ",\"height\":" + h + ",\"dpi\":" + dpi + "}";
     }
 
+    private void runOnMainSync(final Runnable r) {
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        try {
+            Class<?> looperCls = Class.forName("android.os.Looper");
+            Object mainLooper = looperCls.getMethod("getMainLooper").invoke(null);
+            Class<?> handlerCls = Class.forName("android.os.Handler");
+            Object handler = handlerCls.getConstructor(looperCls).newInstance(mainLooper);
+            handlerCls.getMethod("post", Runnable.class).invoke(handler, new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        r.run();
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+            });
+            latch.await(3000, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            log("runOnMainSync error: " + t);
+        }
+    }
+
+    private void removeInsetsWindows(final DisplaySlot ds) {
+        if (ds == null) return;
+        runOnMainSync(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (ds.barWm != null) {
+                        Class<?> viewCls = Class.forName("android.view.View");
+                        Method rm = ds.barWm.getClass().getMethod("removeViewImmediate", viewCls);
+                        if (ds.statusBarView != null) {
+                            try { rm.invoke(ds.barWm, ds.statusBarView); } catch (Throwable ignored) {}
+                            ds.statusBarView = null;
+                        }
+                        if (ds.navBarView != null) {
+                            try { rm.invoke(ds.barWm, ds.navBarView); } catch (Throwable ignored) {}
+                            ds.navBarView = null;
+                        }
+                    }
+                } catch (Throwable t) {
+                    log("removeInsetsWindows warning: " + t);
+                }
+            }
+        });
+    }
+
+    private Object makeInsetsLayoutParams(int heightPx, int winType, int gravity, String title,
+                                          Object ownerToken, int insetsType) throws Exception {
+        Class<?> lpCls = Class.forName("android.view.WindowManager$LayoutParams");
+        // flags: FLAG_NOT_FOCUSABLE(8) | FLAG_NOT_TOUCHABLE(16) | FLAG_LAYOUT_IN_SCREEN(256)
+        //        | FLAG_LAYOUT_NO_LIMITS(512) | FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS(0x80000000)
+        int flags = 8 | 16 | 256 | 0x80000000;
+        // format: PixelFormat.TRANSLUCENT = -3
+        Object lp = lpCls.getConstructor(int.class, int.class, int.class, int.class, int.class)
+                .newInstance(-1 /* MATCH_PARENT */, heightPx, winType, flags, -3);
+        lpCls.getField("gravity").setInt(lp, gravity);
+        lpCls.getMethod("setTitle", CharSequence.class).invoke(lp, title);
+        try {
+            // privateFlags: PRIVATE_FLAG_TRUSTED_OVERLAY(0x20000000) | PRIVATE_FLAG_NO_MOVE_ANIMATION(0x40)
+            Field pf = lpCls.getField("privateFlags");
+            pf.setInt(lp, pf.getInt(lp) | 0x20000000 | 0x40);
+        } catch (Throwable ignored) {}
+        try {
+            lpCls.getMethod("setFitInsetsTypes", int.class).invoke(lp, 0);
+        } catch (Throwable ignored) {}
+
+        Class<?> ifpCls = Class.forName("android.view.InsetsFrameProvider");
+        Object fp = ifpCls.getConstructor(Object.class, int.class, int.class)
+                .newInstance(ownerToken, 0, insetsType);
+        // SOURCE_FRAME = 2
+        ifpCls.getMethod("setSource", int.class).invoke(fp, 2);
+        Object arr = java.lang.reflect.Array.newInstance(ifpCls, 1);
+        java.lang.reflect.Array.set(arr, 0, fp);
+        lpCls.getField("providedInsets").set(lp, arr);
+        return lp;
+    }
+
+    private String cmdSetInsets(int slot, final int topPx, final int bottomPx) {
+        final DisplaySlot ds;
+        synchronized (slotLock) {
+            ds = slotsByIdx.get(slot);
+        }
+        if (ds == null) {
+            return "{\"ok\":false,\"error\":\"slot not active\"}";
+        }
+        final String[] resultOut = new String[] { "{\"ok\":false,\"error\":\"timeout\"}" };
+        runOnMainSync(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (systemContext == null) {
+                        resultOut[0] = "{\"ok\":false,\"error\":\"no systemContext\"}";
+                        return;
+                    }
+                    Object dm = systemContext.getClass().getMethod("getSystemService", String.class)
+                            .invoke(systemContext, "display");
+                    Object display = dm.getClass().getMethod("getDisplay", int.class)
+                            .invoke(dm, ds.androidDisplayId);
+                    if (display == null) {
+                        resultOut[0] = "{\"ok\":false,\"error\":\"display not found\"}";
+                        return;
+                    }
+                    Class<?> dispCls = Class.forName("android.view.Display");
+                    Object dispCtx = systemContext.getClass().getMethod("createDisplayContext", dispCls)
+                            .invoke(systemContext, display);
+                    Object wm = dispCtx.getClass().getMethod("getSystemService", String.class)
+                            .invoke(dispCtx, "window");
+                    ds.barWm = wm;
+                    if (ds.barOwnerToken == null) {
+                        ds.barOwnerToken = Class.forName("android.os.Binder").getConstructor().newInstance();
+                    }
+
+                    Class<?> ctxCls = Class.forName("android.content.Context");
+                    Class<?> viewCls = Class.forName("android.view.View");
+                    Class<?> vglpCls = Class.forName("android.view.ViewGroup$LayoutParams");
+                    Class<?> typeCls = Class.forName("android.view.WindowInsets$Type");
+                    int statusType = ((Integer) typeCls.getMethod("statusBars").invoke(null)).intValue();
+                    int navType = ((Integer) typeCls.getMethod("navigationBars").invoke(null)).intValue();
+                    Method addView = wm.getClass().getMethod("addView", viewCls, vglpCls);
+                    Method updateView = wm.getClass().getMethod("updateViewLayout", viewCls, vglpCls);
+                    Method removeView = wm.getClass().getMethod("removeViewImmediate", viewCls);
+
+                    String usedType = "none";
+                    if (topPx > 0) {
+                        int[] candidateTypes = new int[] { 2000 /* TYPE_STATUS_BAR */, 2038 /* TYPE_APPLICATION_OVERLAY */ };
+                        if (ds.statusBarView == null) {
+                            Object v = viewCls.getConstructor(ctxCls).newInstance(dispCtx);
+                            Throwable lastErr = null;
+                            for (int wt : candidateTypes) {
+                                try {
+                                    Object lp = makeInsetsLayoutParams(
+                                            topPx, wt, 48 | 3 /* TOP|LEFT */,
+                                            "SvboxStatusInsets-" + ds.slot, ds.barOwnerToken, statusType);
+                                    addView.invoke(wm, v, lp);
+                                    ds.statusBarView = v;
+                                    usedType = "type=" + wt;
+                                    lastErr = null;
+                                    break;
+                                } catch (Throwable e) {
+                                    lastErr = e;
+                                    log("SET_INSETS top addView(type=" + wt + ") err: " + e.getCause());
+                                }
+                            }
+                            if (lastErr != null) {
+                                throw lastErr;
+                            }
+                        } else {
+                            Object lp = makeInsetsLayoutParams(
+                                    topPx, 2000, 48 | 3,
+                                    "SvboxStatusInsets-" + ds.slot, ds.barOwnerToken, statusType);
+                            try {
+                                updateView.invoke(wm, ds.statusBarView, lp);
+                                usedType = "updated";
+                            } catch (Throwable e) {
+                                Object lp2 = makeInsetsLayoutParams(
+                                        topPx, 2038, 48 | 3,
+                                        "SvboxStatusInsets-" + ds.slot, ds.barOwnerToken, statusType);
+                                updateView.invoke(wm, ds.statusBarView, lp2);
+                                usedType = "updated-2038";
+                            }
+                        }
+                    } else if (ds.statusBarView != null) {
+                        try { removeView.invoke(wm, ds.statusBarView); } catch (Throwable ignored) {}
+                        ds.statusBarView = null;
+                    }
+
+                    if (bottomPx > 0) {
+                        int[] candidateTypes = new int[] { 2019 /* TYPE_NAVIGATION_BAR */, 2038 /* TYPE_APPLICATION_OVERLAY */ };
+                        if (ds.navBarView == null) {
+                            Object v = viewCls.getConstructor(ctxCls).newInstance(dispCtx);
+                            for (int wt : candidateTypes) {
+                                try {
+                                    Object lp = makeInsetsLayoutParams(
+                                            bottomPx, wt, 80 | 3 /* BOTTOM|LEFT */,
+                                            "SvboxNavInsets-" + ds.slot, ds.barOwnerToken, navType);
+                                    addView.invoke(wm, v, lp);
+                                    ds.navBarView = v;
+                                    break;
+                                } catch (Throwable e) {
+                                    log("SET_INSETS bottom addView(type=" + wt + ") err: " + e.getCause());
+                                }
+                            }
+                        } else {
+                            Object lp = makeInsetsLayoutParams(
+                                    bottomPx, 2019, 80 | 3,
+                                    "SvboxNavInsets-" + ds.slot, ds.barOwnerToken, navType);
+                            try {
+                                updateView.invoke(wm, ds.navBarView, lp);
+                            } catch (Throwable e) {
+                                Object lp2 = makeInsetsLayoutParams(
+                                        bottomPx, 2038, 80 | 3,
+                                        "SvboxNavInsets-" + ds.slot, ds.barOwnerToken, navType);
+                                updateView.invoke(wm, ds.navBarView, lp2);
+                            }
+                        }
+                    } else if (ds.navBarView != null) {
+                        try { removeView.invoke(wm, ds.navBarView); } catch (Throwable ignored) {}
+                        ds.navBarView = null;
+                    }
+
+                    ds.insetTopPx = topPx;
+                    ds.insetBottomPx = bottomPx;
+                    log("SET_INSETS OK slot=" + ds.slot + " displayId=" + ds.androidDisplayId
+                            + " topPx=" + topPx + " bottomPx=" + bottomPx + " (" + usedType + ")");
+                    resultOut[0] = "{\"ok\":true,\"method\":" + jsonStr(usedType)
+                            + ",\"topPx\":" + topPx + ",\"bottomPx\":" + bottomPx + "}";
+                } catch (Throwable t) {
+                    Throwable cause = t.getCause() != null ? t.getCause() : t;
+                    log("SET_INSETS FAILED slot=" + ds.slot + ": " + cause);
+                    resultOut[0] = "{\"ok\":false,\"error\":" + jsonStr(String.valueOf(cause)) + "}";
+                }
+            }
+        });
+        return resultOut[0];
+    }
+
+    private void systemBarWatchLoop() {
+        log("systemBarWatchLoop started");
+        while (true) {
+            try {
+                Thread.sleep(300);
+                List<DisplaySlot> active;
+                synchronized (slotLock) {
+                    if (slotsByIdx.isEmpty()) continue;
+                    active = new ArrayList<DisplaySlot>(slotsByIdx.values());
+                }
+                String dump = runShellQuick("dumpsys window displays");
+                if (dump == null || dump.isEmpty()) continue;
+
+                for (DisplaySlot ds : active) {
+                    String marker = "Display: mDisplayId=" + ds.androidDisplayId;
+                    int start = dump.indexOf(marker);
+                    if (start < 0) continue;
+                    int nextDisp = dump.indexOf("Display: mDisplayId=", start + marker.length());
+                    String sec = nextDisp > start ? dump.substring(start, nextDisp) : dump.substring(start);
+
+                    boolean lightStatus = false;
+                    boolean lightNav = false;
+                    int appIdx = sec.indexOf("mLastAppearance=");
+                    if (appIdx >= 0) {
+                        int nl = sec.indexOf('\n', appIdx);
+                        String appLine = nl > appIdx ? sec.substring(appIdx, nl) : sec.substring(appIdx);
+                        if (appLine.contains("LIGHT_STATUS_BARS")) lightStatus = true;
+                        if (appLine.contains("LIGHT_NAVIGATION_BARS")) lightNav = true;
+                    }
+
+                    boolean statusVis = true;
+                    boolean navVis = true;
+                    int sbIdx = sec.indexOf("type=statusBars");
+                    if (sbIdx >= 0) {
+                        int nl = sec.indexOf('\n', sbIdx);
+                        String sbLine = nl > sbIdx ? sec.substring(sbIdx, nl) : sec.substring(sbIdx);
+                        if (sbLine.contains("visible=false")) statusVis = false;
+                    }
+                    int nbIdx = sec.indexOf("type=navigationBars");
+                    if (nbIdx >= 0) {
+                        int nl = sec.indexOf('\n', nbIdx);
+                        String nbLine = nl > nbIdx ? sec.substring(nbIdx, nl) : sec.substring(nbIdx);
+                        if (nbLine.contains("visible=false")) navVis = false;
+                    }
+
+                    int sig = (lightStatus ? 1 : 0) | (statusVis ? 2 : 0) | (lightNav ? 4 : 0) | (navVis ? 8 : 0);
+                    if (sig != ds.lastBarSig) {
+                        ds.lastBarSig = sig;
+                        String ev = "{\"event\":\"SYSTEM_BAR_CHANGED\""
+                                + ",\"slot\":" + ds.slot
+                                + ",\"lightStatusBar\":" + (lightStatus ? "true" : "false")
+                                + ",\"statusBarVisible\":" + (statusVis ? "true" : "false")
+                                + ",\"lightNavBar\":" + (lightNav ? "true" : "false")
+                                + ",\"navBarVisible\":" + (navVis ? "true" : "false")
+                                + "}";
+                        log("Emit " + ev);
+                        broadcastEvent(ev);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private String runShellQuick(String sh) {
+        try {
+            Process p = new ProcessBuilder("/system/bin/sh", "-c", sh).redirectErrorStream(true).start();
+            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(line);
+                if (sb.length() > 65536) break;
+            }
+            p.waitFor(2000, java.util.concurrent.TimeUnit.MILLISECONDS);
+            return sb.toString();
+        } catch (Throwable t) {
+            return "";
+        }
+    }
+
     private String cmdResizeDisplay(int slot, int w, int h, int dpi) throws Exception {
         if (w < 240) w = 240;
         if (h < 240) h = 240;
@@ -863,6 +1184,7 @@ public class SvboxWmAgent {
         if (ds == null) {
             return "{\"ok\":true,\"slot\":" + slot + ",\"existed\":false}";
         }
+        removeInsetsWindows(ds);
         try {
             if (inputMgr != null && ds.inputPort != null) {
                 inputMgr.getClass().getMethod("removeUniqueIdAssociation", String.class)

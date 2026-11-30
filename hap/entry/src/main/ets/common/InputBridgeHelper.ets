@@ -13,10 +13,40 @@ const ANDROID_KEYCODE_V: number = 50;
 const ANDROID_META_CTRL_LEFT_ON: number = 12288;
 
 export type CrossAppLaunchHandler = (pkg: string, comp: string, label: string, taskId: number) => void;
+export type SystemBarChangedHandler = (
+  lightStatusBar: boolean,
+  statusBarVisible: boolean,
+  lightNavBar: boolean,
+  navBarVisible: boolean
+) => void;
 
 let gLastSyncedClip: string = '';
 let gLastCtrlVPasteMs: number = 0;
 let gCrossAppLaunchHandler: CrossAppLaunchHandler | undefined = undefined;
+const gSystemBarHandlers: Map<number, SystemBarChangedHandler> = new Map<number, SystemBarChangedHandler>();
+
+export function registerSystemBarHandler(slot: number, handler: SystemBarChangedHandler): void {
+  if (slot >= 1) {
+    gSystemBarHandlers.set(slot, handler);
+  }
+}
+
+export function unregisterSystemBarHandler(slot: number): void {
+  gSystemBarHandlers.delete(slot);
+}
+
+export function dispatchSystemBarEvent(
+  slot: number,
+  lightStatusBar: boolean,
+  statusBarVisible: boolean,
+  lightNavBar: boolean,
+  navBarVisible: boolean
+): void {
+  const fn: SystemBarChangedHandler | undefined = gSystemBarHandlers.get(slot);
+  if (fn) {
+    fn(lightStatusBar, statusBarVisible, lightNavBar, navBarVisible);
+  }
+}
 
 function resolveTargetInstanceId(instanceId?: string): string {
   if (instanceId && instanceId.length > 0) return instanceId;
@@ -245,6 +275,17 @@ export function pollSharedWmEvents(
         );
       } else if (evName === 'NOTIFICATION_REMOVED') {
         notificationBridge.onAndroidNotificationRemoved(String(ev['key'] ?? ''));
+      } else if (evName === 'SYSTEM_BAR_CHANGED') {
+        const slot: number = Number(ev['slot'] ?? -1);
+        if (slot >= 1) {
+          dispatchSystemBarEvent(
+            slot,
+            Boolean(ev['lightStatusBar']),
+            ev['statusBarVisible'] !== false,
+            Boolean(ev['lightNavBar']),
+            ev['navBarVisible'] !== false
+          );
+        }
       } else if (evName === 'CROSS_APP_LAUNCH') {
         const pkg: string = String(ev['packageName'] ?? ev['pkg'] ?? '');
         const comp: string = String(ev['component'] ?? ev['comp'] ?? '');
