@@ -44,8 +44,18 @@ export default class AppWindowAbility extends UIAbility {
       const uiCtx = win.getUIContext();
       const sysArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
       const navArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
-      const topVp: number = uiCtx.px2vp(sysArea.topRect.height);
+      let topVp: number = uiCtx.px2vp(sysArea.topRect.height);
       const bottomVp: number = uiCtx.px2vp(Math.max(sysArea.bottomRect.height, navArea.bottomRect.height));
+      let ws: number = window.WindowStatusType.UNDEFINED;
+      try {
+        ws = win.getWindowStatus();
+        this.localStorage.setOrCreate<number>('winStatusType', ws);
+      } catch (_ws) {
+      }
+      // On Tablet Floating Window, system 3-dot bar sits at top ~36vp even when TYPE_SYSTEM is 0
+      if (!isPcDevice() && ws === window.WindowStatusType.FLOATING && topVp < 32) {
+        topVp = 36;
+      }
       this.localStorage.setOrCreate<number>('safeTopVp', topVp > 0 ? Math.ceil(topVp) : 0);
       this.localStorage.setOrCreate<number>('safeBottomVp', bottomVp > 0 ? Math.ceil(bottomVp) : 0);
     } catch (_e) {
@@ -243,13 +253,23 @@ export default class AppWindowAbility extends UIAbility {
         });
       } catch (_e) {
       }
+      try {
+        this.mainWindow.on('windowStatusChange', (st: window.WindowStatusType) => {
+          this.localStorage.setOrCreate<number>('winStatusType', st);
+          if (this.mainWindow) this.updateAvoidArea(this.mainWindow);
+        });
+      } catch (_e) {
+      }
       const rightAvoid: number = isPcDevice()
-        ? applyImmersiveDecor(this.mainWindow, 38, true)
+        ? applyImmersiveDecor(this.mainWindow, 38, false)
         : 0;
       if (!isPcDevice()) {
         try {
           this.mainWindow.setWindowSystemBarProperties({
+            statusBarColor: '#00000000',
+            navigationBarColor: '#00000000',
             statusBarContentColor: '#000000',
+            navigationBarContentColor: '#000000',
           }).catch(() => {});
         } catch (_e) {
         }

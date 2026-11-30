@@ -30,6 +30,7 @@ import {
 } from '../common/DesignTokens';
 import { arrangeOpenWindows } from '../common/WindowHelper';
 import {
+  dispatchSystemBarEvent,
   pollSharedWmEvents,
   registerCrossAppLaunchHandler
 } from '../common/InputBridgeHelper';
@@ -927,6 +928,17 @@ struct Index {
           );
         } else if (kind === 'NOTIFICATION_REMOVED') {
           notificationBridge.onAndroidNotificationRemoved(String(ev['key'] ?? ''));
+        } else if (kind === 'SYSTEM_BAR_CHANGED') {
+          const slot: number = Number(ev['slot'] ?? -1);
+          if (slot >= 1) {
+            dispatchSystemBarEvent(
+              slot,
+              Boolean(ev['lightStatusBar']),
+              ev['statusBarVisible'] !== false,
+              Boolean(ev['lightNavBar']),
+              ev['navBarVisible'] !== false
+            );
+          }
         } else if (kind === 'CROSS_APP_LAUNCH') {
           const pkg: string = String(ev['packageName'] ?? ev['pkg'] ?? '');
           const comp: string = String(ev['component'] ?? ev['comp'] ?? '');

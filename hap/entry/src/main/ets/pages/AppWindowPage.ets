@@ -17,7 +17,9 @@ import {
   CtrlVKeyTracker,
   pasteFromCtrlV,
   pasteHostClipboardToAndroid,
-  pollSharedWmEvents
+  pollSharedWmEvents,
+  registerSystemBarHandler,
+  unregisterSystemBarHandler
 } from '../common/InputBridgeHelper';
 import { hostImeManager } from '../common/HostImeController';
 import { supportsPcKeymap } from '../common/DeviceProfile';
@@ -65,8 +67,9 @@ struct AppWindowPage {
   @LocalStorageProp('relaunchSeq') @Watch('onRelaunchSeq') relaunchSeq: number = 0;
   @LocalStorageProp('sandboxTempDir') sandboxTempDir: string = '';
   @LocalStorageProp('sandboxFilesDir') sandboxFilesDir: string = '';
-  @LocalStorageProp('safeTopVp') safeTopVp: number = 0;
-  @LocalStorageProp('safeBottomVp') safeBottomVp: number = 0;
+  @LocalStorageProp('safeTopVp') @Watch('onHostInsetsChanged') safeTopVp: number = 0;
+  @LocalStorageProp('safeBottomVp') @Watch('onHostInsetsChanged') safeBottomVp: number = 0;
+  @LocalStorageProp('winStatusType') @Watch('onHostInsetsChanged') winStatusType: number = 0;
   @LocalStorageProp('winPxW') @Watch('onWindowSizeChanged') winPxW: number = 860;
   @LocalStorageProp('winPxH') @Watch('onWindowSizeChanged') winPxH: number = 1380;
   @LocalStorageProp('decorRightAvoidVp') decorRightAvoidVp: number = 136;
@@ -86,11 +89,16 @@ struct AppWindowPage {
   @State private launchError: boolean = false;
   @State private bannerText: string = '';
   @State private iconUri: string = '';
-  @State private topBarHex: string = isPcDevice() ? '#161920' : '#FFFFFF';
-  @State private isDarkBar: boolean = isPcDevice();
+  @State private topBarHex: string = '#FFFFFF';
+  @State private isDarkBar: boolean = false;
+  @State private statusBarVisible: boolean = true;
   @State private keymapProfile: KeymapProfile = { pkg: '', enabled: false, showHints: true, items: [] };
   @State private showKeymapEditor: boolean = false;
   @State private showMacroPanel: boolean = false;
+
+  private hasNativeBarAttrs: boolean = false;
+  private lastSentInsetTopPx: number = -1;
+  private lastSentInsetBotPx: number = -1;
 
   private bootPollTimer: number = -1;
   private resizeDebounceTimer: number = -1;
@@ -145,7 +153,7 @@ struct AppWindowPage {
       }
     } else if (this.winPxW > 200 && this.winPxH > 260) {
       physW = this.winPxW;
-      physH = Math.max(320, this.winPxH - 80);
+      physH = this.winPxH;
     }
 
     // Uniform scale down only if longer side exceeds 2400px, keeping 1:1 aspect ratio
@@ -221,6 +229,14 @@ struct AppWindowPage {
         pasteFromCtrlV(slot);
       });
       native.daemonSetRefreshRate(this.instanceId, this.displaySlot, this.curHz);
+      registerSystemBarHandler(this.displaySlot, (
+        lightStatusBar: boolean,
+        statusBarVisible: boolean,
+        lightNavBar: boolean,
+        _navBarVisible: boolean
+      ): void => {
+        this.applyNativeSystemBarAttrs(lightStatusBar, statusBarVisible, lightNavBar);
+      });
       if (supportsPcKeymap()) {
         const kmDir: string = this.sandboxFilesDir.length > 0
           ? this.sandboxFilesDir : '/data/storage/el2/base/haps/entry/files';
@@ -229,6 +245,72 @@ struct AppWindowPage {
       }
     } catch (_e) {
     }
+  }
+
+  private applyNativeSystemBarAttrs(lightStatusBar: boolean, statusBarVisible: boolean, lightNavBar: boolean): void {
+    this.hasNativeBarAttrs = true;
+    const darkBg: boolean = !lightStatusBar;
+    this.isDarkBar = darkBg;
+    this.statusBarVisible = statusBarVisible;
+    const win: window.Window | undefined = getSlotWindow(this.displaySlot);
+    if (!win) return;
+    updateDecorButtonTheme(win, darkBg);
+    if (!isPcDevice()) {
+      try {
+        win.setWindowSystemBarProperties({
+          statusBarColor: '#00000000',
+          navigationBarColor: '#00000000',
+          statusBarContentColor: lightStatusBar ? '#000000' : '#FFFFFF',
+          navigationBarContentColor: lightNavBar ? '#000000' : '#FFFFFF',
+        }).catch(() => {});
+        win.setWindowSystemBarEnable(statusBarVisible ? ['status', 'navigation'] : []).catch(() => {});
+      } catch (_e) {
+      }
+    }
+  }
+
+  private computeScaledGuestInsets(): number[] {
+    let rawTopPx: number = 0;
+    let rawBotPx: number = 0;
+    let physH: number = this.winPxH > 200 ? this.winPxH : 1280;
+    try {
+      const uiCtx = this.getUIContext();
+      if (this.stageVpH > 100) {
+        physH = Math.round(uiCtx.vp2px(this.stageVpH));
+      }
+      if (isPcDevice()) {
+        rawTopPx = Math.round(uiCtx.vp2px(38));
+        rawBotPx = 0;
+      } else {
+        rawTopPx = Math.round(uiCtx.vp2px(this.safeTopVp));
+        rawBotPx = Math.round(uiCtx.vp2px(this.safeBottomVp));
+      }
+    } catch (_e) {
+      rawTopPx = isPcDevice() ? 72 : Math.round(this.safeTopVp * 2);
+      rawBotPx = isPcDevice() ? 0 : Math.round(this.safeBottomVp * 2);
+    }
+    const scaleY: number = (this.dispH > 0 && physH > 0) ? (this.dispH / physH) : 1.0;
+    const topPx: number = Math.max(0, Math.round(rawTopPx * scaleY));
+    const botPx: number = Math.max(0, Math.round(rawBotPx * scaleY));
+    return [topPx, botPx];
+  }
+
+  private syncHostInsetsToAndroid(force: boolean = false): void {
+    if (!this.displayCreated || this.displaySlot < 1) return;
+    const pair: number[] = this.computeScaledGuestInsets();
+    const topPx: number = pair[0];
+    const botPx: number = pair[1];
+    if (!force && topPx === this.lastSentInsetTopPx && botPx === this.lastSentInsetBotPx) {
+      return;
+    }
+    this.lastSentInsetTopPx = topPx;
+    this.lastSentInsetBotPx = botPx;
+    native.daemonWmRpcAsync(this.instanceId, `SET_INSETS ${this.displaySlot} ${topPx} ${botPx}`)
+      .catch(() => {});
+  }
+
+  private onHostInsetsChanged(): void {
+    this.syncHostInsetsToAndroid(false);
   }
 
   aboutToAppear(): void {
@@ -289,6 +371,7 @@ struct AppWindowPage {
     try {
       this.ctrlVTracker.reset();
       if (this.displaySlot >= 1) {
+        unregisterSystemBarHandler(this.displaySlot);
         native.clearCtrlVHandler(this.displaySlot);
         native.daemonSetKeymap(this.instanceId, this.displaySlot, false, '');
       }
@@ -302,9 +385,7 @@ struct AppWindowPage {
     const hex: string = argbToHex(argb);
     const dark: boolean = isColorDark(argb);
     this.topBarHex = hex;
-    hilog.info(0x0000, TAG, 'immersive topBar slot=%{public}d color=%{public}s dark=%{public}d',
-      this.displaySlot, hex, dark ? 1 : 0);
-    if (dark !== this.isDarkBar) {
+    if (!this.hasNativeBarAttrs && dark !== this.isDarkBar) {
       this.isDarkBar = dark;
       updateDecorButtonTheme(getSlotWindow(this.displaySlot), dark);
     }
@@ -510,6 +591,11 @@ struct AppWindowPage {
       })
         .enabled(this.ready)
         .onClick(() => { this.handleToggleHostIme(); })
+      MenuItem({ content: '切换横竖屏' })
+        .onClick(() => { this.toggleOrientation(); })
+      MenuItem({ content: '粘贴剪贴板到应用' })
+        .enabled(this.ready)
+        .onClick(() => { this.handlePasteClipboard(); })
       if (supportsPcKeymap()) {
         MenuItem({ content: this.showKeymapEditor ? '关闭键鼠映射编辑' : '键鼠映射布局...' })
           .onClick(() => {
@@ -576,6 +662,10 @@ struct AppWindowPage {
         this.bannerText = `建屏失败: ${rep.error ?? 'unknown'}`;
         return;
       }
+
+      // Inject HarmonyOS AvoidArea / immersive PC titlebar height as real Android WindowInsets
+      // so Android apps extend their own background seamlessly edge-to-edge while dodging host controls.
+      this.syncHostInsetsToAndroid(true);
 
       const launched: boolean = await this.launchOrMoveIntoDisplay();
       this.lastAppliedW = this.dispW;
@@ -730,6 +820,7 @@ struct AppWindowPage {
           await native.daemonWmRpcAsync(this.instanceId, `RESIZE_DISPLAY ${this.displaySlot} ${w} ${h} ${dpi}`);
           this.lastAppliedW = w;
           this.lastAppliedH = h;
+          this.syncHostInsetsToAndroid(true);
         } catch (_e) {
           break;
         }
@@ -818,215 +909,60 @@ struct AppWindowPage {
   }
 
   build() {
-    Column() {
-      // PC keeps an immersive 38vp desktop titlebar; Mobile/Tablet has NO custom titlebar
-      // so the Fusion app window looks and behaves identically to a native HarmonyOS app.
-      if (isPcDevice()) {
-      Row({ space: 6 }) {
-        // Back button (native HarmonyOS SymbolGlyph)
-        Button({ type: ButtonType.Normal }) {
-          SymbolGlyph($r('sys.symbol.chevron_left'))
-            .fontSize(16)
-            .fontColor([this.titleInkColor()])
-        }
-        .width(28)
-        .height(28)
-        .flexShrink(0)
-        .borderRadius(6)
-        .backgroundColor(Color.Transparent)
-        .stateStyles({
-          pressed: { .backgroundColor(this.buttonHoverBg()) }
+    // True Edge-to-Edge Full-Window Layout on BOTH PC and Pad/Phone:
+    // XComponent occupies 100% of the window (y=0..height) so Android apps extend their own
+    // background seamlessly behind HarmonyOS status bar / bottom indicator / PC decor buttons,
+    // while avoiding overlap via real WindowInsets injected by SvboxWmAgent (SET_INSETS).
+    Stack({ alignContent: Alignment.Center }) {
+      if (this.displaySlot >= 1) {
+        XComponent({
+          id: daemonXComponentId(this.instanceId, this.displaySlot),
+          type: XComponentType.SURFACE,
+          libraryname: 'entry'
         })
-        .onClick(() => {
-          if (this.ready) {
-            native.daemonWmRpcAsync(this.instanceId, `SEND_KEY ${this.displaySlot} 4`).catch(() => {});
-          }
-        })
+          .focusable(true)
+          .defaultFocus(true)
+          .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
+          .width(this.winMode === 'adaptive' ? '100%' : this.computeFitWidth())
+          .height(this.winMode === 'adaptive' ? '100%' : this.computeFitHeight())
+          .backgroundColor('#000000')
+      }
 
-        if (this.iconUri.length > 0) {
-          Image(this.iconUri)
-            .width(18)
-            .height(18)
-            .flexShrink(0)
-            .borderRadius(4)
-            .objectFit(ImageFit.Contain)
-        }
-
-        Text(this.androidLabel.length > 0 ? this.androidLabel : this.androidPkg)
-          .fontSize(13)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(this.titleInkColor())
-          .maxLines(1)
-          .textOverflow({ overflow: TextOverflow.Ellipsis })
-          .layoutWeight(1)
-
-        if (this.showModePillInBar()) {
+      // PC-only minimal floating Back + More overlay inside the top-left 38vp immersive decor band
+      // (transparent over the Android app's extended top bar; auto-hides in fullscreen games/videos).
+      if (isPcDevice() && this.statusBarVisible) {
+        Row({ space: 4 }) {
           Button({ type: ButtonType.Normal }) {
-            Text(this.modePillLabel())
-              .fontSize(11)
-              .fontWeight(FontWeight.Medium)
-              .fontColor(this.titleInkColor())
-              .maxLines(1)
-          }
-          .height(24)
-          .flexShrink(0)
-          .padding({ left: 8, right: 8 })
-          .borderRadius(12)
-          .backgroundColor(this.buttonHoverBg())
-          .bindMenu(this.modeMenuBuilder())
-        }
-
-        if (this.showKeymapInBar()) {
-          Button({ type: ButtonType.Normal }) {
-            SymbolGlyph($r('sys.symbol.gamecontroller'))
-              .fontSize(15)
-              .fontColor([this.keymapProfile.enabled || this.showKeymapEditor ? '#38BDF8' : this.titleInkColor()])
-          }
-          .width(28)
-          .height(28)
-          .flexShrink(0)
-          .borderRadius(6)
-          .backgroundColor(Color.Transparent)
-          .stateStyles({
-            pressed: { .backgroundColor(this.buttonHoverBg()) }
-          })
-          .onClick(() => {
-            this.showMacroPanel = false;
-            this.showKeymapEditor = !this.showKeymapEditor;
-          })
-        }
-
-        if (this.showMacroInBar()) {
-          Button({ type: ButtonType.Normal }) {
-            SymbolGlyph($r('sys.symbol.bolt_fill'))
-              .fontSize(15)
-              .fontColor([this.showMacroPanel ? '#38BDF8' : this.titleInkColor()])
-          }
-          .width(28)
-          .height(28)
-          .flexShrink(0)
-          .borderRadius(6)
-          .backgroundColor(Color.Transparent)
-          .stateStyles({
-            pressed: { .backgroundColor(this.buttonHoverBg()) }
-          })
-          .onClick(() => {
-            this.showKeymapEditor = false;
-            this.showMacroPanel = !this.showMacroPanel;
-          })
-        }
-
-        if (this.showImeInBar()) {
-          Button({ type: ButtonType.Normal }) {
-            SymbolGlyph($r('sys.symbol.keyboard'))
-              .fontSize(15)
-              .fontColor([this.hostImeAttachedSlot === this.displaySlot ? '#38BDF8' : this.titleInkColor()])
-          }
-          .width(28)
-          .height(28)
-          .flexShrink(0)
-          .borderRadius(6)
-          .backgroundColor(Color.Transparent)
-          .stateStyles({
-            pressed: { .backgroundColor(this.buttonHoverBg()) }
-          })
-          .onClick(() => {
-            this.handleToggleHostIme();
-          })
-        }
-
-        // Single Portrait/Landscape toggle button
-        Button({ type: ButtonType.Normal }) {
-          SymbolGlyph($r('sys.symbol.screen_rotation'))
-            .fontSize(16)
-            .fontColor([this.titleInkColor()])
-        }
-        .width(28)
-        .height(28)
-        .flexShrink(0)
-        .borderRadius(6)
-        .backgroundColor(Color.Transparent)
-        .stateStyles({
-          pressed: { .backgroundColor(this.buttonHoverBg()) }
-        })
-        .onClick(() => {
-          this.toggleOrientation();
-        })
-
-        PasteButton({
-          icon: PasteIconStyle.LINES,
-          buttonType: ButtonType.Normal
-        })
-          .width(28)
-          .height(28)
-          .iconSize(16)
-          .iconColor('#F3F4F6')
-          .backgroundColor('#2B313D')
-          .borderRadius(6)
-          .enabled(this.ready)
-          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
-            if (result === PasteButtonOnClickResult.SUCCESS) {
-              this.handlePasteClipboard();
-            }
-          })
-
-        // Overflow More menu (always accessible even at narrow window widths)
-        if (!this.showModePillInBar() || !this.showMacroInBar()) {
-          Button({ type: ButtonType.Normal }) {
-            SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
+            SymbolGlyph($r('sys.symbol.chevron_left'))
               .fontSize(15)
               .fontColor([this.titleInkColor()])
           }
-          .width(28)
-          .height(28)
-          .flexShrink(0)
-          .borderRadius(6)
-          .backgroundColor(Color.Transparent)
-          .stateStyles({
-            pressed: { .backgroundColor(this.buttonHoverBg()) }
+          .width(26)
+          .height(26)
+          .borderRadius(13)
+          .backgroundColor(this.isDarkBar ? '#28FFFFFF' : '#18000000')
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => {
+            if (this.ready) {
+              native.daemonWmRpcAsync(this.instanceId, `SEND_KEY ${this.displaySlot} 4`).catch(() => {});
+            }
           })
+
+          Button({ type: ButtonType.Normal }) {
+            SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
+              .fontSize(14)
+              .fontColor([this.titleInkColor()])
+          }
+          .width(26)
+          .height(26)
+          .borderRadius(13)
+          .backgroundColor(this.isDarkBar ? '#28FFFFFF' : '#18000000')
+          .hoverEffect(HoverEffect.Highlight)
           .bindMenu(this.modeMenuBuilder())
         }
+        .position({ x: 8, y: 6 })
+        .alignItems(VerticalAlign.Center)
       }
-      .width('100%')
-      .height(38 + (isPcDevice() ? 0 : this.safeTopVp))
-      .padding({
-        top: isPcDevice() ? 0 : this.safeTopVp,
-        left: 8,
-        right: isPcDevice() ? Math.max(152, this.decorRightAvoidVp) : 12
-      })
-      .backgroundColor(this.topBarHex)
-      .animation({ duration: 220, curve: Curve.EaseOut })
-      .alignItems(VerticalAlign.Center)
-      .onAreaChange((_oldVal: Area, newVal: Area) => {
-        const w: number = Number(newVal.width);
-        if (w > 100 && Math.abs(w - this.barVpW) >= 1) {
-          this.barVpW = w;
-        }
-      })
-      } else if (this.safeTopVp > 0) {
-        Row()
-          .width('100%')
-          .height(this.safeTopVp)
-          .backgroundColor(this.topBarHex)
-          .animation({ duration: 220, curve: Curve.EaseOut })
-      }
-
-      // Zero-copy Vulkan surface viewport for this Android VirtualDisplay (cross-process via OHIPC)
-      Stack({ alignContent: Alignment.Center }) {
-        if (this.displaySlot >= 1) {
-          XComponent({
-            id: daemonXComponentId(this.instanceId, this.displaySlot),
-            type: XComponentType.SURFACE,
-            libraryname: 'entry'
-          })
-            .focusable(true)
-            .defaultFocus(true)
-            .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
-            .width(this.winMode === 'adaptive' ? '100%' : this.computeFitWidth())
-            .height(this.winMode === 'adaptive' ? '100%' : this.computeFitHeight())
-            .backgroundColor('#000000')
-        }
 
         if (this.keymapProfile.enabled && this.keymapProfile.showHints &&
             !this.showKeymapEditor && this.keymapProfile.items.length > 0 && this.stageReady) {
@@ -1118,9 +1054,8 @@ struct AppWindowPage {
         }
       }
       .width('100%')
-      .layoutWeight(1)
-      .backgroundColor(this.topBarHex)
-      .animation({ duration: 220, curve: Curve.EaseOut })
+      .height('100%')
+      .backgroundColor('#000000')
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         const w: number = Number(newVal.width);
         const h: number = Number(newVal.height);
@@ -1141,10 +1076,6 @@ struct AppWindowPage {
           }
         }
       })
-    }
-    .width('100%')
-    .height('100%')
-    .backgroundColor(this.topBarHex)
-    .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
+      .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
   }
 }
