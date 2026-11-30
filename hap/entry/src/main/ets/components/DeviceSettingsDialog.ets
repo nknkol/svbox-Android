@@ -43,6 +43,7 @@ import {
   normalizeArm32TranslatorMode,
   normalizeCloseAction,
   normalizeDiskLimitGb,
+  normalizeDisplayHost,
   normalizeGmsMode,
   normalizeSyscallMode,
   profileToCpuCores
@@ -193,7 +194,9 @@ export struct DeviceSettingsSheet {
   @State private draftEnableGms: boolean = false;
   @State private draftGmsMode: string = 'none';
   @State private draftKeepAlive: boolean = true;
-  @State private draftCloseAction: string = 'stop';
+  @State private draftDisplayHost: string = 'standalone';
+  @State private draftFullscreenFollowOrientation: boolean = true;
+  @State private draftCloseAction: string = 'background';
   @State private draftUseSharedApps: boolean = true;
   @State private draftPreventSleep: boolean = false;
   @State private draftAutoGamepad: boolean = true;
@@ -259,6 +262,8 @@ export struct DeviceSettingsSheet {
       this.draftGmsMode = normalizeGmsMode(snap.gmsMode, snap.enableGms);
       this.draftEnableGms = this.draftGmsMode !== 'none';
       this.draftKeepAlive = snap.keepAlive;
+      this.draftDisplayHost = normalizeDisplayHost(snap.displayHost, snap.scenario);
+      this.draftFullscreenFollowOrientation = snap.fullscreenFollowOrientation !== false;
       this.draftCloseAction = normalizeCloseAction(snap.closeAction);
       this.draftUseSharedApps = snap.useSharedApps !== false;
       this.draftPreventSleep = snap.preventSleep;
@@ -335,6 +340,8 @@ export struct DeviceSettingsSheet {
       this.draftEnableRoot !== b.enableRoot ||
       this.draftGmsMode !== normalizeGmsMode(b.gmsMode, b.enableGms) ||
       this.draftKeepAlive !== b.keepAlive ||
+      normalizeDisplayHost(this.draftDisplayHost, b.scenario) !== normalizeDisplayHost(b.displayHost, b.scenario) ||
+      this.draftFullscreenFollowOrientation !== (b.fullscreenFollowOrientation !== false) ||
       normalizeCloseAction(this.draftCloseAction) !== normalizeCloseAction(b.closeAction) ||
       this.draftUseSharedApps !== (b.useSharedApps !== false) ||
       this.draftPreventSleep !== b.preventSleep ||
@@ -757,7 +764,9 @@ export struct DeviceSettingsSheet {
       this.draftEnableGms = false;
       this.draftGmsMode = 'none';
       this.draftKeepAlive = true;
-      this.draftCloseAction = 'stop';
+      this.draftDisplayHost = 'standalone';
+      this.draftFullscreenFollowOrientation = true;
+      this.draftCloseAction = 'background';
       this.draftUseSharedApps = true;
       this.draftPreventSleep = false;
       this.draftAutoGamepad = true;
@@ -798,6 +807,8 @@ export struct DeviceSettingsSheet {
     next.gmsMode = this.draftGmsMode;
     next.enableGms = this.draftGmsMode !== 'none';
     next.keepAlive = this.draftKeepAlive;
+    next.displayHost = normalizeDisplayHost(this.draftDisplayHost, next.scenario);
+    next.fullscreenFollowOrientation = this.draftFullscreenFollowOrientation;
     next.closeAction = normalizeCloseAction(this.draftCloseAction);
     next.useSharedApps = this.draftUseSharedApps;
     next.preventSleep = this.draftPreventSleep;
@@ -1447,12 +1458,55 @@ export struct DeviceSettingsSheet {
 
         Text(
           this.draftRunMode === 'multiwindow'
-            ? '当前设备已绑定为「融合模式」，可通过应用中心将安卓应用作为独立原生窗口与系统融合运行。如需更换绑定设备，请停止后在「应用设置」中调整。'
+            ? '当前设备已绑定为「融合模式」，启动后后台静默运行并自动切到应用列表，点击应用即开独立窗口。如需更换绑定设备，请停止后在「应用设置」中调整。'
             : '当前设备以「传统模式」运行完整安卓桌面。如需将本设备切换为「融合模式」（全局限 1 台），请前往「应用设置」指定。'
         )
           .fontSize(FontSize.MICRO)
           .fontColor($r('sys.color.font_tertiary'))
           .lineHeight(17)
+
+        if (this.draftRunMode !== 'multiwindow') {
+          Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+
+          Column({ space: Spacing.XS }) {
+            Text('画面显示方式')
+              .fontSize(FontSize.BODY_MD)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_primary'))
+            Text('「独立单窗口」单独开窗显示；「嵌入管理器」直接显示在多开墙网格中，适合游戏同屏多开')
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_tertiary'))
+              .lineHeight(16)
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              SettingsOptionPill({
+                label: '独立单窗口',
+                active: this.draftDisplayHost !== 'embedded',
+                onTap: () => { this.animateOption(() => { this.draftDisplayHost = 'standalone'; }); }
+              })
+              SettingsOptionPill({
+                label: '嵌入管理器（多开墙）',
+                active: this.draftDisplayHost === 'embedded',
+                onTap: () => { this.animateOption(() => { this.draftDisplayHost = 'embedded'; }); }
+              })
+            }
+            .width('100%')
+            .margin({ top: Spacing.XS })
+          }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+
+          Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+
+          SettingsToggleRow({
+            title: '全屏跟随系统方向',
+            desc: '进入全屏后自动跟随本机横竖屏切换同步旋转安卓画面',
+            checked: this.draftFullscreenFollowOrientation,
+            onToggle: (v: boolean) => { this.draftFullscreenFollowOrientation = v; }
+          })
+        }
       }
       .width('100%')
       .padding(Spacing.LG)
@@ -2398,14 +2452,14 @@ export struct DeviceSettingsSheet {
               space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
             }) {
               SettingsOptionPill({
-                label: '直接停止设备',
-                active: this.draftCloseAction === 'stop',
-                onTap: () => { this.animateOption(() => { this.draftCloseAction = 'stop'; }); }
-              })
-              SettingsOptionPill({
-                label: '最小化到后台挂机',
+                label: '关闭窗口保留设备运行',
                 active: this.draftCloseAction === 'background',
                 onTap: () => { this.animateOption(() => { this.draftCloseAction = 'background'; }); }
+              })
+              SettingsOptionPill({
+                label: '关闭窗口并停止设备',
+                active: this.draftCloseAction === 'stop',
+                onTap: () => { this.animateOption(() => { this.draftCloseAction = 'stop'; }); }
               })
               SettingsOptionPill({
                 label: '每次关闭时询问',

@@ -98,6 +98,12 @@ export function applyImmersiveDecor(win: window.Window, heightVp: number, darkBg
   } catch (_e) {
   }
   try {
+    win.setWindowSystemBarProperties({
+      statusBarContentColor: darkBg ? '#FFFFFF' : '#000000',
+    }).catch(() => {});
+  } catch (_e) {
+  }
+  try {
     const rect: window.TitleButtonRect = win.getTitleButtonRect();
     if (rect && rect.width > 0) {
       rightAvoidVp = Math.max(120, Math.ceil(rect.width + rect.right + 12));
@@ -219,6 +225,12 @@ export function updateDecorButtonTheme(win: window.Window | undefined, darkBg: b
         ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
         : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT,
     });
+  } catch (_e) {
+  }
+  try {
+    win.setWindowSystemBarProperties({
+      statusBarContentColor: darkBg ? '#FFFFFF' : '#000000',
+    }).catch(() => {});
   } catch (_e) {
   }
 }

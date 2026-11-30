@@ -92,7 +92,9 @@ export interface DeviceInstance {
   enableGms: boolean;
   gmsMode: string;         // 'none' | 'microg' | 'full'
   useSharedApps: boolean;  // true: mount shared_apps_layer read-only
-  closeAction: string;     // 'stop' | 'background' | 'ask'
+  displayHost: string;     // 'standalone' | 'embedded' (传统模式显示方式：独立单窗口 / 嵌入管理器)
+  fullscreenFollowOrientation: boolean; // 传统模式全屏时跟随系统方向
+  closeAction: string;     // 'background' | 'stop' | 'ask'
   keepAlive: boolean;
   preventSleep: boolean;
   autoGamepad: boolean;
@@ -126,6 +128,10 @@ export interface GlobalSettings {
   sortBy: string;            // 'index' | 'time' | 'name'
   viewMode: string;          // 'card' | 'compact'
   fusionDeviceId: string;    // Global single Fusion Mode ('融合模式') device ID, or '' for none
+  autoStartFusionOnLaunch: boolean; // 启动应用时自动后台拉起融合模式
+  bridgeNotifications: boolean;     // 融合模式 Android 通知桥接至鸿蒙系统通知栏
+  wallResolutionKey: string;        // 嵌入管理器多开墙统一分辨率/比例
+  wallColumns: number;              // 0=自动, 2=2列, 3=3列
 }
 
 interface PersistedStateV2 {
@@ -144,21 +150,36 @@ export function defaultGlobalSettings(): GlobalSettings {
     sortBy: 'index',
     viewMode: 'card',
     fusionDeviceId: 'inst_0',
+    autoStartFusionOnLaunch: false,
+    bridgeNotifications: true,
+    wallResolutionKey: '960x540',
+    wallColumns: 0,
   };
+}
+
+export function normalizeDisplayHost(host: string | undefined, scenario?: string): string {
+  if (host === 'embedded' || host === 'standalone') {
+    return host;
+  }
+  return scenario === 'multiopen' || scenario === 'extreme' ? 'embedded' : 'standalone';
+}
+
+export function formatDisplayHostLabel(host: string | undefined): string {
+  return host === 'embedded' ? '嵌入管理器（多开墙）' : '独立单窗口';
 }
 
 export function normalizeCloseAction(action: string | undefined): string {
   if (action === 'background' || action === 'stop' || action === 'ask') {
     return action;
   }
-  return 'stop';
+  return 'background';
 }
 
 export function formatCloseActionLabel(action: string | undefined): string {
   const norm: string = normalizeCloseAction(action);
-  if (norm === 'background') return '最小化到后台挂机';
+  if (norm === 'background') return '关闭窗口保留设备运行';
   if (norm === 'ask') return '每次关闭时询问';
-  return '直接停止设备';
+  return '关闭窗口并停止设备';
 }
 
 export function normalizeRefreshRate(hz: number | undefined): number {
@@ -198,6 +219,8 @@ export function cloneInstanceRecord(src: DeviceInstance): DeviceInstance {
     enableGms: resolvedGmsMode !== 'none',
     gmsMode: resolvedGmsMode,
     useSharedApps: src.useSharedApps !== false,
+    displayHost: normalizeDisplayHost(src.displayHost, src.scenario),
+    fullscreenFollowOrientation: src.fullscreenFollowOrientation !== false,
     closeAction: normalizeCloseAction(src.closeAction),
     keepAlive: src.keepAlive,
     preventSleep: src.preventSleep,
@@ -324,7 +347,9 @@ class InstanceManagerStore {
       enableGms: false,
       gmsMode: 'none',
       useSharedApps: true,
-      closeAction: 'stop',
+      displayHost: 'standalone',
+      fullscreenFollowOrientation: true,
+      closeAction: 'background',
       keepAlive: true,
       preventSleep: false,
       autoGamepad: true,
@@ -373,6 +398,10 @@ class InstanceManagerStore {
                 sortBy: parsed.globalSettings.sortBy ?? def.sortBy,
                 viewMode: parsed.globalSettings.viewMode ?? def.viewMode,
                 fusionDeviceId: migratedFusionId,
+                autoStartFusionOnLaunch: parsed.globalSettings.autoStartFusionOnLaunch ?? def.autoStartFusionOnLaunch,
+                bridgeNotifications: parsed.globalSettings.bridgeNotifications ?? def.bridgeNotifications,
+                wallResolutionKey: parsed.globalSettings.wallResolutionKey ?? def.wallResolutionKey,
+                wallColumns: parsed.globalSettings.wallColumns ?? def.wallColumns,
               };
             }
             this.syncFusionRunModes();
@@ -550,7 +579,9 @@ class InstanceManagerStore {
         enableGms: resolvedGmsMode !== 'none',
         gmsMode: resolvedGmsMode,
         useSharedApps: true,
-        closeAction: 'stop',
+        displayHost: normalizeDisplayHost(undefined, opts.scenario),
+        fullscreenFollowOrientation: true,
+        closeAction: 'background',
         keepAlive: true,
         preventSleep: false,
         autoGamepad: true,
@@ -669,6 +700,10 @@ class InstanceManagerStore {
       sortBy: this.settings.sortBy,
       viewMode: this.settings.viewMode,
       fusionDeviceId: this.settings.fusionDeviceId,
+      autoStartFusionOnLaunch: this.settings.autoStartFusionOnLaunch,
+      bridgeNotifications: this.settings.bridgeNotifications,
+      wallResolutionKey: this.settings.wallResolutionKey,
+      wallColumns: this.settings.wallColumns,
     };
   }
 
@@ -682,6 +717,10 @@ class InstanceManagerStore {
       sortBy: next.sortBy,
       viewMode: next.viewMode,
       fusionDeviceId: next.fusionDeviceId ?? '',
+      autoStartFusionOnLaunch: next.autoStartFusionOnLaunch === true,
+      bridgeNotifications: next.bridgeNotifications !== false,
+      wallResolutionKey: next.wallResolutionKey && next.wallResolutionKey.length > 0 ? next.wallResolutionKey : '960x540',
+      wallColumns: next.wallColumns ?? 0,
     };
     this.syncFusionRunModes();
     this.persist();

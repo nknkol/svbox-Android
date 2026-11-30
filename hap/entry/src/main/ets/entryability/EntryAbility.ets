@@ -73,6 +73,20 @@ export default class EntryAbility extends UIAbility {
     const rawInstId: Object | undefined = want.parameters ? want.parameters['instanceId'] : undefined;
     const rawShareApk: Object | undefined = want.parameters ? want.parameters['shareApk'] : undefined;
     const rawStopInst: Object | undefined = want.parameters ? want.parameters['stopInstance'] : undefined;
+    const rawOpenNav: Object | undefined = want.parameters ? want.parameters['openNav'] : undefined;
+    if (typeof rawOpenNav === 'string' && (rawOpenNav === 'wall' || rawOpenNav === 'apps' || rawOpenNav === 'devices')) {
+      AppStorage.setOrCreate<string>('requestedNav', rawOpenNav);
+      AppStorage.setOrCreate<number>('requestedNavSeq', (AppStorage.get<number>('requestedNavSeq') ?? 0) + 1);
+    }
+    const rawWallStart: Object | undefined = want.parameters ? want.parameters['wallStart'] : undefined;
+    if (typeof rawWallStart === 'string' && rawWallStart.length > 0) {
+      AppStorage.setOrCreate<string>('requestedWallStart', rawWallStart);
+      AppStorage.setOrCreate<number>('requestedWallStartSeq', (AppStorage.get<number>('requestedWallStartSeq') ?? 0) + 1);
+    }
+    const rawDisplayHost: Object | undefined = want.parameters ? want.parameters['displayHost'] : undefined;
+    if (typeof rawDisplayHost === 'string' && (rawDisplayHost === 'embedded' || rawDisplayHost === 'standalone')) {
+      AppStorage.setOrCreate<string>('requestedDisplayHost', rawDisplayHost);
+    }
     const autoStr: string = typeof rawAuto === 'string' ? rawAuto : '';
     const uiModeStr: string = typeof rawUiMode === 'string' ? rawUiMode : '';
     const gpuStr: string = typeof rawGpu === 'string' ? rawGpu : '';
@@ -155,8 +169,6 @@ export default class EntryAbility extends UIAbility {
 
     if (uiModeStr === 'multiwindow' || uiModeStr === 'emulator') {
       AppStorage.setOrCreate<string>('requestedUiMode', uiModeStr);
-    } else if (autoStr === 'bootanim' || autoStr === 'full') {
-      AppStorage.setOrCreate<string>('requestedUiMode', 'emulator');
     }
     if (gpuStr.length > 0) {
       AppStorage.setOrCreate<string>('gpuMode', gpuStr);
@@ -277,8 +289,9 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
-    hilog.warn(0x0000, TAG, 'EntryAbility onDestroy -> fast-killing container and exiting process cleanly');
+    hilog.warn(0x0000, TAG, 'EntryAbility onDestroy -> fast-killing all container daemons cleanly');
     try {
+      native.daemonFastKillAll();
       native.fastKillContainer();
     } catch (_e) {
     }

@@ -1,4 +1,5 @@
 import native, { HostCapabilityInfo } from 'libentry.so';
+import { autoStartupManager } from '@kit.AbilityKit';
 import { LengthUnit } from '@kit.ArkUI';
 import {
   ControlSize,
@@ -39,6 +40,11 @@ export struct GlobalSettingsSheet {
   @State private sortBy: string = 'index';
   @State private viewMode: string = 'card';
   @State private fusionDeviceId: string = 'inst_0';
+  @State private autoStartFusionOnLaunch: boolean = false;
+  @State private bridgeNotifications: boolean = true;
+  @State private wallResolutionKey: string = '960x540';
+  @State private wallColumns: number = 0;
+  @State private sysAutoStartupText: string = '未检测到系统开机自启';
   @State private dirStatusHint: string = '';
   @State private hostCap: HostCapabilityInfo | undefined = undefined;
 
@@ -47,6 +53,10 @@ export struct GlobalSettingsSheet {
   @State private savedWindowArrangeMode: string = 'grid';
   @State private savedBackupDir: string = '/storage/Users/currentUser/Download/svbox-backups';
   @State private savedFusionDeviceId: string = 'inst_0';
+  @State private savedAutoStartFusionOnLaunch: boolean = false;
+  @State private savedBridgeNotifications: boolean = true;
+  @State private savedWallResolutionKey: string = '960x540';
+  @State private savedWallColumns: number = 0;
 
   aboutToAppear(): void {
     const def: GlobalSettings = defaultGlobalSettings();
@@ -58,13 +68,30 @@ export struct GlobalSettingsSheet {
     this.sortBy = src.sortBy;
     this.viewMode = src.viewMode;
     this.fusionDeviceId = src.fusionDeviceId ?? '';
+    this.autoStartFusionOnLaunch = src.autoStartFusionOnLaunch === true;
+    this.bridgeNotifications = src.bridgeNotifications !== false;
+    this.wallResolutionKey = src.wallResolutionKey && src.wallResolutionKey.length > 0 ? src.wallResolutionKey : '960x540';
+    this.wallColumns = src.wallColumns ?? 0;
 
     this.savedAutoBootDefault = src.autoBootDefault;
     this.savedBatchStartIntervalSec = src.batchStartIntervalSec;
     this.savedWindowArrangeMode = src.windowArrangeMode;
     this.savedBackupDir = src.backupDir;
     this.savedFusionDeviceId = src.fusionDeviceId ?? '';
+    this.savedAutoStartFusionOnLaunch = this.autoStartFusionOnLaunch;
+    this.savedBridgeNotifications = this.bridgeNotifications;
+    this.savedWallResolutionKey = this.wallResolutionKey;
+    this.savedWallColumns = this.wallColumns;
     this.hostCap = getHostCapability(this.filesDir);
+    try {
+      autoStartupManager.getAutoStartupStatusForSelf().then((enabled: boolean) => {
+        this.sysAutoStartupText = enabled ? '已在系统设置开启开机自启' : '未开启（可在系统设置 → 应用启动管理中开启）';
+      }).catch(() => {
+        this.sysAutoStartupText = '可在系统设置 → 应用启动管理中配置';
+      });
+    } catch (_e) {
+      this.sysAutoStartupText = '可在系统设置 → 应用启动管理中配置';
+    }
   }
 
   private isCompact(): boolean {
@@ -88,7 +115,11 @@ export struct GlobalSettingsSheet {
       this.batchStartIntervalSec !== this.savedBatchStartIntervalSec ||
       this.windowArrangeMode !== this.savedWindowArrangeMode ||
       this.normalizedBackupDir() !== this.savedBackupDir ||
-      this.fusionDeviceId !== this.savedFusionDeviceId;
+      this.fusionDeviceId !== this.savedFusionDeviceId ||
+      this.autoStartFusionOnLaunch !== this.savedAutoStartFusionOnLaunch ||
+      this.bridgeNotifications !== this.savedBridgeNotifications ||
+      this.wallResolutionKey !== this.savedWallResolutionKey ||
+      this.wallColumns !== this.savedWallColumns;
   }
 
   private isModifiedFromDefault(): boolean {
@@ -97,7 +128,11 @@ export struct GlobalSettingsSheet {
       this.batchStartIntervalSec !== def.batchStartIntervalSec ||
       this.windowArrangeMode !== def.windowArrangeMode ||
       this.normalizedBackupDir() !== def.backupDir ||
-      this.fusionDeviceId !== def.fusionDeviceId;
+      this.fusionDeviceId !== def.fusionDeviceId ||
+      this.autoStartFusionOnLaunch !== def.autoStartFusionOnLaunch ||
+      this.bridgeNotifications !== def.bridgeNotifications ||
+      this.wallResolutionKey !== def.wallResolutionKey ||
+      this.wallColumns !== def.wallColumns;
   }
 
   private animateSelect(fn: () => void): void {
@@ -118,6 +153,10 @@ export struct GlobalSettingsSheet {
       this.batchStartIntervalSec = def.batchStartIntervalSec;
       this.windowArrangeMode = def.windowArrangeMode;
       this.backupDir = def.backupDir;
+      this.autoStartFusionOnLaunch = def.autoStartFusionOnLaunch;
+      this.bridgeNotifications = def.bridgeNotifications;
+      this.wallResolutionKey = def.wallResolutionKey;
+      this.wallColumns = def.wallColumns;
       if (!this.isCurrentFusionRunning()) {
         this.fusionDeviceId = def.fusionDeviceId;
       }
@@ -140,6 +179,10 @@ export struct GlobalSettingsSheet {
       sortBy: this.sortBy,
       viewMode: this.viewMode,
       fusionDeviceId: this.fusionDeviceId,
+      autoStartFusionOnLaunch: this.autoStartFusionOnLaunch,
+      bridgeNotifications: this.bridgeNotifications,
+      wallResolutionKey: this.wallResolutionKey,
+      wallColumns: this.wallColumns,
     };
     this.animateSelect(() => {
       this.backupDir = cleanDir;
@@ -148,6 +191,10 @@ export struct GlobalSettingsSheet {
       this.savedWindowArrangeMode = next.windowArrangeMode;
       this.savedBackupDir = next.backupDir;
       this.savedFusionDeviceId = next.fusionDeviceId;
+      this.savedAutoStartFusionOnLaunch = next.autoStartFusionOnLaunch;
+      this.savedBridgeNotifications = next.bridgeNotifications;
+      this.savedWallResolutionKey = next.wallResolutionKey;
+      this.savedWallColumns = next.wallColumns;
     });
     this.onSave(next);
   }
@@ -364,6 +411,81 @@ export struct GlobalSettingsSheet {
               )
             }
             .width('100%')
+
+            Divider().strokeWidth(0.5).color($r('sys.color.comp_divider'))
+
+            Row({ space: Spacing.MD }) {
+              Column({ space: Spacing.XS }) {
+                Text('启动应用时自动拉起融合模式')
+                  .fontSize(FontSize.BODY_MD)
+                  .fontColor($r('sys.color.font_primary'))
+                Text(`后台静默启动融合设备（不弹桌面）。系统开机自启：${this.sysAutoStartupText}`)
+                  .fontSize(FontSize.MICRO)
+                  .fontColor($r('sys.color.font_tertiary'))
+                  .lineHeight(16)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.autoStartFusionOnLaunch })
+                .selectedColor($r('sys.color.brand'))
+                .onChange((v: boolean) => { this.autoStartFusionOnLaunch = v; })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Row({ space: Spacing.MD }) {
+              Column({ space: Spacing.XS }) {
+                Text('Android 通知桥接')
+                  .fontSize(FontSize.BODY_MD)
+                  .fontColor($r('sys.color.font_primary'))
+                Text('将融合模式设备内的应用消息同步到鸿蒙系统通知栏，点击通知可直达对应应用窗口')
+                  .fontSize(FontSize.MICRO)
+                  .fontColor($r('sys.color.font_tertiary'))
+                  .lineHeight(16)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.bridgeNotifications })
+                .selectedColor($r('sys.color.brand'))
+                .onChange((v: boolean) => { this.bridgeNotifications = v; })
+            }
+            .width('100%')
+            .alignItems(VerticalAlign.Center)
+
+            Divider().strokeWidth(0.5).color($r('sys.color.comp_divider'))
+
+            Column({ space: Spacing.XS }) {
+              Text('嵌入管理器（多开墙）统一分辨率与比例')
+                .fontSize(FontSize.BODY_MD)
+                .fontColor($r('sys.color.font_primary'))
+              Text('确保所有嵌入管理器的游戏多开画面分辨率一致、等比例对齐显示')
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_tertiary'))
+              Flex({
+                wrap: FlexWrap.Wrap,
+                space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+              }) {
+                ForEach(['960x540', '1280x720', '540x960', '720x1280'], (rk: string) => {
+                  Button(rk === '960x540' ? '960×540（横屏轻快）' :
+                    (rk === '1280x720' ? '1280×720（横屏高清）' :
+                    (rk === '540x960' ? '540×960（竖屏轻快）' : '720×1280（竖屏高清）')), { type: ButtonType.Capsule })
+                    .height(ControlSize.BTN_SM)
+                    .padding({ left: Spacing.MD, right: Spacing.MD })
+                    .fontSize(FontSize.CAPTION)
+                    .fontColor(this.wallResolutionKey === rk ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+                    .backgroundColor(this.wallResolutionKey === rk ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
+                    .onClick(() => {
+                      this.animateSelect(() => { this.wallResolutionKey = rk; });
+                    })
+                }, (rk: string): string => `wall_res_${rk}_${this.wallResolutionKey === rk ? 1 : 0}`)
+              }
+              .width('100%')
+              .margin({ top: Spacing.XS })
+            }
+            .width('100%')
+            .alignItems(HorizontalAlign.Start)
           }
           .width('100%')
           .padding(this.isCompact() ? Spacing.MD : Spacing.LG)

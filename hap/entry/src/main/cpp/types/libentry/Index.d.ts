@@ -220,3 +220,66 @@ export const removeSharedApp: (filesDir: string, pkg: string) => string;
 export const listSharedApps: (filesDir: string) => string;
 export const listInstanceUserApps: (filesDir: string, dataSubdir: string) => string;
 export const getSharedPkgDir: (filesDir: string, pkg: string) => string;
+
+export interface DaemonStartConfig {
+  instanceId: string;
+  dataSubdir: string;
+  dpi: number;
+  enableAudio: boolean;
+  enableRoot: boolean;
+  deviceBrand: string;
+  deviceModel: string;
+  adbPort: number;
+  enableGms: boolean;
+  gmsMode: string;
+  baseImageId: string;
+  useSharedApps: boolean;
+  profile: string;
+  customCpuset: string;
+  memLimitMb: number;
+  diskLimitGb: number;
+  cpuCores: number;
+  gpuMode: string;
+  syscallMode: string;
+  arm32TranslatorMode: string;
+  refreshRate: number;
+  sandboxTempDir: string;
+  svboxPath: string;
+  androidDir: string;
+  bootMode: string;
+  width: number;
+  height: number;
+}
+
+export const daemonStartAsync: (cfg: DaemonStartConfig) => Promise<string>;
+export const daemonStopAsync: (instanceId: string) => Promise<string>;
+export const daemonFastKillAll: () => void;
+export const daemonIsRunning: (instanceId: string) => boolean;
+export const daemonGetStatus: (instanceId: string, syncTelemetry?: boolean) => string;
+export const daemonListRunning: () => string;
+export const daemonWmRpcAsync: (instanceId: string, cmd: string, timeoutMs?: number) => Promise<string>;
+export const daemonPollWmEvents: (instanceId: string) => string;
+export const daemonAllocDisplaySlot: (instanceId: string, pkg: string) => number;
+export const daemonReleaseDisplaySlot: (instanceId: string, slot: number) => void;
+export const daemonSetDisplayVisible: (instanceId: string, slot: number, visible: boolean) => void;
+export const daemonNotifyWindowActive: (instanceId: string, slot: number, active: boolean) => void;
+export const daemonSetRefreshRate: (instanceId: string, slot: number, hz: number) => void;
+export const daemonSetMuted: (instanceId: string, muted: boolean) => void;
+export const daemonSendNavKey: (instanceId: string, key: string, slot?: number) => void;
+export const daemonSendScroll: (instanceId: string, slot: number, x: number, y: number, dy: number) => void;
+export const daemonSetDisplay0Rotation: (instanceId: string, rot: number) => void;
+export const daemonSetPausedAsync: (instanceId: string, paused: boolean) => Promise<string>;
+export const daemonInstallApkAsync: (instanceId: string, guestApkPath: string) => Promise<string>;
+export const daemonRunGuestCmdAsync: (instanceId: string, shCmd: string, outPath: string) => Promise<boolean>;
+export const daemonSetKeymap: (instanceId: string, slot: number, enabled: boolean, rulesSpec: string) => void;
+export const daemonInjectNormTouch: (
+  instanceId: string,
+  slot: number,
+  fingerId: number,
+  action: number,
+  nx: number,
+  ny: number
+) => void;
+export const daemonSetHostImeActive: (instanceId: string, slot: number, active: boolean) => void;
+export const daemonGetImeState: (instanceId: string) => string;
+export const daemonGetIconsDir: (instanceId: string) => string;

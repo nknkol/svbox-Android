@@ -68,7 +68,11 @@ import { BackupRestoreSheet } from '../components/BackupRestoreDialog';
 import { GlobalSettingsSheet } from '../components/GlobalSettingsDialog';
 import { RunningInstanceBrief, SharedAppPoolDialog } from '../components/SharedAppPoolDialog';
 import { FirmwareManagerSheet } from '../components/FirmwareManagerDialog';
+import { MultiOpenWallView } from '../components/MultiOpenWallView';
 import { imageManager } from '../common/ImageManager';
+import { daemonClient, DaemonRuntimeStatus } from '../common/DaemonClient';
+import { backgroundKeepAlive } from '../common/BackgroundKeepAlive';
+import { notificationBridge } from '../common/NotificationBridge';
 
 const TAG: string = 'SvboxMain';
 const NAV_RAIL_ITEM_H: number = 58;
@@ -97,9 +101,14 @@ struct Index {
   @StorageProp('windowStatusType') windowStatusType: number = 0;
   @StorageProp('foldStatus') foldStatus: number = 0;
   @StorageProp('winHeightVp') winHeightVp: number = 800;
+  @StorageProp('wallInstanceIds') wallInstanceIds: string[] = [];
+  @StorageProp('standaloneInstanceIds') standaloneInstanceIds: string[] = [];
+  @StorageProp('requestedNavSeq') @Watch('onRequestedNavSeq') requestedNavSeq: number = 0;
+  @StorageProp('requestedWallStartSeq') @Watch('onRequestedWallStartSeq') requestedWallStartSeq: number = 0;
 
   // Navigation & View Mode
-  @State private activeNav: string = 'devices'; // 'devices' | 'apps' | 'settings'
+  @State private activeNav: string = 'devices'; // 'devices' | 'wall' | 'apps' | 'settings'
+  @State private daemonStatuses: DaemonRuntimeStatus[] = [];
   @State private mobileSettingsSubTab: string = 'global'; // 'global' | 'device'
   @State private instances: DeviceInstance[] = [];
   @State private globalSettings: GlobalSettings = defaultGlobalSettings();
@@ -374,13 +383,73 @@ struct Index {
     }
   }
 
+  private onRequestedNavSeq(): void {
+    const req: string | undefined = AppStorage.get<string>('requestedNav');
+    if (req === 'wall' || req === 'apps' || req === 'devices') {
+      this.switchNavAnimated(req);
+    }
+  }
+
+  private handleRequestedWallStart(): void {
+    const raw: string | undefined = AppStorage.get<string>('requestedWallStart');
+    if (!raw || raw.length === 0) return;
+    AppStorage.setOrCreate<string>('requestedWallStart', '');
+    if (raw === 'all') {
+      this.batchStartMultiOpenWall();
+      return;
+    }
+    const ids: string[] = raw.split(',');
+    for (let i: number = 0; i < ids.length; i++) {
+      const id: string = ids[i].trim();
+      if (id.length === 0) continue;
+      const target: DeviceInstance | undefined = this.getInstanceById(id);
+      if (target) {
+        setTimeout(() => {
+          this.startIntoMultiOpenWall(target);
+        }, i * 600);
+      }
+    }
+  }
+
+  private onRequestedWallStartSeq(): void {
+    this.handleRequestedWallStart();
+  }
+
+  private getFusionInstance(): DeviceInstance | undefined {
+    const fid: string = this.globalSettings.fusionDeviceId;
+    if (fid && fid.length > 0) {
+      return this.getInstanceById(fid);
+    }
+    return undefined;
+  }
+
   private refreshRunningInstances(): void {
     try {
-      const raw: string = native.listRunningInstances(this.getSandboxTempDir());
-      const parsed: RunningInstanceBrief[] = JSON.parse(raw) as RunningInstanceBrief[];
-      if (Array.isArray(parsed)) {
-        this.runningInstances = parsed;
+      const list: DaemonRuntimeStatus[] = daemonClient.listRunning();
+      this.daemonStatuses = list;
+      const mapped: RunningInstanceBrief[] = [];
+      for (let i: number = 0; i < list.length; i++) {
+        const d: DaemonRuntimeStatus = list[i];
+        const inst: DeviceInstance | undefined = this.getInstanceById(d.instanceId);
+        const brief: RunningInstanceBrief = {
+          instanceId: d.instanceId,
+          hostPid: d.pid,
+          running: d.running,
+          paused: d.paused,
+          wmAgentReady: d.wmAgentReady,
+          fps: d.fps,
+          adbPort: inst ? inst.adbPort : 5555,
+          memMb: d.containerRssMb,
+          configuredMemMb: inst ? inst.memLimitMb : 2048,
+          cpuPct: d.appCpu,
+          activeProcs: d.activeProcs,
+          statusText: d.status,
+        };
+        mapped.push(brief);
       }
+      this.runningInstances = mapped;
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      backgroundKeepAlive.syncKeepAlive(ctx, mapped.length);
     } catch (_e) {
     }
   }
@@ -460,6 +529,13 @@ struct Index {
       const reqUi: string | undefined = AppStorage.get<string>('requestedUiMode');
       if (reqUi === 'emulator' || reqUi === 'multiwindow') {
         primary.runMode = reqUi;
+        AppStorage.setOrCreate<string>('requestedUiMode', '');
+        dirty = true;
+      }
+      const reqHost: string | undefined = AppStorage.get<string>('requestedDisplayHost');
+      if (reqHost === 'embedded' || reqHost === 'standalone') {
+        primary.displayHost = reqHost;
+        AppStorage.setOrCreate<string>('requestedDisplayHost', '');
         dirty = true;
       }
       const reqRoot: string | undefined = AppStorage.get<string>('requestedEnableRoot');
@@ -499,20 +575,41 @@ struct Index {
       }
       AppStorage.setOrCreate<number>('refreshRate', primary.refreshRate);
 
+      notificationBridge.setEnabled(this.globalSettings.bridgeNotifications !== false);
+
       // On mobile phone (not tablet), land on devices list unless offline apps exist and fusion mode is bound
       if (!supportsConcurrentRunning() && !AppStorage.get<string>('autoStart') && this.appList.length > 0 && this.globalSettings.fusionDeviceId.length > 0) {
         this.activeNav = 'apps';
       }
 
+      const initNav: string | undefined = AppStorage.get<string>('requestedNav');
+      if (initNav === 'wall' || initNav === 'apps' || initNav === 'devices') {
+        this.activeNav = initNav;
+        AppStorage.setOrCreate<string>('requestedNav', '');
+      }
+
+      const initWall: string | undefined = AppStorage.get<string>('requestedWallStart');
       const autoStart: string | undefined = AppStorage.get<string>('autoStart');
-      if (autoStart === 'bootanim' || autoStart === 'full') {
+      if (initWall && initWall.length > 0) {
+        setTimeout(() => {
+          this.handleRequestedWallStart();
+        }, 260);
+      } else if (autoStart === 'bootanim' || autoStart === 'full') {
         setTimeout(() => {
           this.startDeviceInstance(primary, autoStart);
         }, 260);
+      } else if (this.globalSettings.autoStartFusionOnLaunch && this.globalSettings.fusionDeviceId.length > 0) {
+        const fusionTarget: DeviceInstance | undefined = this.getFusionInstance();
+        if (fusionTarget && this.isInstanceFirmwareReady(fusionTarget)) {
+          setTimeout(() => {
+            if (!daemonClient.isRunning(fusionTarget.id)) {
+              this.startDeviceInstance(fusionTarget, 'full');
+            }
+          }, 320);
+        }
       } else if (this.globalSettings.autoBootDefault) {
         setTimeout(() => {
-          const cur: RuntimeStatus = native.getStatus();
-          if (!cur.running) {
+          if (!daemonClient.isRunning(primary.id)) {
             this.startDeviceInstance(primary, 'full');
           }
         }, 320);
@@ -537,15 +634,6 @@ struct Index {
 
   private pollRuntime(): void {
     try {
-      const reqUi: string | undefined = AppStorage.get<string>('requestedUiMode');
-      if (reqUi === 'emulator') {
-        AppStorage.setOrCreate<string>('requestedUiMode', '');
-        const act: DeviceInstance | undefined = this.getInstanceById(this.activeInstanceId) ?? this.instances[0];
-        if (act) this.openEmulatorWindow(act);
-      } else if (reqUi === 'multiwindow') {
-        AppStorage.setOrCreate<string>('requestedUiMode', '');
-      }
-
       const seq: number = AppStorage.get<number>('launchSeq') ?? 0;
       if (seq > this.lastLaunchSeq) {
         this.lastLaunchSeq = seq;
@@ -557,6 +645,16 @@ struct Index {
           (reqInstId && reqInstId.length > 0 ? this.getInstanceById(reqInstId) : undefined) ??
           this.getInstanceById(this.activeInstanceId) ?? this.instances[0];
         if (target) {
+          const reqUi2: string | undefined = AppStorage.get<string>('requestedUiMode');
+          if (reqUi2 === 'emulator' || reqUi2 === 'multiwindow') {
+            target.runMode = reqUi2;
+            AppStorage.setOrCreate<string>('requestedUiMode', '');
+          }
+          const reqHost2: string | undefined = AppStorage.get<string>('requestedDisplayHost');
+          if (reqHost2 === 'embedded' || reqHost2 === 'standalone') {
+            target.displayHost = reqHost2;
+            AppStorage.setOrCreate<string>('requestedDisplayHost', '');
+          }
           const reqGpu: string | undefined = AppStorage.get<string>('gpuMode');
           if (reqGpu === 'swiftshader' || reqGpu === 'gles' || reqGpu === 'vulkan') {
             target.gpuMode = reqGpu;
@@ -613,11 +711,24 @@ struct Index {
         }
       }
 
-      const entryFg: boolean = AppStorage.get<boolean>('entryForeground') ?? true;
-      if (supportsConcurrentRunning()) {
-        this.refreshRunningInstances();
+      const reqUi: string | undefined = AppStorage.get<string>('requestedUiMode');
+      if (reqUi === 'emulator') {
+        AppStorage.setOrCreate<string>('requestedUiMode', '');
+        const act: DeviceInstance | undefined = this.getInstanceById(this.activeInstanceId) ?? this.instances[0];
+        if (act) this.openEmulatorWindow(act);
+      } else if (reqUi === 'multiwindow') {
+        AppStorage.setOrCreate<string>('requestedUiMode', '');
       }
-      const st: RuntimeStatus = native.getStatus(entryFg);
+
+      const entryFg: boolean = AppStorage.get<boolean>('entryForeground') ?? true;
+      this.refreshRunningInstances();
+
+      // Track primary/fusion daemon status for top telemetry bar, Apps page, and Notification Bridge
+      const fusionId: string = this.globalSettings.fusionDeviceId;
+      const focusId: string = (fusionId && fusionId.length > 0 && daemonClient.isRunning(fusionId))
+        ? fusionId
+        : (this.daemonStatuses.length > 0 ? this.daemonStatuses[0].instanceId : (fusionId.length > 0 ? fusionId : this.activeInstanceId));
+      const st: DaemonRuntimeStatus = daemonClient.getStatus(focusId, entryFg);
       const runningChanged: boolean = st.running !== this.running;
       if (runningChanged) {
         this.runAnimated(Motion.SPRING_SMOOTH, Motion.DUR_SHORT, () => {
@@ -631,31 +742,37 @@ struct Index {
         this.wmAgentReady = st.wmAgentReady;
       }
       this.fps = st.fps;
-      if (st.running && st.activeInstanceId && st.activeInstanceId.length > 0) {
-        this.activeInstanceId = st.activeInstanceId;
+      if (st.running && st.instanceId.length > 0) {
+        this.activeInstanceId = st.instanceId;
       }
-      if (st.running && (st.refreshRate === 60 || st.refreshRate === 90 || st.refreshRate === 120)) {
+      if (st.running && (st.refreshRate === 30 || st.refreshRate === 45 || st.refreshRate === 60 ||
+           st.refreshRate === 90 || st.refreshRate === 120)) {
         this.refreshRate = st.refreshRate;
         AppStorage.setOrCreate<number>('refreshRate', this.refreshRate);
       }
-      this.cpuPercent = st.cpuPercent;
-      this.memMb = st.memMb;
-      this.hostMemMb = st.hostMemMb ?? 0;
-      this.gfxMemMb = st.gfxMemMb ?? 0;
-      this.memLimitMb = st.memLimitMb;
+      this.cpuPercent = st.systemCpu;
+      this.memMb = st.containerRssMb;
+      this.hostMemMb = st.hostRssMb;
+      this.gfxMemMb = st.graphicsMemMb;
       this.activeProcs = st.activeProcs;
       this.gpuRenderer = st.gpuRenderer;
-      this.statusText = st.statusText;
+      this.statusText = st.running ? st.status : (this.daemonStatuses.length > 0 ? `${this.daemonStatuses.length} 台设备运行中` : '就绪');
 
-      if (this.wmAgentReady && !this.appsFetchedOnce) {
+      if (fusionId.length > 0 && daemonClient.isRunning(fusionId)) {
+        const fSt: DaemonRuntimeStatus = (focusId === fusionId) ? st : daemonClient.getStatus(fusionId, false);
+        if (fSt.wmAgentReady && !this.appsFetchedOnce) {
+          this.appsFetchedOnce = true;
+          this.refreshApps(true);
+        }
+        if (fSt.wmAgentReady) {
+          this.drainFusionWmEvents(fusionId);
+        }
+      } else if (st.wmAgentReady && !this.appsFetchedOnce) {
         this.appsFetchedOnce = true;
         this.refreshApps(true);
       }
-      if (!this.running) {
+      if (this.daemonStatuses.length === 0) {
         this.appsFetchedOnce = false;
-      }
-      if (this.wmAgentReady) {
-        this.drainWmEvents();
       }
     } catch (_e) {
     }
@@ -675,23 +792,39 @@ struct Index {
     }
   }
 
+  private resolveAppsDaemonId(): string {
+    const fid: string = this.globalSettings.fusionDeviceId;
+    if (fid && fid.length > 0 && daemonClient.isRunning(fid)) {
+      return fid;
+    }
+    if (daemonClient.isRunning(this.activeInstanceId)) {
+      return this.activeInstanceId;
+    }
+    if (this.daemonStatuses.length > 0) {
+      return this.daemonStatuses[0].instanceId;
+    }
+    return fid && fid.length > 0 ? fid : 'inst_0';
+  }
+
   private async refreshApps(forceExtractIcons: boolean): Promise<void> {
-    if (!this.wmAgentReady || this.loadingApps) return;
+    const targetId: string = this.resolveAppsDaemonId();
+    const dSt: DaemonRuntimeStatus = daemonClient.getStatus(targetId, false);
+    if (!dSt.wmAgentReady || this.loadingApps) return;
     this.loadingApps = true;
     try {
       const filesDir: string = this.getSandboxFilesDir();
-      const activeInst: DeviceInstance | undefined =
-        this.getInstanceById(this.activeInstanceId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
-      const runtimeIcons: string = native.getIconsDir();
+      const targetInst: DeviceInstance | undefined =
+        this.getInstanceById(targetId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
+      const runtimeIcons: string = native.daemonGetIconsDir(targetId);
       this.iconsDir = runtimeIcons.length > 0
         ? runtimeIcons
-        : getCachedIconsDir(filesDir, activeInst ? activeInst.dataSubdir : 'userdata14');
-      const raw: string = await native.wmRpcAsync(forceExtractIcons ? 'LIST_APPS 1' : 'LIST_APPS 0');
+        : getCachedIconsDir(filesDir, targetInst ? targetInst.dataSubdir : 'userdata14');
+      const raw: string = await native.daemonWmRpcAsync(targetId, forceExtractIcons ? 'LIST_APPS 1' : 'LIST_APPS 0');
       const rep: ListAppsReply = JSON.parse(raw) as ListAppsReply;
       if (rep.ok && rep.apps) {
         this.appList = rep.apps;
         AppStorage.setOrCreate<AndroidAppItem[]>('androidApps', rep.apps);
-        saveCachedAppList(filesDir, activeInst ? activeInst.dataSubdir : 'userdata14', rep.apps);
+        saveCachedAppList(filesDir, targetInst ? targetInst.dataSubdir : 'userdata14', rep.apps);
       }
     } catch (err) {
       hilog.warn(0x0000, TAG, 'refreshApps error: %{public}s', String(err));
@@ -702,12 +835,13 @@ struct Index {
 
   private async pickAndInstallOfflineApk(): Promise<void> {
     if (this.installingApk) return;
-    if (!this.running) {
+    const targetId: string = this.resolveAppsDaemonId();
+    if (!daemonClient.isRunning(targetId)) {
       this.showToast('请先启动目标 Android 设备，再安装本地 APK');
       return;
     }
     const activeInst: DeviceInstance | undefined =
-      this.getInstanceById(this.activeInstanceId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
+      this.getInstanceById(targetId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
     const filesDir: string = this.getSandboxFilesDir();
     const subdir: string = activeInst ? activeInst.dataSubdir : 'userdata14';
 
@@ -751,12 +885,10 @@ struct Index {
         fileIo.closeSync(inFile);
       }
 
-      const res: string = await native.installLocalApkAsync(guestStagePath);
+      const res: string = await native.daemonInstallApkAsync(targetId, guestStagePath);
       if (res === 'OK') {
         this.showToast('离线 APK 安装成功，正在刷新应用列表...');
-        if (this.wmAgentReady) {
-          await this.refreshApps(true);
-        }
+        await this.refreshApps(true);
       } else {
         this.showToast(`安装失败：${res}`);
       }
@@ -775,46 +907,75 @@ struct Index {
     }
   }
 
+  private drainFusionWmEvents(fusionId: string): void {
+    try {
+      const raw: string = native.daemonPollWmEvents(fusionId);
+      if (!raw || raw.length <= 2) return;
+      const arr: Record<string, Object>[] = JSON.parse(raw) as Record<string, Object>[];
+      if (!Array.isArray(arr)) return;
+      for (let i: number = 0; i < arr.length; i++) {
+        const ev: Record<string, Object> = arr[i];
+        const kind: string = String(ev['event'] ?? '');
+        if (kind === 'NOTIFICATION_POSTED') {
+          notificationBridge.onAndroidNotificationPosted(
+            fusionId,
+            String(ev['key'] ?? ''),
+            String(ev['pkg'] ?? ''),
+            String(ev['appName'] ?? ''),
+            String(ev['title'] ?? ''),
+            String(ev['text'] ?? '')
+          );
+        } else if (kind === 'NOTIFICATION_REMOVED') {
+          notificationBridge.onAndroidNotificationRemoved(String(ev['key'] ?? ''));
+        } else if (kind === 'CROSS_APP_LAUNCH') {
+          const pkg: string = String(ev['pkg'] ?? '');
+          const comp: string = String(ev['comp'] ?? '');
+          const label: string = String(ev['label'] ?? pkg);
+          const tid: number = Number(ev['taskId'] ?? -1);
+          if (pkg.length > 0) {
+            this.openAndroidAppWindow(pkg, comp, label, tid);
+          }
+        }
+      }
+    } catch (_e) {
+    }
+  }
+
   private drainWmEvents(): void {
     pollSharedWmEvents();
   }
 
   private async openAndroidAppWindow(pkg: string, comp: string, label: string, moveTaskId: number): Promise<void> {
     try {
-      // Fusion Mode ('融合模式'): clicking any cached app auto-boots the bound Fusion device silently.
+      // Fusion Mode ('融合模式'): clicking any cached app auto-boots the bound Fusion daemon silently.
       const fusionId: string = this.globalSettings.fusionDeviceId;
       const fusionTarget: DeviceInstance | undefined =
         (fusionId.length > 0 ? this.getInstanceById(fusionId) : undefined) ??
         this.getInstanceById(this.activeInstanceId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
-      if (!this.running && fusionTarget) {
+      if (fusionTarget && !daemonClient.isRunning(fusionTarget.id)) {
+        if (!this.isInstanceFirmwareReady(fusionTarget)) {
+          this.openFirmwareSheet(fusionTarget.baseImageId, fusionTarget.name);
+          return;
+        }
         if (!this.checkBudgetBeforeStart(fusionTarget)) {
           return;
         }
         this.activeInstanceId = fusionTarget.id;
         AppStorage.setOrCreate<number>('refreshRate', fusionTarget.refreshRate);
-        native.setInstanceConfig(
-          fusionTarget.id, fusionTarget.dataSubdir, fusionTarget.dpi, fusionTarget.enableAudio,
-          fusionTarget.enableRoot, fusionTarget.deviceBrand, fusionTarget.deviceModel, fusionTarget.adbPort,
-          fusionTarget.enableGms, fusionTarget.gmsMode, fusionTarget.baseImageId, fusionTarget.useSharedApps
-        );
-        native.setResourceConfig(
-          fusionTarget.profile, '', fusionTarget.memLimitMb, fusionTarget.diskLimitGb, fusionTarget.cpuCores
-        );
-        native.setGpuMode(fusionTarget.gpuMode);
-        native.setSyscallMode(fusionTarget.syscallMode || 'adaptive');
-        native.setArm32TranslatorMode(fusionTarget.arm32TranslatorMode || 'auto');
-        native.setRefreshRate(fusionTarget.refreshRate);
-        this.statusText = native.startContainer(
+        instanceManager.markLastRun(this.getSandboxFilesDir(), fusionTarget.id);
+        if (this.globalSettings.bridgeNotifications !== false) {
+          const ctxPerm: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+          notificationBridge.ensurePermission(ctxPerm);
+        }
+        this.statusText = `正在后台启动融合模式「${fusionTarget.name}」...`;
+        await daemonClient.startForInstance(
+          fusionTarget,
           this.getSandboxTempDir(),
           this.svboxPath,
           this.androidDir,
-          'full',
-          fusionTarget.width,
-          fusionTarget.height
+          'full'
         );
-        native.setDisplayVisible(0, false);
-        this.running = true;
-        instanceManager.markLastRun(this.getSandboxFilesDir(), fusionTarget.id);
+        this.refreshRunningInstances();
       }
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
@@ -837,6 +998,7 @@ struct Index {
 
   private async openEmulatorWindow(inst: DeviceInstance): Promise<void> {
     try {
+      daemonClient.addToStandalone(inst.id);
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const want: Want = {
         bundleName: 'org.svbox.android',
@@ -855,20 +1017,61 @@ struct Index {
   }
 
   private openDeviceViewport(inst: DeviceInstance): void {
-    if (this.findEmbedSlot(inst.id) !== undefined) {
-      this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
-        this.activeWorkbenchTab = inst.id;
-      });
+    if (inst.runMode === 'multiwindow') {
+      this.switchNavAnimated('apps');
       return;
     }
-    if (isFoldableExpanded() && this.running && this.activeInstanceId === inst.id) {
-      native.setDisplayVisible(0, true);
-      this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
-        this.activeWorkbenchTab = inst.id;
-      });
+    if (daemonClient.isInWall(inst.id) || inst.displayHost === 'embedded') {
+      daemonClient.addToWall(inst.id);
+      this.switchNavAnimated('wall');
       return;
     }
     this.openEmulatorWindow(inst);
+  }
+
+  private startIntoMultiOpenWall(inst: DeviceInstance): void {
+    if (!this.isInstanceRunning(inst) && !this.isInstanceFirmwareReady(inst)) {
+      this.openFirmwareSheet(inst.baseImageId, inst.name);
+      return;
+    }
+    if (!daemonClient.isRunning(inst.id)) {
+      if (!this.checkBudgetBeforeStart(inst)) return;
+      const wallPreset: ResolutionPresetItem = findPresetByKey(this.globalSettings.wallResolutionKey || '960x540');
+      this.activeInstanceId = inst.id;
+      instanceManager.markLastRun(this.getSandboxFilesDir(), inst.id);
+      daemonClient.addToWall(inst.id);
+      this.switchNavAnimated('wall');
+      this.showToast(`正在多开墙启动「${inst.name}」(${wallPreset.w}×${wallPreset.h})`);
+      daemonClient.startForInstance(
+        inst,
+        this.getSandboxTempDir(),
+        this.svboxPath,
+        this.androidDir,
+        'full',
+        wallPreset.w,
+        wallPreset.h
+      ).then(() => {
+        this.refreshRunningInstances();
+      }).catch((e: Error) => {
+        this.showToast(`启动失败：${String(e)}`);
+      });
+    } else {
+      daemonClient.addToWall(inst.id);
+      this.switchNavAnimated('wall');
+      this.showToast(`已将「${inst.name}」载入多开墙`);
+    }
+  }
+
+  private batchStartMultiOpenWall(): void {
+    const cands: DeviceInstance[] = this.instances.filter((x: DeviceInstance) => x.runMode !== 'multiwindow');
+    if (cands.length === 0) return;
+    const intervalMs: number = Math.max(1, this.globalSettings.batchStartIntervalSec) * 1000;
+    for (let i: number = 0; i < cands.length; i++) {
+      const target: DeviceInstance = cands[i];
+      setTimeout(() => {
+        this.startIntoMultiOpenWall(target);
+      }, i * intervalMs);
+    }
   }
 
   private isInstanceFirmwareReady(inst: DeviceInstance): boolean {
@@ -889,48 +1092,22 @@ struct Index {
       return;
     }
 
-    // 1. If already running, simply focus / bring to front
-    if (this.findEmbedSlot(inst.id) !== undefined) {
-      this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
-        this.activeWorkbenchTab = inst.id;
-      });
-      return;
-    }
-    if (this.findRunningInstance(inst.id) !== undefined) {
+    // 1. If already running, route cleanly to Apps (Fusion) / Multi-Open Wall / Standalone Window
+    if (daemonClient.isRunning(inst.id)) {
       this.activeInstanceId = inst.id;
-      this.openEmulatorWindow(inst);
-      this.showToast(`已唤起「${inst.name}」窗口`);
-      return;
-    }
-    if (this.running && this.activeInstanceId === inst.id) {
       if (inst.runMode === 'multiwindow') {
         this.switchNavAnimated('apps');
+        this.showToast(`融合模式「${inst.name}」已在后台运行`);
       } else {
         this.openDeviceViewport(inst);
       }
       return;
     }
 
-    // 2. Concurrent multi-open platforms: HarmonyOS PC (2in1) & Tablet
-    // Always launch via isolated UIAbility (EmulatorWindowAbility, org.svbox.android:emu_<id>)
-    // because EmbeddedUIExtensionAbility has a strict ~24 pids.max cgroup cap on HarmonyOS Tablet.
-    // On Tablet fullscreen, EmulatorWindowPage renders a seamless top switcher bar back to Manager & peer devices.
-    if (supportsConcurrentRunning()) {
-      if (!this.checkBudgetBeforeStart(inst)) {
-        return;
-      }
-      this.activeInstanceId = inst.id;
-      instanceManager.markLastRun(this.getSandboxFilesDir(), inst.id);
-      this.openEmulatorWindow(inst);
-      this.showToast(isSystemFreeformWindow()
-        ? `正在独立窗口中启动「${inst.name}」`
-        : `正在启动「${inst.name}」`);
-      return;
-    }
-
-    // 3. Single-container mobile platforms: Phone & Foldable
-    if (this.running && this.activeInstanceId !== inst.id) {
-      const runningInst: DeviceInstance | undefined = this.getInstanceById(this.activeInstanceId);
+    // 2. Single-container mobile platforms (Phone / Foldable) require stopping existing container first
+    if (!supportsConcurrentRunning() && this.daemonStatuses.length > 0) {
+      const runningId: string = this.daemonStatuses[0].instanceId;
+      const runningInst: DeviceInstance | undefined = this.getInstanceById(runningId);
       const curName: string = runningInst ? runningInst.name : '当前设备';
       this.getUIContext().showAlertDialog({
         title: '切换运行设备',
@@ -939,121 +1116,108 @@ struct Index {
         secondaryButton: {
           value: '切换并启动',
           action: () => {
-            this.running = false;
-            this.activeWorkbenchTab = 'manager';
-            this.workbenchFullscreen = false;
             this.appsFetchedOnce = false;
-            this.appList = [];
-            AppStorage.setOrCreate<AndroidAppItem[]>('androidApps', []);
             this.statusText = '正在停止当前设备...';
-            native.stopContainerAsync().then(() => {
-              this.doStartDeviceInstance(inst, bootMode);
+            daemonClient.stopInstance(runningId).then(() => {
+              this.refreshRunningInstances();
+              this.launchDecoupledDaemon(inst, bootMode);
             }).catch(() => {
-              this.doStartDeviceInstance(inst, bootMode);
+              this.launchDecoupledDaemon(inst, bootMode);
             });
           }
         }
       });
       return;
     }
+
     if (!this.checkBudgetBeforeStart(inst)) {
       return;
     }
-    this.doStartDeviceInstance(inst, bootMode);
+    this.launchDecoupledDaemon(inst, bootMode);
   }
 
-  private doStartDeviceInstance(inst: DeviceInstance, bootMode: string): void {
+  private launchDecoupledDaemon(inst: DeviceInstance, bootMode: string): void {
     this.activeInstanceId = inst.id;
     AppStorage.setOrCreate<number>('refreshRate', inst.refreshRate);
-    try {
-      native.setInstanceConfig(
-        inst.id,
-        inst.dataSubdir,
-        inst.dpi,
-        inst.enableAudio,
-        inst.enableRoot,
-        inst.deviceBrand,
-        inst.deviceModel,
-        inst.adbPort,
-        inst.enableGms,
-        inst.gmsMode,
-        inst.baseImageId,
-        inst.useSharedApps
-      );
-      native.setResourceConfig(inst.profile, '', inst.memLimitMb, inst.diskLimitGb, inst.cpuCores);
-      native.setGpuMode(inst.gpuMode);
-      native.setSyscallMode(inst.syscallMode || 'adaptive');
-      native.setArm32TranslatorMode(inst.arm32TranslatorMode || 'auto');
-      native.setRefreshRate(inst.refreshRate);
-      this.statusText = native.startContainer(
+    instanceManager.markLastRun(this.getSandboxFilesDir(), inst.id);
+
+    // A. Fusion Mode ('融合模式'): headless background boot, NEVER opens desktop, switches straight to Apps list!
+    if (inst.runMode === 'multiwindow') {
+      if (this.globalSettings.bridgeNotifications !== false) {
+        const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        notificationBridge.ensurePermission(ctx);
+      }
+      this.switchNavAnimated('apps');
+      this.statusText = `正在后台启动融合模式「${inst.name}」...`;
+      this.showToast(`正在后台启动融合模式「${inst.name}」，已切换至应用列表`);
+      daemonClient.startForInstance(
+        inst,
         this.getSandboxTempDir(),
         this.svboxPath,
         this.androidDir,
-        bootMode,
-        inst.width,
-        inst.height
-      );
-      hilog.info(0x0000, TAG, 'startContainer(%{public}s, %{public}s) -> %{public}s',
-        inst.id, inst.dataSubdir, this.statusText);
-      instanceManager.markLastRun(this.getSandboxFilesDir(), inst.id);
-      if (inst.runMode === 'emulator') {
-        native.setDisplayVisible(0, true);
-        if (isFoldableExpanded()) {
-          // Foldable expanded: render directly in Integrated Workbench
-          this.runAnimated(Motion.SPRING_SMOOTH, Motion.DUR_SHORT, () => {
-            this.activeWorkbenchTab = inst.id;
-          });
-        } else {
-          this.openEmulatorWindow(inst);
-        }
-      } else {
-        native.setDisplayVisible(0, false);
-        this.showToast(`已启动「${inst.name}」（融合模式）`);
-      }
-    } catch (e) {
-      hilog.error(0x0000, TAG, 'doStartDeviceInstance error: %{public}s', String(e));
-      this.showToast(`启动失败：${String(e)}`);
+        bootMode
+      ).then(() => {
+        this.refreshRunningInstances();
+      }).catch((e: Error) => {
+        this.showToast(`启动融合模式失败：${String(e)}`);
+      });
+      return;
     }
+
+    // B. Traditional Mode ('传统模式') — Embedded in Manager Multi-Open Wall (uniform resolution & ratio!)
+    if (inst.displayHost === 'embedded' && supportsConcurrentRunning()) {
+      this.startIntoMultiOpenWall(inst);
+      return;
+    }
+
+    // C. Traditional Mode ('传统模式') — Standalone Window (decoupled Viewer)
+    this.showToast(isSystemFreeformWindow()
+      ? `正在独立窗口中启动「${inst.name}」`
+      : `正在启动「${inst.name}」`);
+    daemonClient.startForInstance(
+      inst,
+      this.getSandboxTempDir(),
+      this.svboxPath,
+      this.androidDir,
+      bootMode
+    ).then(() => {
+      this.refreshRunningInstances();
+    }).catch((e: Error) => {
+      this.showToast(`启动失败：${String(e)}`);
+    });
+    this.openEmulatorWindow(inst);
   }
 
   private async stopInstanceById(inst: DeviceInstance): Promise<void> {
-    const hasEmbed: boolean = this.findEmbedSlot(inst.id) !== undefined;
-    if (hasEmbed) {
-      this.closeEmbeddedWorkbenchSlot(inst.id);
-    }
-    if (this.findRunningInstance(inst.id) !== undefined) {
-      this.showToast(`正在停止「${inst.name}」...`);
-      try {
-        await native.sendInstanceCtrlAsync(this.getSandboxTempDir(), inst.id, 'STOP', 15000);
-        setTimeout(() => { this.refreshRunningInstances(); }, 600);
-      } catch (e) {
-        this.showToast(`停止「${inst.name}」失败：${String(e)}`);
-      }
+    if (!daemonClient.isRunning(inst.id)) {
       return;
     }
-    if (this.running && this.activeInstanceId === inst.id) {
-      await this.stopActiveInstance();
+    this.showToast(`正在停止「${inst.name}」...`);
+    try {
+      await daemonClient.stopInstance(inst.id);
+      if (inst.id === this.globalSettings.fusionDeviceId) {
+        this.appsFetchedOnce = false;
+        notificationBridge.clearAll();
+      }
+      this.refreshRunningInstances();
+      this.showToast(`已停止「${inst.name}」`);
+    } catch (e) {
+      this.showToast(`停止「${inst.name}」失败：${String(e)}`);
     }
   }
 
   private async stopAllRunningInstances(): Promise<void> {
-    const tempDir: string = this.getSandboxTempDir();
-    if (this.embedSlots.length > 0) {
-      this.embedSlots = [];
-      this.activeWorkbenchTab = 'manager';
-      this.workbenchFullscreen = false;
-    }
-    const targets: RunningInstanceBrief[] = this.runningInstances.slice();
-    if (targets.length > 0) {
-      this.showToast(`正在停止全部 ${targets.length} 台运行中的设备...`);
-      for (let i: number = 0; i < targets.length; i++) {
-        native.sendInstanceCtrlAsync(tempDir, targets[i].instanceId, 'STOP', 15000).catch(() => {});
+    const list: DaemonRuntimeStatus[] = daemonClient.listRunning();
+    for (let i: number = 0; i < list.length; i++) {
+      try {
+        await daemonClient.stopInstance(list[i].instanceId);
+      } catch (_e) {
       }
-      setTimeout(() => { this.refreshRunningInstances(); }, 800);
     }
-    if (this.running) {
-      await this.stopActiveInstance();
-    }
+    this.appsFetchedOnce = false;
+    notificationBridge.clearAll();
+    this.refreshRunningInstances();
+    this.showToast('已停止全部运行中的设备');
   }
 
   private batchStartSelected(): void {
@@ -1648,6 +1812,7 @@ struct Index {
       onSave: (next: GlobalSettings) => {
         this.showGlobalSettingsSheet = false;
         this.globalSettings = next;
+        notificationBridge.setEnabled(next.bridgeNotifications !== false);
         instanceManager.saveGlobalSettings(this.getSandboxFilesDir(), next);
         this.reloadInstances(true);
         this.showToast('全局设置已保存');
@@ -1812,14 +1977,42 @@ struct Index {
     Menu() {
       MenuItem({ content: '设备设置' })
         .onClick(() => { this.openDeviceSettingsSheet(inst); })
-      MenuItem({ content: '打开设备画面' })
-        .onClick(() => {
-          if (!this.isInstanceRunning(inst)) {
-            this.startDeviceInstance(inst, 'full');
-          } else {
-            this.openDeviceViewport(inst);
-          }
-        })
+      if (inst.runMode === 'multiwindow') {
+        MenuItem({ content: '打开应用列表' })
+          .onClick(() => {
+            if (!this.isInstanceRunning(inst)) {
+              this.startDeviceInstance(inst, 'full');
+            } else {
+              this.switchNavAnimated('apps');
+            }
+          })
+        MenuItem({ content: '打开设备桌面（独立窗口）' })
+          .onClick(() => {
+            if (!this.isInstanceRunning(inst)) {
+              this.startDeviceInstance(inst, 'full');
+            }
+            this.openEmulatorWindow(inst);
+          })
+      } else {
+        if (supportsConcurrentRunning()) {
+          MenuItem({ content: '加入多开墙（嵌入管理器）' })
+            .onClick(() => { this.startIntoMultiOpenWall(inst); })
+        }
+        MenuItem({ content: '在独立窗口打开' })
+          .onClick(() => {
+            if (!this.isInstanceRunning(inst)) {
+              if (!this.isInstanceFirmwareReady(inst)) {
+                this.openFirmwareSheet(inst.baseImageId, inst.name);
+                return;
+              }
+              if (!this.checkBudgetBeforeStart(inst)) return;
+              daemonClient.startForInstance(inst, this.getSandboxTempDir(), this.svboxPath, this.androidDir, 'full')
+                .then(() => { this.refreshRunningInstances(); })
+                .catch(() => {});
+            }
+            this.openEmulatorWindow(inst);
+          })
+      }
       MenuItem({ content: '磁盘清理' })
         .enabled(!this.isInstanceRunning(inst))
         .onClick(() => { this.cleanDeviceDisk(inst); })
@@ -3674,11 +3867,19 @@ struct Index {
                 .height(NAV_RAIL_ITEM_H)
                 .borderRadius(Radius.MD)
                 .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
-                .translate({ y: this.activeNav === 'devices' ? 0 : (NAV_RAIL_ITEM_H + NAV_RAIL_ITEM_GAP) })
+                .translate({
+                  y: (this.activeNav === 'devices'
+                    ? 0
+                    : (this.activeNav === 'wall' ? 1 : (supportsConcurrentRunning() ? 2 : 1))) *
+                    (NAV_RAIL_ITEM_H + NAV_RAIL_ITEM_GAP)
+                })
                 .animation({ duration: Motion.DUR_SHORT, curve: Motion.SPRING_SNAPPY })
 
               Column({ space: NAV_RAIL_ITEM_GAP }) {
                 this.navRailItem('devices', '设备', $r('sys.symbol.display'), 0)
+                if (supportsConcurrentRunning()) {
+                  this.navRailItem('wall', '多开墙', $r('sys.symbol.rectangle_on_rectangle'), this.wallInstanceIds.length)
+                }
                 this.navRailItem('apps', '应用', $r('sys.symbol.square_grid_2x2'), this.appList.length)
               }
               .width('100%')
@@ -3723,6 +3924,51 @@ struct Index {
             if (this.activeNav === 'devices') {
               Column() {
                 this.devicesWorkspace()
+              }
+              .width('100%')
+              .height('100%')
+              .transition(Motion.pageSwitchTransition())
+            } else if (this.activeNav === 'wall') {
+              Column() {
+                MultiOpenWallView({
+                  instances: this.instances,
+                  wallInstanceIds: this.wallInstanceIds,
+                  runningStatuses: this.daemonStatuses,
+                  wallResolutionKey: this.globalSettings.wallResolutionKey,
+                  wallColumns: this.globalSettings.wallColumns,
+                  compactLayout: this.bp === 'sm',
+                  onStartIntoWall: (inst: DeviceInstance) => {
+                    this.startIntoMultiOpenWall(inst);
+                  },
+                  onBatchStartWall: () => {
+                    this.batchStartMultiOpenWall();
+                  },
+                  onPopOutStandalone: (inst: DeviceInstance) => {
+                    daemonClient.removeFromWall(inst.id);
+                    this.openEmulatorWindow(inst);
+                  },
+                  onHideToBackground: (inst: DeviceInstance) => {
+                    daemonClient.removeFromWall(inst.id);
+                    native.daemonSetDisplayVisible(inst.id, 0, false);
+                    this.showToast(`「${inst.name}」已转入后台继续运行`);
+                  },
+                  onStopInstance: (inst: DeviceInstance) => {
+                    this.stopInstanceById(inst);
+                  },
+                  onChangeWallRes: (rk: string) => {
+                    const next: GlobalSettings = instanceManager.getGlobalSettings(this.getSandboxFilesDir());
+                    next.wallResolutionKey = rk;
+                    instanceManager.saveGlobalSettings(this.getSandboxFilesDir(), next);
+                    this.globalSettings = next;
+                    this.showToast(`多开墙统一分辨率已设为 ${rk}`);
+                  },
+                  onChangeWallCols: (cols: number) => {
+                    const next: GlobalSettings = instanceManager.getGlobalSettings(this.getSandboxFilesDir());
+                    next.wallColumns = cols;
+                    instanceManager.saveGlobalSettings(this.getSandboxFilesDir(), next);
+                    this.globalSettings = next;
+                  },
+                })
               }
               .width('100%')
               .height('100%')
