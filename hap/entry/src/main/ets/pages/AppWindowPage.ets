@@ -275,8 +275,9 @@ struct AppWindowPage {
     let physH: number = this.winPxH > 200 ? this.winPxH : 1280;
     try {
       const uiCtx = this.getUIContext();
-      if (this.stageVpH > 100) {
-        physH = Math.round(uiCtx.vp2px(this.stageVpH));
+      const surfVpH: number = this.winMode === 'adaptive' ? this.stageVpH : this.computeFitHeight();
+      if (surfVpH > 100) {
+        physH = Math.round(uiCtx.vp2px(surfVpH));
       }
       if (isPcDevice()) {
         rawTopPx = Math.round(uiCtx.vp2px(38));
@@ -449,17 +450,9 @@ struct AppWindowPage {
     }
   }
 
-  private measureCompatChromePx(): number | undefined {
-    if (this.winPxH <= 0 || this.stageVpH <= 100) return undefined;
-    try {
-      const stagePxH: number = Math.round(this.getUIContext().vp2px(this.stageVpH));
-      const diff: number = this.winPxH - stagePxH;
-      if (diff > 20 && diff < 260) {
-        return diff;
-      }
-    } catch (_e) {
-    }
-    return undefined;
+  private measureCompatChromePx(): number {
+    // True edge-to-edge layout: XComponent fills 100% of the window with 0px chrome above it.
+    return 0;
   }
 
   private applyWindowAspectPolicy(needUpdateRect: boolean): void {
@@ -477,9 +470,9 @@ struct AppWindowPage {
         win,
         this.dispW,
         this.dispH,
-        38,
-        this.measureCompatChromePx(),
-        needUpdateRect ? (this.dispW > this.dispH ? 1480 : 760) : undefined
+        0,
+        0,
+        needUpdateRect ? (this.dispW > this.dispH ? 1280 : 720) : undefined
       ).then((res: WindowSnapResult) => {
         if (res.width > 0 && res.height > 0) {
           this.compatLastSnapW = res.width;
@@ -520,15 +513,15 @@ struct AppWindowPage {
     this.lastAppliedH = preset.h;
     this.pendingResizeW = 0;
     this.pendingResizeH = 0;
-    if (win) {
+    if (win && isPcDevice()) {
       this.compatIgnoreSnapUntilMs = Date.now() + 320;
       const res: WindowSnapResult = await snapWindowToStageAspect(
         win,
         preset.w,
         preset.h,
-        38,
-        this.measureCompatChromePx(),
-        isLand ? 1480 : 760
+        0,
+        0,
+        isLand ? 1280 : 720
       );
       if (res.width > 0 && res.height > 0) {
         this.compatLastSnapW = res.width;
@@ -540,6 +533,7 @@ struct AppWindowPage {
       const dpi: number = computeDpiForSize(preset.w, preset.h);
       try {
         await native.daemonWmRpcAsync(this.instanceId, `RESIZE_DISPLAY ${this.displaySlot} ${preset.w} ${preset.h} ${dpi}`);
+        this.syncHostInsetsToAndroid(true);
       } catch (_e) {
       }
     }
@@ -732,11 +726,12 @@ struct AppWindowPage {
       this.scheduleAdaptiveResize();
     } else {
       this.scheduleCompatAspectSnap();
+      this.syncHostInsetsToAndroid(false);
     }
   }
 
   private scheduleCompatAspectSnap(): void {
-    if (this.winMode === 'adaptive' || this.winPxW <= 100 || this.winPxH <= 100) return;
+    if (!isPcDevice() || this.winMode === 'adaptive' || this.winPxW <= 100 || this.winPxH <= 100) return;
     if (Date.now() < this.compatIgnoreSnapUntilMs) return;
     if (Math.abs(this.winPxW - this.compatLastSnapW) <= 1 && Math.abs(this.winPxH - this.compatLastSnapH) <= 1) {
       return;
@@ -751,7 +746,7 @@ struct AppWindowPage {
   }
 
   private async runCompatAspectSnap(): Promise<void> {
-    if (this.compatSnapInFlight || this.winMode === 'adaptive') return;
+    if (!isPcDevice() || this.compatSnapInFlight || this.winMode === 'adaptive') return;
     const win: window.Window | undefined = getSlotWindow(this.displaySlot);
     if (!win) return;
     this.compatSnapInFlight = true;
@@ -760,8 +755,8 @@ struct AppWindowPage {
         win,
         this.dispW,
         this.dispH,
-        38,
-        this.measureCompatChromePx()
+        0,
+        0
       );
       if (res.width > 0 && res.height > 0) {
         this.compatLastSnapW = res.width;
@@ -769,6 +764,7 @@ struct AppWindowPage {
         if (res.resized) {
           this.compatIgnoreSnapUntilMs = Date.now() + 260;
         }
+        this.syncHostInsetsToAndroid(false);
       }
     } catch (_e) {
     } finally {

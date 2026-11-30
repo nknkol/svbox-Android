@@ -180,17 +180,25 @@ export default class AppWindowAbility extends UIAbility {
       }
 
       if (isPcDevice()) {
-        try {
-          win.resize(pref.winW, pref.winH);
-        } catch (_e) {
-        }
         if (pref.mode === 'fixed_portrait' || pref.mode === 'fixed_landscape') {
-          const ratio: number = pref.mode === 'fixed_landscape' ? (1280.0 / 784.0) : (720.0 / 1344.0);
+          const ratio: number = pref.mode === 'fixed_landscape' ? (1280.0 / 720.0) : (720.0 / 1280.0);
+          const initW: number = pref.mode === 'fixed_landscape'
+            ? (pref.winW >= 640 ? pref.winW : 1280)
+            : (pref.winW >= 360 ? pref.winW : 720);
+          const initH: number = Math.round(initW / ratio);
+          try {
+            win.resize(initW, initH);
+          } catch (_e) {
+          }
           try {
             win.setContentAspectRatio(ratio, false, false).catch(() => {});
           } catch (_e) {
           }
         } else {
+          try {
+            win.resize(pref.winW, pref.winH);
+          } catch (_e) {
+          }
           try {
             win.resetAspectRatio().catch(() => {});
           } catch (_e) {

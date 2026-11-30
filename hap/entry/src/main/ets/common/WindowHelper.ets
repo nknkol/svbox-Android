@@ -155,7 +155,7 @@ export async function snapWindowToStageAspect(
     chromePx = Math.round(win.getUIContext().vp2px(barVp));
   } catch (_e) {
   }
-  if (measuredChromePx !== undefined && measuredChromePx > 0 && measuredChromePx < 300) {
+  if (measuredChromePx !== undefined && measuredChromePx >= 0 && measuredChromePx < 300) {
     chromePx = Math.round(measuredChromePx);
   }
 
