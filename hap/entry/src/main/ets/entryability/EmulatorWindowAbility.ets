@@ -235,6 +235,9 @@ export default class EmulatorWindowAbility extends UIAbility {
       this.initialPresetW = preset.w;
       this.initialPresetH = preset.h;
       const isDarkInit: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
+      if (!isPcDevice()) {
+        win.setWindowLayoutFullScreen(true).catch(() => {});
+      }
       applyImmersiveDecor(win, EMU_TOP_BAR_VP, isDarkInit);
 
       const props: window.WindowProperties = win.getWindowProperties();

@@ -69,6 +69,15 @@ std::string ResolveCpuset(const std::string& profile,
                           std::string* outSched,
                           int32_t instanceSlot = 0);
 
+// Wide fast-core cpuset (all big + medium cores) used transiently during cold
+// Android boot so 1c/2c Eco multi-open instances don't starve during zygote/
+// system_server/Launcher3 startup. Settled back to activeCpuset after boot.
+std::string ResolveBootCpuset();
+
+// Apply a target cpuset to descendant guest container processes only (never
+// restricting host UI/GPU/input threads). Returns count of updated threads.
+int SettleGuestCpuset(const std::string& cpuset);
+
 // Re-apply fast-cluster CPU affinity (excluding slow little cores) to host
 // interactive/GPU threads and same-UID container child threads when HarmonyOS
 // CgroupSched/APP_NAP transitions (/key-background -> /top-app) overwrite

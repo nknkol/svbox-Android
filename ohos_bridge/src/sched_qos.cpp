@@ -155,6 +155,50 @@ bool TryReadSysCapacity(int cpu, int& outCap) {
     return false;
 }
 
+std::vector<int32_t> QueryAllOnlineCpus() {
+    std::vector<int32_t> online;
+    const char* paths[] = {
+        "/sys/devices/system/cpu/online",
+        "/sys/devices/system/cpu/present",
+    };
+    for (const char* path : paths) {
+        std::ifstream f(path);
+        std::string spec;
+        if (f && std::getline(f, spec) && !spec.empty()) {
+            size_t i = 0;
+            while (i < spec.size()) {
+                while (i < spec.size() && (spec[i] == ',' || spec[i] == ' ' || spec[i] == '\r' || spec[i] == '\n')) ++i;
+                if (i >= spec.size()) break;
+                if (spec[i] < '0' || spec[i] > '9') break;
+                int a = 0;
+                while (i < spec.size() && spec[i] >= '0' && spec[i] <= '9') a = a * 10 + (spec[i++] - '0');
+                int b = a;
+                if (i < spec.size() && spec[i] == '-') {
+                    ++i;
+                    b = 0;
+                    while (i < spec.size() && spec[i] >= '0' && spec[i] <= '9') b = b * 10 + (spec[i++] - '0');
+                }
+                if (a > b) std::swap(a, b);
+                for (int c = a; c <= b && c < 64; ++c) {
+                    if (c >= 0 && std::find(online.begin(), online.end(), c) == online.end()) {
+                        online.push_back(c);
+                    }
+                }
+            }
+            if (!online.empty()) {
+                std::sort(online.begin(), online.end());
+                return online;
+            }
+        }
+    }
+    long n = sysconf(_SC_NPROCESSORS_CONF);
+    if (n <= 0) n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n <= 0) n = 4;
+    if (n > 64) n = 64;
+    for (int c = 0; c < n; ++c) online.push_back(c);
+    return online;
+}
+
 std::vector<int32_t> QueryAllowedCpus() {
     std::vector<int32_t> allowed;
     cpu_set_t orig;
@@ -165,10 +209,7 @@ std::vector<int32_t> QueryAllowedCpus() {
         }
     }
     if (allowed.empty()) {
-        long n = sysconf(_SC_NPROCESSORS_ONLN);
-        if (n <= 0) n = 4;
-        if (n > 64) n = 64;
-        for (int c = 0; c < n; ++c) allowed.push_back(c);
+        return QueryAllOnlineCpus();
     }
     return allowed;
 }
@@ -178,8 +219,13 @@ void RunProbeWorker() {
     cpu_set_t orig;
     CPU_ZERO(&orig);
     bool hasOrig = (sched_getaffinity(0, sizeof(orig), &orig) == 0);
+    // Probe full online SoC topology via sysfs first so HarmonyOS startup/background
+    // cgroups (which temporarily mask prime/big cores like cpu8-11 on tablets) never
+    // permanently blind the topology cache.
+    std::vector<int32_t> onlineCpus = QueryAllOnlineCpus();
     std::vector<int32_t> allowed = QueryAllowedCpus();
-    if (allowed.empty()) {
+    if (onlineCpus.empty()) onlineCpus = allowed;
+    if (onlineCpus.empty()) {
         std::lock_guard<std::mutex> lk(g_topoMu);
         g_probeDone = true;
         g_topoCv.notify_all();
@@ -191,10 +237,10 @@ void RunProbeWorker() {
         double score;
     };
     std::vector<CoreScore> scores;
-    scores.reserve(allowed.size());
+    scores.reserve(onlineCpus.size());
 
     bool sysOk = true;
-    for (int32_t c : allowed) {
+    for (int32_t c : onlineCpus) {
         int cap = 0;
         if (TryReadSysCapacity(c, cap)) {
             scores.push_back({ c, static_cast<double>(cap) });
@@ -203,9 +249,11 @@ void RunProbeWorker() {
             break;
         }
     }
+    std::vector<int32_t> probedCpus = onlineCpus;
     if (!sysOk) {
+        probedCpus = allowed;
         scores.clear();
-        for (int32_t c : allowed) {
+        for (int32_t c : probedCpus) {
             scores.push_back({ c, MeasureCoreThroughput(c) });
         }
         if (hasOrig) {
@@ -221,14 +269,14 @@ void RunProbeWorker() {
 
     CoreTopology topo;
     topo.probed = true;
-    topo.totalCores = static_cast<int32_t>(allowed.size());
+    topo.totalCores = static_cast<int32_t>(probedCpus.size());
 
     if (maxScore <= 0.0 || (maxScore - minScore) / maxScore < 0.08) {
-        size_t n = allowed.size();
+        size_t n = probedCpus.size();
         for (size_t i = 0; i < n; ++i) {
-            if (i < n / 4) topo.littleCores.push_back(allowed[i]);
-            else if (i < (n * 3) / 5) topo.mediumCores.push_back(allowed[i]);
-            else topo.bigCores.push_back(allowed[i]);
+            if (i < n / 4) topo.littleCores.push_back(probedCpus[i]);
+            else if (i < (n * 3) / 5) topo.mediumCores.push_back(probedCpus[i]);
+            else topo.bigCores.push_back(probedCpus[i]);
         }
     } else {
         // Sort scores descending so highest-capacity cores are picked first inside each tier.
@@ -273,7 +321,7 @@ void RunProbeWorker() {
         // Keep littleCores ascending (lowest-power first) and mediumCores descending (stronger mid first).
         std::reverse(topo.littleCores.begin(), topo.littleCores.end());
         if (topo.bigCores.empty()) {
-            topo.bigCores = allowed;
+            topo.bigCores = probedCpus;
         }
     }
 
@@ -403,8 +451,10 @@ std::string ResolveCpuset(const std::string& profile,
     want = std::clamp<int32_t>(want, 1, maxGuest);
 
     if (p == "eco") {
-        if (outNice) *outNice = 10;
-        if (outSched) *outSched = "batch";
+        // Gentle nice bias without SCHED_BATCH starvation so Android boot & UI
+        // stay responsive on mobile/tablet multi-open presets.
+        if (outNice) *outNice = 2;
+        if (outSched) *outSched = "other";
     }
 
     std::vector<int32_t> ranked;
@@ -417,11 +467,23 @@ std::string ResolveCpuset(const std::string& profile,
         }
     };
 
+    size_t fastCount = 0;
     if (topo.probed && (!topo.bigCores.empty() || !topo.mediumCores.empty() || !topo.littleCores.empty())) {
         if (p == "eco") {
-            appendUnique(topo.littleCores);
+            // Prefer medium cores (or lower big cores on 2-tier SoCs) ahead of
+            // slow efficiency cores so 1c/2c presets boot and render smoothly.
             appendUnique(topo.mediumCores);
+            if (!topo.bigCores.empty()) {
+                const size_t startIdx = topo.bigCores.size() > 2 ? 1 : 0;
+                for (size_t i = startIdx; i < topo.bigCores.size(); ++i) {
+                    if (std::find(ranked.begin(), ranked.end(), topo.bigCores[i]) == ranked.end()) {
+                        ranked.push_back(topo.bigCores[i]);
+                    }
+                }
+            }
             appendUnique(topo.bigCores);
+            fastCount = ranked.size();
+            appendUnique(topo.littleCores);
         } else if (p == "balanced") {
             // On 3-tier SoCs with plenty of big cores (e.g. Kirin X90: L=4 M=8 B=8),
             // give balanced workloads a mix of big cores (reserving the top 2 big
@@ -437,10 +499,12 @@ std::string ResolveCpuset(const std::string& profile,
             }
             appendUnique(topo.mediumCores);
             appendUnique(topo.bigCores);
+            fastCount = ranked.size();
             appendUnique(topo.littleCores);
         } else {
             appendUnique(topo.bigCores);
             appendUnique(topo.mediumCores);
+            fastCount = ranked.size();
             appendUnique(topo.littleCores);
         }
     } else {
@@ -457,9 +521,11 @@ std::string ResolveCpuset(const std::string& profile,
     if (static_cast<int32_t>(ranked.size()) > want) {
         // Stagger core slices across concurrent multi-open instances so multiple
         // low-core instances (e.g. 1-core / 2-core game windows) spread across
-        // distinct host cores instead of colliding on the same cores.
-        if (instanceSlot > 0 && want < static_cast<int32_t>(ranked.size())) {
-            const size_t poolSz = ranked.size();
+        // distinct host cores instead of colliding on the same cores. Keep the
+        // stagger pool within fast (medium+big) cores whenever enough exist so
+        // slot>0 instances never wrap onto slow efficiency cores unnecessarily.
+        const size_t poolSz = (fastCount >= static_cast<size_t>(want)) ? fastCount : ranked.size();
+        if (instanceSlot > 0 && want < static_cast<int32_t>(poolSz)) {
             const size_t offset = (static_cast<size_t>(instanceSlot) * static_cast<size_t>(want)) % poolSz;
             std::vector<int32_t> slice;
             slice.reserve(static_cast<size_t>(want));
@@ -475,6 +541,31 @@ std::string ResolveCpuset(const std::string& profile,
     OB_LOG_INFO("SvboxQos", "ResolveCpuset(profile=" QOS_FMT_S ", target=" QOS_FMT_D ", slot=" QOS_FMT_D ", host=" QOS_FMT_D "c) -> " QOS_FMT_S,
                 p.c_str(), targetCores, instanceSlot, total, result.c_str());
     return result;
+}
+
+std::string ResolveBootCpuset() {
+    EnsureCoreTopologyProbed(600);
+    CoreTopology topo = GetCoreTopology();
+    std::vector<int32_t> fast;
+    auto appendUnique = [&](const std::vector<int32_t>& src) {
+        for (int32_t c : src) {
+            if (std::find(fast.begin(), fast.end(), c) == fast.end()) {
+                fast.push_back(c);
+            }
+        }
+    };
+    if (topo.probed && (!topo.bigCores.empty() || !topo.mediumCores.empty())) {
+        appendUnique(topo.bigCores);
+        appendUnique(topo.mediumCores);
+        // Only include little cores if fast cluster has < 4 cores (e.g. low-end 4c/6c SoC).
+        if (fast.size() < 4) {
+            appendUnique(topo.littleCores);
+        }
+    }
+    if (fast.empty()) {
+        fast = QueryAllOnlineCpus();
+    }
+    return FormatCpuList(fast);
 }
 
 namespace {
@@ -825,6 +916,99 @@ int ReassertFastAffinity(const std::string& profile,
         }
     }
     return repinned;
+}
+
+int SettleGuestCpuset(const std::string& cpuset) {
+    if (cpuset.empty()) return 0;
+    cpu_set_t targetMask;
+    if (!ParseCpuListToMask(cpuset, targetMask)) return 0;
+
+    // Intersect with currently allowed host CPUs so sched_setaffinity never fails
+    // with EINVAL if HarmonyOS cgroups restrict some cores.
+    cpu_set_t allowedMask;
+    CPU_ZERO(&allowedMask);
+    if (sched_getaffinity(getpid(), sizeof(allowedMask), &allowedMask) == 0) {
+        cpu_set_t effectiveMask;
+        CPU_ZERO(&effectiveMask);
+        bool any = false;
+        for (int c = 0; c < CPU_SETSIZE && c < 64; ++c) {
+            if (CPU_ISSET(c, &targetMask) && CPU_ISSET(c, &allowedMask)) {
+                CPU_SET(c, &effectiveMask);
+                any = true;
+            }
+        }
+        if (!any) return 0;
+        targetMask = effectiveMask;
+    }
+
+    const uid_t myUid = getuid();
+    const pid_t myPid = getpid();
+    std::unordered_map<pid_t, pid_t> ppidMap;
+    std::vector<pid_t> sameUidPids;
+    if (DIR* pd = opendir("/proc")) {
+        struct dirent* pent = nullptr;
+        while ((pent = readdir(pd)) != nullptr) {
+            if (pent->d_name[0] < '1' || pent->d_name[0] > '9') continue;
+            pid_t pid = static_cast<pid_t>(std::atoi(pent->d_name));
+            if (pid <= 0 || pid == myPid) continue;
+            char ppath[64];
+            snprintf(ppath, sizeof(ppath), "/proc/%d", static_cast<int>(pid));
+            struct stat st = {};
+            if (stat(ppath, &st) != 0 || st.st_uid != myUid) continue;
+            char statPath[80];
+            snprintf(statPath, sizeof(statPath), "/proc/%d/stat", static_cast<int>(pid));
+            if (FILE* sf = fopen(statPath, "r")) {
+                char sbuf[512] = {};
+                size_t sn = fread(sbuf, 1, sizeof(sbuf) - 1, sf);
+                fclose(sf);
+                sbuf[sn] = '\0';
+                char* rp = std::strrchr(sbuf, ')');
+                if (rp) {
+                    char stateCh = 0;
+                    int pp = 0;
+                    if (sscanf(rp + 1, " %c %d", &stateCh, &pp) == 2 && pp > 0) {
+                        ppidMap[pid] = static_cast<pid_t>(pp);
+                        sameUidPids.push_back(pid);
+                    }
+                }
+            }
+        }
+        closedir(pd);
+    }
+    auto isDescendant = [&](pid_t pid) -> bool {
+        pid_t cur = pid;
+        for (int depth = 0; depth < 32; ++depth) {
+            auto it = ppidMap.find(cur);
+            if (it == ppidMap.end()) return false;
+            if (it->second == myPid) return true;
+            if (it->second <= 1 || it->second == cur) return false;
+            cur = it->second;
+        }
+        return false;
+    };
+
+    int updated = 0;
+    for (pid_t pid : sameUidPids) {
+        if (!isDescendant(pid)) continue;
+        char tdirPath[80];
+        snprintf(tdirPath, sizeof(tdirPath), "/proc/%d/task", static_cast<int>(pid));
+        if (DIR* td = opendir(tdirPath)) {
+            struct dirent* tent = nullptr;
+            while ((tent = readdir(td)) != nullptr) {
+                if (tent->d_name[0] < '1' || tent->d_name[0] > '9') continue;
+                pid_t tid = static_cast<pid_t>(std::atoi(tent->d_name));
+                if (tid > 0 && sched_setaffinity(tid, sizeof(targetMask), &targetMask) == 0) {
+                    ++updated;
+                }
+            }
+            closedir(td);
+        }
+    }
+    if (updated > 0) {
+        OB_LOG_INFO("SvboxQos", "SettleGuestCpuset: settled " QOS_FMT_D " guest threads -> " QOS_FMT_S,
+                    updated, cpuset.c_str());
+    }
+    return updated;
 }
 
 static Telemetry ComputeTelemetryNow(const std::vector<pid_t>& rootPids) {
