@@ -3,7 +3,7 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import { KeyboardAvoidMode, promptAction, window } from '@kit.ArkUI';
 import native, { RuntimeStatus } from 'libentry.so';
 import { findPresetByKey, InstanceConfig, instanceConfigStore, ResolutionPresetItem } from '../common/AppWindowPrefs';
-import { getDeviceFormFactor, supportsConcurrentRunning } from '../common/DeviceProfile';
+import { getDeviceFormFactor, isPcDevice, supportsConcurrentRunning } from '../common/DeviceProfile';
 import {
   applyImmersiveDecor,
   registerSlotWindow,
@@ -144,8 +144,32 @@ export default class EmulatorWindowAbility extends UIAbility {
     this.localStorage.setOrCreate<string>('sandboxFilesDir', this.context.filesDir);
   }
 
+  private updateWindowMetrics(win: window.Window): void {
+    try {
+      const ws: window.WindowStatusType = win.getWindowStatus();
+      this.localStorage.setOrCreate<number>('emuWinStatus', ws);
+    } catch (_e) {
+    }
+    try {
+      const uiCtx = win.getUIContext();
+      const sysArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_SYSTEM);
+      const navArea: window.AvoidArea = win.getWindowAvoidArea(window.AvoidAreaType.TYPE_NAVIGATION_INDICATOR);
+      const topVp: number = uiCtx.px2vp(sysArea.topRect.height);
+      const bottomVp: number = uiCtx.px2vp(Math.max(sysArea.bottomRect.height, navArea.bottomRect.height));
+      this.localStorage.setOrCreate<number>('safeTopVp', topVp > 0 ? Math.ceil(topVp) : 0);
+      this.localStorage.setOrCreate<number>('safeBottomVp', bottomVp > 0 ? Math.ceil(bottomVp) : 0);
+    } catch (_e) {
+    }
+  }
+
+  private isWindowFreeform(): boolean {
+    if (isPcDevice()) return true;
+    const ws: number | undefined = this.localStorage.get<number>('emuWinStatus');
+    return ws === window.WindowStatusType.FLOATING || ws === window.WindowStatusType.MAXIMIZE;
+  }
+
   private async lockEmulatorAspect(win: window.Window, dispW: number, dispH: number, resizeNow: boolean): Promise<void> {
-    if (getDeviceFormFactor() === 'phone') return;
+    if (getDeviceFormFactor() === 'phone' || !this.isWindowFreeform()) return;
     const isLand: boolean = dispW > dispH;
     const targetW: number | undefined = resizeNow ? (isLand ? 1480 : 760) : undefined;
     await snapWindowToStageAspect(win, dispW, dispH, EMU_TOP_BAR_VP, undefined, targetW);
@@ -260,7 +284,21 @@ export default class EmulatorWindowAbility extends UIAbility {
       const isDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
       const rightAvoid: number = applyImmersiveDecor(this.mainWindow, EMU_TOP_BAR_VP, isDark);
       this.localStorage.setOrCreate<number>('decorRightAvoidVp', rightAvoid);
-      // Re-apply aspect lock with exact UIContext vp2px(40) once content is loaded
+      this.updateWindowMetrics(this.mainWindow);
+      try {
+        this.mainWindow.on('avoidAreaChange', () => {
+          if (this.mainWindow) this.updateWindowMetrics(this.mainWindow);
+        });
+      } catch (_e) {
+      }
+      try {
+        this.mainWindow.on('windowStatusChange', (ws: window.WindowStatusType) => {
+          this.localStorage.setOrCreate<number>('emuWinStatus', ws);
+          if (this.mainWindow) this.updateWindowMetrics(this.mainWindow);
+        });
+      } catch (_e) {
+      }
+      // Re-apply aspect lock with exact UIContext vp2px(40) once content is loaded (freeform only)
       this.lockEmulatorAspect(this.mainWindow, this.initialPresetW, this.initialPresetH, true);
       const title: string = this.localStorage.get<string>('emuInstanceName') ?? 'Android 14 · 默认设备';
       try {

@@ -22,7 +22,7 @@ import {
   pollSharedWmEvents
 } from '../common/InputBridgeHelper';
 import { hostImeManager } from '../common/HostImeController';
-import { getDeviceFormFactor, supportsPcKeymap } from '../common/DeviceProfile';
+import { getDeviceFormFactor, isPcDevice, isTabletDevice, supportsPcKeymap } from '../common/DeviceProfile';
 import {
   applyKeymapToNative,
   KeymapProfile,
@@ -52,12 +52,27 @@ interface RotationReply {
   rotation?: number;
 }
 
+interface PeerRunningEntry {
+  instanceId: string;
+  running: boolean;
+  name: string;
+  resKey: string;
+}
+
+interface RawRunningEntry {
+  instanceId?: string;
+  running?: boolean;
+}
+
 @Entry({ useSharedStorage: true })
 @Component
 struct EmulatorWindowPage {
   @LocalStorageProp('sandboxTempDir') sandboxTempDir: string = '';
   @LocalStorageProp('sandboxFilesDir') sandboxFilesDir: string = '';
   @LocalStorageProp('decorRightAvoidVp') decorRightAvoidVp: number = 124;
+  @LocalStorageProp('safeTopVp') safeTopVp: number = 0;
+  @LocalStorageProp('safeBottomVp') safeBottomVp: number = 0;
+  @LocalStorageProp('emuWinStatus') emuWinStatus: number = 0;
   @LocalStorageProp('winPxW') @Watch('onWinPxChanged') winPxW: number = 0;
   @LocalStorageProp('winPxH') @Watch('onWinPxChanged') winPxH: number = 0;
   @LocalStorageProp('emuInstanceName') emuInstanceName: string = '';
@@ -67,12 +82,15 @@ struct EmulatorWindowPage {
 
   @State private running: boolean = false;
   @State private wmAgentReady: boolean = false;
+  @State private frames: number = 0;
   @State private dispW: number = 720;
   @State private dispH: number = 1280;
   @State private displayRotation: number = 0; // 0 = natural, 1 = rotated 90 deg CCW
   @State private fps: number = 0;
   @State private refreshRate: number = 120;
-  @State private statusText: string = '正在连接设备画面...';
+  @State private statusText: string = '正在启动设备系统...';
+  @State private immersiveFullscreen: boolean = false;
+  @State private peerRunning: PeerRunningEntry[] = [];
   @State private stageW: number = 380;
   @State private stageH: number = 675;
   @State private barVpW: number = 380;
@@ -157,8 +175,19 @@ struct EmulatorWindowPage {
     return this.isRotated90() ? this.computeFitWidth() : this.computeFitHeight();
   }
 
+  private isFreeformWindow(): boolean {
+    if (this.emuEmbedded) return false;
+    if (isPcDevice()) return true;
+    return this.emuWinStatus === window.WindowStatusType.FLOATING ||
+      this.emuWinStatus === window.WindowStatusType.MAXIMIZE;
+  }
+
+  private showTabletSwitcherBar(): boolean {
+    return !this.emuEmbedded && isTabletDevice() && !this.isFreeformWindow();
+  }
+
   private availBarVp(): number {
-    if (this.emuEmbedded) {
+    if (this.emuEmbedded || !this.isFreeformWindow()) {
       return Math.max(0, this.barVpW - 24);
     }
     return Math.max(0, this.barVpW - Math.max(120, this.decorRightAvoidVp) - 20);
@@ -210,7 +239,7 @@ struct EmulatorWindowPage {
   }
 
   private onWinPxChanged(): void {
-    if (this.emuEmbedded || getDeviceFormFactor() === 'phone') return;
+    if (this.emuEmbedded || !this.isFreeformWindow() || getDeviceFormFactor() === 'phone') return;
     if (this.winPxW <= 100 || this.winPxH <= 100) return;
     if (Date.now() < this.ignoreSnapUntilMs) return;
     if (Math.abs(this.winPxW - this.lastSnapW) <= 1 && Math.abs(this.winPxH - this.lastSnapH) <= 1) {
@@ -226,7 +255,7 @@ struct EmulatorWindowPage {
   }
 
   private async runAspectSnap(): Promise<void> {
-    if (this.emuEmbedded || this.snapInFlight || getDeviceFormFactor() === 'phone') return;
+    if (this.emuEmbedded || !this.isFreeformWindow() || this.snapInFlight || getDeviceFormFactor() === 'phone') return;
     const win: window.Window | undefined = getSlotWindow(0);
     if (!win) return;
     this.snapInFlight = true;
@@ -252,7 +281,7 @@ struct EmulatorWindowPage {
   }
 
   private async applyEmulatorAspectLock(resizeWindow: boolean): Promise<void> {
-    if (this.emuEmbedded || getDeviceFormFactor() === 'phone') return;
+    if (this.emuEmbedded || !this.isFreeformWindow() || getDeviceFormFactor() === 'phone') return;
     const win: window.Window | undefined = getSlotWindow(0);
     if (!win) return;
     const vw: number = this.visualW();
@@ -410,6 +439,10 @@ struct EmulatorWindowPage {
           pollSharedWmEvents();
         }
         if (this.fps !== cur.fps) this.fps = cur.fps;
+        if (this.frames !== cur.frames) this.frames = cur.frames;
+        if (this.showTabletSwitcherBar()) {
+          this.refreshPeerRunningList();
+        }
         if (cur.width > 0 && cur.height > 0 && (this.dispW !== cur.width || this.dispH !== cur.height)) {
           this.dispW = cur.width;
           this.dispH = cur.height;
@@ -640,9 +673,159 @@ struct EmulatorWindowPage {
     .onClick(onTap)
   }
 
+  private refreshPeerRunningList(): void {
+    try {
+      const tempDir: string = this.sandboxTempDir.length > 0
+        ? this.sandboxTempDir : '/data/storage/el2/base/haps/entry/temp';
+      const filesDir: string = this.getFilesDir();
+      const raw: string = native.listRunningInstances(tempDir);
+      const arr: RawRunningEntry[] = JSON.parse(raw) as RawRunningEntry[];
+      if (!Array.isArray(arr)) return;
+      const allInsts: DeviceInstance[] = instanceManager.getAll(filesDir);
+      const next: PeerRunningEntry[] = [];
+      for (let i: number = 0; i < arr.length; i++) {
+        const r: RawRunningEntry = arr[i];
+        if (!r.running || !r.instanceId) continue;
+        let nm: string = r.instanceId;
+        let rk: string = '720x1280';
+        for (let j: number = 0; j < allInsts.length; j++) {
+          if (allInsts[j].id === r.instanceId) {
+            nm = allInsts[j].name;
+            rk = allInsts[j].resolutionKey;
+            break;
+          }
+        }
+        next.push({ instanceId: r.instanceId, running: true, name: nm, resKey: rk });
+      }
+      if (next.length !== this.peerRunning.length) {
+        this.peerRunning = next;
+      }
+    } catch (_e) {
+    }
+  }
+
+  private openManagerHome(): void {
+    try {
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const want: Want = {
+        bundleName: 'org.svbox.android',
+        abilityName: 'EntryAbility',
+      };
+      ctx.startAbility(want).catch(() => {});
+    } catch (_e) {
+    }
+  }
+
+  private switchToPeerDevice(peer: PeerRunningEntry): void {
+    if (peer.instanceId === this.emuInstanceId) return;
+    try {
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const want: Want = {
+        bundleName: 'org.svbox.android',
+        abilityName: 'EmulatorWindowAbility',
+        parameters: {
+          'instanceId': peer.instanceId,
+          'instanceName': peer.name,
+          'resolutionKey': peer.resKey,
+        },
+      };
+      ctx.startAbility(want).catch(() => {});
+    } catch (_e) {
+    }
+  }
+
+  private getDisplayLoadingStatus(): string {
+    if (!this.running && this.statusText.length > 0 && this.statusText !== 'Idle') {
+      return this.statusText;
+    }
+    return '正在启动 Android 14 设备系统，请稍候...';
+  }
+
   build() {
     Column({ space: 0 }) {
-      // Responsive HarmonyOS PC Top Toolbar (40vp): collapses secondary items into More (⋮) to prevent clipping
+      // Seamless Tablet Fullscreen Switcher Strip (Manager <-> Running Devices + Fullscreen Toggle)
+      if (this.showTabletSwitcherBar() && !this.immersiveFullscreen) {
+        Row({ space: Spacing.SM }) {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: Spacing.XS }) {
+              SymbolGlyph($r('sys.symbol.chevron_left'))
+                .fontSize(IconSize.XS)
+                .fontColor([$r('sys.color.icon_primary')])
+              Text('设备管理')
+                .fontSize(FontSize.CAPTION)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_primary'))
+            }
+          }
+          .height(28)
+          .padding({ left: Spacing.SM + 2, right: Spacing.MD })
+          .backgroundColor($r('sys.color.comp_background_tertiary'))
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+          .onClick(() => { this.openManagerHome(); })
+
+          Scroll() {
+            Row({ space: Spacing.SM }) {
+              ForEach(
+                this.peerRunning,
+                (peer: PeerRunningEntry) => {
+                  Row({ space: Spacing.XS + 2 }) {
+                    Circle({ width: 6, height: 6 })
+                      .fill($r('sys.color.confirm'))
+                    Text(peer.name)
+                      .fontSize(FontSize.CAPTION)
+                      .fontWeight(peer.instanceId === this.emuInstanceId ? FontWeight.Medium : FontWeight.Normal)
+                      .fontColor(peer.instanceId === this.emuInstanceId
+                        ? $r('sys.color.font_on_primary')
+                        : $r('sys.color.font_primary'))
+                      .maxLines(1)
+                      .constraintSize({ maxWidth: 150 })
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                  }
+                  .height(28)
+                  .padding({ left: Spacing.MD, right: Spacing.MD })
+                  .borderRadius(14)
+                  .backgroundColor(peer.instanceId === this.emuInstanceId
+                    ? $r('sys.color.brand')
+                    : $r('sys.color.background_secondary'))
+                  .alignItems(VerticalAlign.Center)
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                  .onClick(() => { this.switchToPeerDevice(peer); })
+                },
+                (peer: PeerRunningEntry): string => `peer_${peer.instanceId}_${peer.instanceId === this.emuInstanceId ? 1 : 0}`
+              )
+            }
+          }
+          .scrollable(ScrollDirection.Horizontal)
+          .scrollBar(BarState.Off)
+          .layoutWeight(1)
+
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: Spacing.XS }) {
+              SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
+                .fontSize(IconSize.XS)
+                .fontColor([$r('sys.color.icon_emphasize')])
+              Text('全屏')
+                .fontSize(FontSize.CAPTION)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_emphasize'))
+            }
+          }
+          .height(28)
+          .padding({ left: Spacing.MD, right: Spacing.MD })
+          .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+          .onClick(() => { this.immersiveFullscreen = true; })
+        }
+        .width('100%')
+        .height(40 + this.safeTopVp)
+        .padding({ top: this.safeTopVp, left: Spacing.MD, right: Spacing.MD })
+        .backgroundColor($r('sys.color.comp_background_primary'))
+        .border({ width: { bottom: 0.6 }, color: $r('sys.color.comp_divider') })
+        .alignItems(VerticalAlign.Center)
+      }
+
+      // Responsive Top Toolbar (hidden when immersiveFullscreen is active)
+      if (!this.immersiveFullscreen) {
       Row({ space: Spacing.XS }) {
         Row({ space: Spacing.SM }) {
           if (this.showIconInBar()) {
@@ -754,8 +937,12 @@ struct EmulatorWindowPage {
         .alignItems(VerticalAlign.Center)
       }
       .width('100%')
-      .height(ControlSize.EMU_BAR_H)
-      .padding({ left: Spacing.MD, right: this.emuEmbedded ? Spacing.MD : Math.max(120, this.decorRightAvoidVp) })
+      .height(ControlSize.EMU_BAR_H + (!this.showTabletSwitcherBar() && !this.isFreeformWindow() && !this.emuEmbedded ? this.safeTopVp : 0))
+      .padding({
+        top: (!this.showTabletSwitcherBar() && !this.isFreeformWindow() && !this.emuEmbedded ? this.safeTopVp : 0),
+        left: Spacing.MD,
+        right: (this.emuEmbedded || !this.isFreeformWindow()) ? Spacing.MD : Math.max(120, this.decorRightAvoidVp)
+      })
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: { bottom: 0.6 }, color: $r('sys.color.comp_divider') })
       .alignItems(VerticalAlign.Center)
@@ -765,6 +952,7 @@ struct EmulatorWindowPage {
           this.barVpW = w;
         }
       })
+      }
 
       // Full-Height Zero-Copy Vulkan Viewport (with native RS hardware rotation support)
       Stack({ alignContent: Alignment.Center }) {
@@ -812,15 +1000,16 @@ struct EmulatorWindowPage {
           })
         }
 
-        if (!this.running) {
+        if (!this.running || (this.frames === 0 && !this.wmAgentReady)) {
           Column({ space: Spacing.MD }) {
             LoadingProgress()
               .width(ControlSize.BTN_MD)
               .height(ControlSize.BTN_MD)
               .color($r('sys.color.brand'))
-            Text(this.statusText)
+            Text(this.getDisplayLoadingStatus())
               .fontSize(FontSize.BODY_MD)
               .fontColor($r('sys.color.font_primary'))
+              .textAlign(TextAlign.Center)
           }
           .padding({ left: Spacing.XXL, right: Spacing.XXL, top: Spacing.XL, bottom: Spacing.XL })
           .backgroundColor($r('sys.color.comp_background_primary'))
@@ -828,10 +1017,31 @@ struct EmulatorWindowPage {
           .shadow(ShadowStyle.OUTER_DEFAULT_LG)
           .transition(Motion.pillPopTransition())
         }
+
+        if (this.immersiveFullscreen) {
+          Button({ type: ButtonType.Capsule }) {
+            Row({ space: Spacing.XS }) {
+              SymbolGlyph($r('sys.symbol.arrow_down_right_and_arrow_up_left'))
+                .fontSize(IconSize.XS)
+                .fontColor(['#FFFFFF'])
+              Text('退出全屏')
+                .fontSize(FontSize.CAPTION)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#FFFFFF')
+            }
+          }
+          .height(32)
+          .padding({ left: Spacing.MD, right: Spacing.MD })
+          .backgroundColor('#B3181C24')
+          .position({ x: 16, y: this.safeTopVp + 12 })
+          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
+          .onClick(() => { this.immersiveFullscreen = false; })
+        }
       }
       .width('100%')
       .layoutWeight(1)
       .clip(true)
+      .padding({ bottom: this.isFreeformWindow() || this.emuEmbedded ? 0 : this.safeBottomVp })
       .backgroundColor('#0D0F14')
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         const w: number = Number(newVal.width);
