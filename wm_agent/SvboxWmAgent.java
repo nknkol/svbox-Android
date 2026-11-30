@@ -84,6 +84,7 @@ public class SvboxWmAgent {
         int insetTopPx;
         int insetBottomPx;
         int lastBarSig = -1;
+        volatile long launchBaseFrames = 0;
     }
 
     private final String ctrlSockPath;
@@ -1048,13 +1049,23 @@ public class SvboxWmAgent {
     private String cmdWaitFrame(int slot, int maxMs) {
         if (maxMs < 100) maxMs = 100;
         if (maxMs > 3000) maxMs = 3000;
+        DisplaySlot ds;
+        synchronized (slotLock) {
+            ds = slotsByIdx.get(slot);
+        }
+        long baseFrames = ds != null ? ds.launchBaseFrames : 0;
+        long targetFrames = baseFrames + 3;
         long start = System.currentTimeMillis();
         long frames = getSlotFrames(slot);
-        while (frames <= 0 && (System.currentTimeMillis() - start) < maxMs) {
+        while (frames < targetFrames && (System.currentTimeMillis() - start) < maxMs) {
             try { Thread.sleep(25); } catch (InterruptedException ignored) { break; }
             frames = getSlotFrames(slot);
         }
-        return "{\"ok\":true,\"frames\":" + frames + "}";
+        // Give host pipelined DisplayVk 1 VSync (~40ms) to finish presenting the first non-black app frame
+        if (frames >= targetFrames) {
+            try { Thread.sleep(45); } catch (InterruptedException ignored) {}
+        }
+        return "{\"ok\":true,\"frames\":" + frames + ",\"base\":" + baseFrames + "}";
     }
 
     private void systemBarWatchLoop() {
@@ -1363,6 +1374,7 @@ public class SvboxWmAgent {
                 DisplaySlot ds = slotsByIdx.get(slot);
                 if (ds == null) return "{\"ok\":false,\"error\":\"slot not active\"}";
                 ds.boundPkg = pkg;
+                ds.launchBaseFrames = getSlotFrames(slot);
                 displayId = ds.androidDisplayId;
             }
         }

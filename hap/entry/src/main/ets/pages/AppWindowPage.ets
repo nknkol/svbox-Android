@@ -86,6 +86,8 @@ struct AppWindowPage {
   @State private barVpW: number = 430;
   @State private stageReady: boolean = false;
   @State private ready: boolean = false;
+  @State private splashVisible: boolean = true;
+  @State private splashOpacity: number = 1.0;
   @State private launchError: boolean = false;
   @State private bannerText: string = '';
   @State private iconUri: string = '';
@@ -687,15 +689,30 @@ struct AppWindowPage {
       if (!launched) {
         return;
       }
-      // Wait for the first rendered frame before dismissing the native splash screen
-      // so the user never sees a brief black-screen flash on app open.
+      // Wait for real non-black app frames (post-LAUNCH_APP) before fading out the splash screen
       try {
-        await native.daemonWmRpcAsync(this.instanceId, `WAIT_FRAME ${this.displaySlot} 1600`);
+        await native.daemonWmRpcAsync(this.instanceId, `WAIT_FRAME ${this.displaySlot} 2200`);
       } catch (_wf) {
       }
       this.ready = true;
       this.launchError = false;
       this.bannerText = '';
+      try {
+        this.getUIContext().animateTo({
+          duration: 160,
+          curve: Curve.EaseOut,
+          onFinish: () => {
+            if (this.ready && !this.launchError) {
+              this.splashVisible = false;
+            }
+          }
+        }, () => {
+          this.splashOpacity = 0.0;
+        });
+      } catch (_an) {
+        this.splashOpacity = 0.0;
+        this.splashVisible = false;
+      }
     } catch (err) {
       this.displayCreated = false;
       this.launchError = true;
@@ -993,7 +1010,7 @@ struct AppWindowPage {
             .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
             .width(this.winMode === 'adaptive' ? '100%' : this.computeFitWidth())
             .height(this.winMode === 'adaptive' ? '100%' : this.computeFitHeight())
-            .backgroundColor('#000000')
+            .backgroundColor($r('sys.color.background_primary'))
         }
 
         // PC-only minimal floating Back + More overlay inside the top-left 38vp immersive decor band
@@ -1063,7 +1080,7 @@ struct AppWindowPage {
           })
         }
 
-        if (!this.ready || this.launchError) {
+        if (this.splashVisible || !this.ready || this.launchError) {
           Column({ space: 16 }) {
             if (this.iconUri.length > 0) {
               Image(this.iconUri)
@@ -1118,11 +1135,13 @@ struct AppWindowPage {
           .justifyContent(FlexAlign.Center)
           .alignItems(HorizontalAlign.Center)
           .backgroundColor($r('sys.color.background_primary'))
+          .opacity(this.launchError ? 1.0 : this.splashOpacity)
+          .hitTestBehavior(this.ready && !this.launchError ? HitTestMode.None : HitTestMode.Default)
         }
       }
       .width('100%')
       .layoutWeight(1)
-      .backgroundColor('#000000')
+      .backgroundColor($r('sys.color.background_primary'))
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         const w: number = Number(newVal.width);
         const h: number = Number(newVal.height);
