@@ -2180,6 +2180,7 @@ bool AndroidRuntime::WaitForConditionMs(int maxMs, const std::function<bool()>& 
 std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmounts) const {
     const std::string sockDir = runBase_ + "/sockets";
     std::string cpuset;
+    std::string customCpuset;
     int32_t niceVal = 0x7fffffff;
     std::string schedPol;
     std::string syscallMode;
@@ -2187,10 +2188,23 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
     {
         std::lock_guard<std::mutex> lk(mu_);
         cpuset = activeCpuset_;
+        customCpuset = customCpuset_;
         niceVal = activeNice_;
         schedPol = activeSched_;
         syscallMode = activeSyscallMode_;
         gmsMode = gmsMode_;
+    }
+    // Boot Turbo: while Android 14 is cold-booting (!wmAgentReady_), let zygote/
+    // system_server/Launcher3 burst across all fast cores at normal priority
+    // instead of throttling behind a 1c/2c Eco slice; post-boot settle restores
+    // activeCpuset_ once the desktop is up.
+    if (!wmAgentReady_.load() && customCpuset.empty()) {
+        std::string bootSet = SchedQos::ResolveBootCpuset();
+        if (!bootSet.empty()) {
+            cpuset = std::move(bootSet);
+        }
+        niceVal = 0x7fffffff;
+        schedPol.clear();
     }
     uint32_t memMb = memLimitMb_.load();
     uint32_t diskMb = diskLimitMb_.load();
@@ -4529,6 +4543,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             " mode=" + mode + " gpu=" + gpuModeSnap + " syscall=" + syscallModeSnap +
             " svbox=" + svboxPath_ + " binderd=" + binderd + " rootfs=" + rootfs_ +
             " gpuGuest=" + gpuGuestDir_ + " shareHost=" + shareHostDir_);
+    SchedQos::NotifyForegroundBurst(true);
     const std::string rootfsTar = androidDir_ + "/rootfs14.tar";
     if (rootfs_ == sandboxFiles_ + "/rootfs14" &&
         !FileExists(rootfs_ + "/.imported_a14_v2") && FileExists(rootfsTar)) {
@@ -5522,12 +5537,23 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 }
             }
 
-            // Wait ~4s for Launcher3 / boot broadcasts to settle, then shed one-shot boot receivers.
+            // Wait ~4s for Launcher3 / boot broadcasts to settle, then shed one-shot boot receivers
+            // and settle guest processes from Boot Turbo cpuset back to activeCpuset_.
             for (int i = 0; i < 8 && running_.load(); ++i) {
                 if (!SleepCancelableMs(500)) return;
             }
             if (running_.load() && !paused_.load()) {
                 TrimMemory();
+                std::string settleSet;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (customCpuset_.empty()) {
+                        settleSet = activeCpuset_;
+                    }
+                }
+                if (!settleSet.empty()) {
+                    SchedQos::SettleGuestCpuset(settleSet);
+                }
             }
         }).detach();
     }

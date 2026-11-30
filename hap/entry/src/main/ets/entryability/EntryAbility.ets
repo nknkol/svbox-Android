@@ -4,6 +4,7 @@ import { display, window } from '@kit.ArkUI';
 import { image } from '@kit.ImageKit';
 import native from 'libentry.so';
 import { applyImmersiveDecor, updateDecorButtonTheme } from '../common/WindowHelper';
+import { isPcDevice } from '../common/DeviceProfile';
 
 const TAG = 'SvboxAndroid';
 
@@ -306,6 +307,9 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       if (this.mainWindow) {
+        if (!isPcDevice()) {
+          this.mainWindow.setWindowLayoutFullScreen(true).catch(() => {});
+        }
         const isDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
         const rightAvoid: number = applyImmersiveDecor(this.mainWindow, 48, isDark);
         AppStorage.setOrCreate<number>('mainDecorRightAvoidVp', rightAvoid);

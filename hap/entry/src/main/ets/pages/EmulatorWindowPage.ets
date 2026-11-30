@@ -138,9 +138,13 @@ struct EmulatorWindowPage {
     return this.isRotated90() ? this.dispW : this.dispH;
   }
 
+  private stageBottomPad(): number {
+    return (this.isFreeformWindow() || this.emuEmbedded) ? 0 : this.safeBottomVp;
+  }
+
   private computeFitWidth(): number {
     const padW: number = Math.max(120, this.stageW);
-    const padH: number = Math.max(120, this.stageH);
+    const padH: number = Math.max(120, this.stageH - this.stageBottomPad());
     const aspect: number = this.visualW() / Math.max(1, this.visualH());
     const stageAspect: number = padW / padH;
     if (Math.abs(stageAspect - aspect) / aspect < 0.015) {
@@ -154,7 +158,7 @@ struct EmulatorWindowPage {
 
   private computeFitHeight(): number {
     const padW: number = Math.max(120, this.stageW);
-    const padH: number = Math.max(120, this.stageH);
+    const padH: number = Math.max(120, this.stageH - this.stageBottomPad());
     const aspect: number = this.visualW() / Math.max(1, this.visualH());
     const stageAspect: number = padW / padH;
     if (Math.abs(stageAspect - aspect) / aspect < 0.015) {
@@ -1041,7 +1045,7 @@ struct EmulatorWindowPage {
       .width('100%')
       .layoutWeight(1)
       .clip(true)
-      .padding({ bottom: this.isFreeformWindow() || this.emuEmbedded ? 0 : this.safeBottomVp })
+      .padding({ bottom: this.stageBottomPad() })
       .backgroundColor('#0D0F14')
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         const w: number = Number(newVal.width);
