@@ -61,6 +61,34 @@ interface ErrLike {
   message?: string;
 }
 
+interface OciMirrorEndpoint {
+  name: string;
+  registry: string;
+  authUrl: string;
+  service: string;
+}
+
+const OCI_MIRRORS: OciMirrorEndpoint[] = [
+  {
+    name: '国内高速源 1',
+    registry: 'https://docker.m.daocloud.io',
+    authUrl: 'https://m.daocloud.io/auth/token',
+    service: 'docker.m.daocloud.io',
+  },
+  {
+    name: '国内高速源 2',
+    registry: 'https://docker.1ms.run',
+    authUrl: 'https://docker.1ms.run/openapi/v1/auth/token',
+    service: 'docker.1ms.run',
+  },
+  {
+    name: '国际官方源',
+    registry: 'https://registry-1.docker.io',
+    authUrl: 'https://auth.docker.io/token',
+    service: 'registry.docker.io',
+  },
+];
+
 export const REDROID14_64_REPO: string = 'redroid/redroid';
 export const REDROID14_64_TAG: string = '14.0.0_64only-latest';
 export const REDROID14_64_EST_BYTES: number = 674548000;
@@ -225,6 +253,37 @@ class ImageManagerService {
       }
       this.activeReq = undefined;
     }
+  }
+
+  public isBaseImageInstalledSync(baseImageId: string, filesDir: string, androidDir: string): boolean {
+    if (filesDir.length === 0) return false;
+    if (baseImageId === 'redroid14_3264') {
+      const managedRootfs: string = `${filesDir}/images/redroid14_3264/rootfs`;
+      if (pathExistsSync(`${managedRootfs}/system/build.prop`) &&
+          pathExistsSync(`${managedRootfs}/system/bin/app_process32`)) {
+        return true;
+      }
+      if (androidDir.length > 0 && pathExistsSync(`${androidDir}/rootfs14_3264.tar.gz`)) {
+        return true;
+      }
+      return false;
+    }
+    if (baseImageId === 'aosp14_play') {
+      if (pathExistsSync(`${filesDir}/images/aosp14_play/rootfs/system/build.prop`)) {
+        return true;
+      }
+    }
+    // Default redroid14 (64-bit)
+    if (pathExistsSync(`${filesDir}/images/redroid14/rootfs/system/build.prop`)) {
+      return true;
+    }
+    if (pathExistsSync(`${filesDir}/rootfs14/system/build.prop`)) {
+      return true;
+    }
+    if (androidDir.length > 0 && pathExistsSync(`${androidDir}/rootfs14.tar`)) {
+      return true;
+    }
+    return false;
   }
 
   public async probeItemStatus(itemId: string, filesDir: string, androidDir: string): Promise<ImageItemStatus> {
@@ -552,91 +611,113 @@ class ImageManagerService {
       usingExternalSeed = true;
       totalBytes = fileSizeSync(localTarGzPath);
     } else if (!pathExistsSync(archivePath) || fileSizeSync(archivePath) < 10 * 1024 * 1024) {
-      onProgress({
-        itemId: itemId,
-        phase: 'downloading',
-        percent: 0,
-        receivedMb: 0,
-        totalMb: estBytes / (1024 * 1024),
-        detail: `正在获取 Docker Hub 镜像清单 (${repo}:${tag})...`,
-      });
-      const tokUrl: string =
-        `https://auth.docker.io/token?service=registry.docker.io&scope=repository:${repo}:pull`;
-      const tokJson: string = await this.httpGetJsonText(tokUrl, {});
-      const tokParsed: DockerTokenResp = JSON.parse(tokJson) as DockerTokenResp;
-      const token: string = tokParsed.token ?? tokParsed.access_token ?? '';
-      if (token.length === 0) {
-        return 'ERR:获取 Docker Hub 认证令牌失败';
-      }
+      let downloadedOk: boolean = false;
+      let lastMirrorErr: string = '';
 
-      const indexUrl: string = `https://registry-1.docker.io/v2/${repo}/manifests/${tag}`;
-      const indexJson: string = await this.httpGetJsonText(indexUrl, {
-        'Authorization': `Bearer ${token}`,
-        'Accept': 'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json',
-      });
-      const indexParsed: DockerManifestResp = JSON.parse(indexJson) as DockerManifestResp;
-      let layers: DockerLayerEntry[] = indexParsed.layers ?? [];
-
-      if (layers.length === 0 && indexParsed.manifests && indexParsed.manifests.length > 0) {
-        let arm64Digest: string = '';
-        for (let i: number = 0; i < indexParsed.manifests.length; i++) {
-          const m: DockerManifestEntry = indexParsed.manifests[i];
-          if (m.platform && m.platform.architecture === 'arm64' && m.digest) {
-            arm64Digest = m.digest;
-            break;
+      for (let mIdx: number = 0; mIdx < OCI_MIRRORS.length; mIdx++) {
+        if (this.cancelRequested) {
+          return 'CANCELLED';
+        }
+        const ep: OciMirrorEndpoint = OCI_MIRRORS[mIdx];
+        try {
+          onProgress({
+            itemId: itemId,
+            phase: 'downloading',
+            percent: 0,
+            receivedMb: 0,
+            totalMb: estBytes / (1024 * 1024),
+            detail: `正在连接${ep.name}获取 ${label} 固件信息...`,
+          });
+          const tokUrl: string =
+            `${ep.authUrl}?service=${ep.service}&scope=repository:${repo}:pull`;
+          const tokJson: string = await this.httpGetJsonText(tokUrl, {});
+          const tokParsed: DockerTokenResp = JSON.parse(tokJson) as DockerTokenResp;
+          const token: string = tokParsed.token ?? tokParsed.access_token ?? '';
+          if (token.length === 0) {
+            throw new Error('获取下载令牌失败');
           }
-        }
-        if (arm64Digest.length === 0) {
-          return 'ERR:镜像清单中未找到 ARM64 版本';
-        }
-        const mUrl: string = `https://registry-1.docker.io/v2/${repo}/manifests/${arm64Digest}`;
-        const mJson: string = await this.httpGetJsonText(mUrl, {
-          'Authorization': `Bearer ${token}`,
-          'Accept': 'application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json',
-        });
-        const mParsed: DockerManifestResp = JSON.parse(mJson) as DockerManifestResp;
-        layers = mParsed.layers ?? [];
-      }
-      if (layers.length === 0 || !layers[0].digest) {
-        return 'ERR:镜像层列表为空';
-      }
 
-      // Download primary layer (Redroid 14 arm64 images are single-layer; multi-layer supported sequentially)
-      let sumSize: number = 0;
-      for (let i: number = 0; i < layers.length; i++) {
-        sumSize += layers[i].size ?? 0;
-      }
-      if (sumSize > 0) {
-        totalBytes = sumSize;
-      }
+          const indexUrl: string = `${ep.registry}/v2/${repo}/manifests/${tag}`;
+          const indexJson: string = await this.httpGetJsonText(indexUrl, {
+            'Authorization': `Bearer ${token}`,
+            'Accept': 'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.v2+json',
+          });
+          const indexParsed: DockerManifestResp = JSON.parse(indexJson) as DockerManifestResp;
+          let layers: DockerLayerEntry[] = indexParsed.layers ?? [];
 
-      let doneBytes: number = 0;
-      for (let i: number = 0; i < layers.length; i++) {
-        const layer: DockerLayerEntry = layers[i];
-        const digest: string = layer.digest ?? '';
-        const layerSize: number = layer.size ?? estBytes;
-        const dst: string = i === 0 ? archivePath : `${filesDir}/image_cache/${itemId}_layer${i}.tar.gz`;
-        const blobUrl: string = `https://registry-1.docker.io/v2/${repo}/blobs/${digest}`;
-        await this.downloadFileStreaming(
-          blobUrl,
-          dst,
-          layerSize,
-          (rec: number, _tot: number) => {
-            const cur: number = doneBytes + rec;
-            const tot: number = totalBytes > cur ? totalBytes : cur;
-            const pct: number = tot > 0 ? Math.min(95, Math.round((cur * 95) / tot)) : 0;
-            onProgress({
-              itemId: itemId,
-              phase: 'downloading',
-              percent: pct,
-              receivedMb: cur / (1024 * 1024),
-              totalMb: tot / (1024 * 1024),
-              detail: `正在下载 ${label} ${pct}%`,
+          if (layers.length === 0 && indexParsed.manifests && indexParsed.manifests.length > 0) {
+            let arm64Digest: string = '';
+            for (let i: number = 0; i < indexParsed.manifests.length; i++) {
+              const m: DockerManifestEntry = indexParsed.manifests[i];
+              if (m.platform && m.platform.architecture === 'arm64' && m.digest) {
+                arm64Digest = m.digest;
+                break;
+              }
+            }
+            if (arm64Digest.length === 0) {
+              throw new Error('未找到 ARM64 固件版本');
+            }
+            const mUrl: string = `${ep.registry}/v2/${repo}/manifests/${arm64Digest}`;
+            const mJson: string = await this.httpGetJsonText(mUrl, {
+              'Authorization': `Bearer ${token}`,
+              'Accept': 'application/vnd.docker.distribution.manifest.v2+json, application/vnd.oci.image.manifest.v1+json',
             });
-          },
-          { 'Authorization': `Bearer ${token}` }
-        );
-        doneBytes += layerSize;
+            const mParsed: DockerManifestResp = JSON.parse(mJson) as DockerManifestResp;
+            layers = mParsed.layers ?? [];
+          }
+          if (layers.length === 0 || !layers[0].digest) {
+            throw new Error('固件文件列表为空');
+          }
+
+          let sumSize: number = 0;
+          for (let i: number = 0; i < layers.length; i++) {
+            sumSize += layers[i].size ?? 0;
+          }
+          if (sumSize > 0) {
+            totalBytes = sumSize;
+          }
+
+          let doneBytes: number = 0;
+          for (let i: number = 0; i < layers.length; i++) {
+            const layer: DockerLayerEntry = layers[i];
+            const digest: string = layer.digest ?? '';
+            const layerSize: number = layer.size ?? estBytes;
+            const dst: string = i === 0 ? archivePath : `${filesDir}/image_cache/${itemId}_layer${i}.tar.gz`;
+            const blobUrl: string = `${ep.registry}/v2/${repo}/blobs/${digest}`;
+            await this.downloadFileStreaming(
+              blobUrl,
+              dst,
+              layerSize,
+              (rec: number, _tot: number) => {
+                const cur: number = doneBytes + rec;
+                const tot: number = totalBytes > cur ? totalBytes : cur;
+                const pct: number = tot > 0 ? Math.min(95, Math.round((cur * 95) / tot)) : 0;
+                onProgress({
+                  itemId: itemId,
+                  phase: 'downloading',
+                  percent: pct,
+                  receivedMb: cur / (1024 * 1024),
+                  totalMb: tot / (1024 * 1024),
+                  detail: `正在下载 ${label} (${ep.name}) ${pct}%`,
+                });
+              },
+              { 'Authorization': `Bearer ${token}` }
+            );
+            doneBytes += layerSize;
+          }
+          downloadedOk = true;
+          break;
+        } catch (err) {
+          const msg: string = formatErrorMsg(err);
+          if (this.cancelRequested || msg === 'CANCELLED') {
+            return 'CANCELLED';
+          }
+          lastMirrorErr = `${ep.name}: ${msg}`;
+        }
+      }
+
+      if (!downloadedOk) {
+        return `ERR:所有下载节点均失败（${lastMirrorErr}），请检查网络连接或使用本地导入`;
       }
     }
 
@@ -646,7 +727,7 @@ class ImageManagerService {
       percent: 96,
       receivedMb: totalBytes / (1024 * 1024),
       totalMb: totalBytes / (1024 * 1024),
-      detail: `正在解压 ${label} rootfs（请稍候）...`,
+      detail: `正在解压安装 ${label}（请稍候）...`,
     });
     await native.deleteManagedPathAsync(outDir);
     native.ensureDir(rootfsDir);
@@ -682,10 +763,85 @@ class ImageManagerService {
       receivedMb: totalBytes / (1024 * 1024),
       totalMb: totalBytes / (1024 * 1024),
       detail: usingExternalSeed
-        ? `${label} 已从本地镜像包导入沙盒`
-        : (keepArchive ? `${label} 已就绪（已保留安装包）` : `${label} 已就绪（已清理安装包）`),
+        ? `${label} 已完成本地导入安装`
+        : (keepArchive ? `${label} 已安装就绪（已保留安装包）` : `${label} 已安装就绪`),
     });
     return 'OK';
+  }
+
+  public async importLocalFirmware(
+    itemId: string,
+    srcUri: string,
+    filesDir: string,
+    onProgress: (p: ImageDownloadProgress) => void
+  ): Promise<string> {
+    if (this.activeItemId.length > 0) {
+      return 'ERR:已有正在进行的下载或导入任务，请稍候';
+    }
+    if (itemId !== 'redroid14' && itemId !== 'redroid14_3264') {
+      return 'ERR:不支持该固件类型的本地导入';
+    }
+    this.activeItemId = itemId;
+    this.cancelRequested = false;
+    const label: string = itemId === 'redroid14_3264' ? 'Android 14 兼容版（32/64位）' : 'Android 14 标准版（64位）';
+    const tmpArchive: string = `${filesDir}/image_cache/_import_${itemId}_${Date.now()}.tar.gz`;
+    const outDir: string = `${filesDir}/images/${itemId}`;
+    const rootfsDir: string = `${outDir}/rootfs`;
+    try {
+      native.ensureDir(`${filesDir}/image_cache`);
+      onProgress({
+        itemId: itemId,
+        phase: 'downloading',
+        percent: 10,
+        receivedMb: 0,
+        totalMb: 0,
+        detail: `正在读取本地固件包 (${label})...`,
+      });
+      copyFileSync(srcUri, tmpArchive);
+      const szMb: number = fileSizeSync(tmpArchive) / (1024 * 1024);
+      if (szMb < 10) {
+        try { fileIo.unlinkSync(tmpArchive); } catch (_e) {}
+        return 'ERR:所选文件体积过小，不是有效的 Android 系统固件包';
+      }
+      onProgress({
+        itemId: itemId,
+        phase: 'extracting',
+        percent: 55,
+        receivedMb: szMb,
+        totalMb: szMb,
+        detail: `正在解压安装 ${label} (${szMb.toFixed(0)} MB)...`,
+      });
+      await native.deleteManagedPathAsync(outDir);
+      native.ensureDir(rootfsDir);
+      const extRes: string = await native.extractTarGzAsync(tmpArchive, rootfsDir);
+      try { fileIo.unlinkSync(tmpArchive); } catch (_e) {}
+      if (!extRes.startsWith('OK')) {
+        return extRes;
+      }
+      if (!pathExistsSync(`${rootfsDir}/system/build.prop`)) {
+        await native.deleteManagedPathAsync(outDir);
+        return 'ERR:解压后未检测到有效 Android 系统文件，请确认固件包格式正确';
+      }
+      if (itemId === 'redroid14_3264' && !pathExistsSync(`${rootfsDir}/system/bin/app_process32`)) {
+        await native.deleteManagedPathAsync(outDir);
+        return 'ERR:所选固件包不包含 32 位运行组件，请选择标准版导入或使用 32/64 位固件包';
+      }
+      writeTextFileSync(`${outDir}/.ready`, `imported=${Date.now()}\n`);
+      onProgress({
+        itemId: itemId,
+        phase: 'done',
+        percent: 100,
+        receivedMb: szMb,
+        totalMb: szMb,
+        detail: `${label} 本地导入完成`,
+      });
+      return 'OK';
+    } catch (e) {
+      try { fileIo.unlinkSync(tmpArchive); } catch (_e2) {}
+      return `ERR:本地导入失败：${formatErrorMsg(e)}`;
+    } finally {
+      this.activeItemId = '';
+    }
   }
 
   public async downloadAndInstall(
@@ -709,7 +865,7 @@ class ImageManagerService {
           REDROID14_64_TAG,
           REDROID14_64_EST_BYTES,
           'redroid14_64only_layer0.tar.gz',
-          'Redroid 14（纯 64 位）',
+          'Android 14 标准版（64 位）',
           filesDir,
           '',
           keepArchive,
@@ -724,7 +880,7 @@ class ImageManagerService {
           REDROID14_3264_TAG,
           REDROID14_3264_EST_BYTES,
           'redroid14_3264_layer0.tar.gz',
-          'Redroid 14（支持 32/64 位）',
+          'Android 14 兼容版（32/64 位）',
           filesDir,
           `${androidDir}/rootfs14_3264.tar.gz`,
           keepArchive,

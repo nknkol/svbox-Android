@@ -3240,7 +3240,7 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
             useSandboxTar3264 = true;
             rootfs = imgRedroid3264;
         } else {
-            return "未找到 Redroid 14 (32/64位) 镜像，请先在镜像管理中下载安装";
+            return "尚未下载 Android 14 兼容版（32/64位）系统固件，请先下载或导入固件后再启动";
         }
     } else if (chosenBaseImage == "aosp14_play" && hasUsableSandboxRootfs(imgAospPlay)) {
         rootfs = imgAospPlay;
@@ -3253,7 +3253,7 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
             useSandboxTar = true;
             rootfs = sandboxRootfs;
         } else {
-            return "未找到 Android 14 系统镜像，请先下载 Redroid 14 镜像";
+            return "尚未下载 Android 14 系统固件，请先下载或导入固件后再启动";
         }
     }
     (void)imgRedroid3264Ready;
