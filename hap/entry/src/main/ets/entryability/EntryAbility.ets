@@ -30,6 +30,8 @@ export default class EntryAbility extends UIAbility {
     const rawGms: Object | undefined = want.parameters ? want.parameters['enableGms'] : undefined;
     const rawForm: Object | undefined = want.parameters ? want.parameters['deviceForm'] : undefined;
     const rawInstId: Object | undefined = want.parameters ? want.parameters['instanceId'] : undefined;
+    const rawShareApk: Object | undefined = want.parameters ? want.parameters['shareApk'] : undefined;
+    const rawStopInst: Object | undefined = want.parameters ? want.parameters['stopInstance'] : undefined;
     const autoStr: string = typeof rawAuto === 'string' ? rawAuto : '';
     const uiModeStr: string = typeof rawUiMode === 'string' ? rawUiMode : '';
     const gpuStr: string = typeof rawGpu === 'string' ? rawGpu : '';
@@ -57,15 +59,36 @@ export default class EntryAbility extends UIAbility {
 
     if (setHzStr.length > 0 && autoStr.length === 0) {
       const hz: number = Number(setHzStr);
-      if (hz === 60 || hz === 90 || hz === 120) {
+      if (hz === 30 || hz === 45 || hz === 60 || hz === 90 || hz === 120) {
         AppStorage.setOrCreate<number>('refreshRate', hz);
         native.setRefreshRate(hz);
       }
       return;
     }
 
+    const shareApkStr: string = typeof rawShareApk === 'string' ? rawShareApk : '';
+    const stopInstStr: string = typeof rawStopInst === 'string' ? rawStopInst : '';
+    if (shareApkStr.length > 0 && autoStr.length === 0) {
+      native.addSharedAppAsync(this.context.filesDir, shareApkStr, '').catch(() => {});
+      return;
+    }
+    if (stopInstStr.length > 0 && autoStr.length === 0) {
+      native.sendInstanceCtrlAsync(this.context.tempDir, stopInstStr, 'STOP', 15000).catch(() => {});
+      return;
+    }
+
     if (cmdStr.length > 0 && autoStr.length === 0) {
-      native.runGuestCmd(cmdStr, cmdOutStr);
+      if (native.getStatus(false).running && instIdStr.length === 0) {
+        native.runGuestCmd(cmdStr, cmdOutStr);
+      } else {
+        const targetId: string = instIdStr.length > 0 ? instIdStr : 'inst_0';
+        native.sendInstanceCtrlAsync(
+          this.context.tempDir,
+          targetId,
+          `GUEST_CMD ${cmdOutStr}\t${cmdStr}`,
+          30000
+        ).catch(() => {});
+      }
       return;
     }
     if (dumpStr.length > 0 && autoStr.length === 0) {
@@ -124,7 +147,7 @@ export default class EntryAbility extends UIAbility {
     }
     if (hzStr.length > 0) {
       const hz: number = Number(hzStr);
-      if (hz === 60 || hz === 90 || hz === 120) {
+      if (hz === 30 || hz === 45 || hz === 60 || hz === 90 || hz === 120) {
         AppStorage.setOrCreate<number>('refreshRate', hz);
         AppStorage.setOrCreate<number>('requestedRefreshRate', hz);
       }

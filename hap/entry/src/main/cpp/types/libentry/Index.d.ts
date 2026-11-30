@@ -99,7 +99,8 @@ export const setInstanceConfig: (
   adbPort: number,
   enableGms?: boolean,
   gmsMode?: string,
-  baseImageId?: string
+  baseImageId?: string,
+  useSharedApps?: boolean
 ) => boolean;
 export const getActiveInstanceId: () => string;
 export const getInstanceDiskMb: (filesDir: string, dataSubdir: string) => number;
@@ -183,3 +184,22 @@ export const notifyWindowActive: (slot: number, active: boolean) => boolean;
 export const setCtrlVHandler: (slot: number, cb: (slot: number) => void) => boolean;
 export const clearCtrlVHandler: (slot: number) => boolean;
 export const getStatus: (includeTelemetry?: boolean) => RuntimeStatus;
+export const listRunningInstances: (sandboxTempDir: string) => string;
+export const sendInstanceCtrlAsync: (
+  sandboxTempDir: string,
+  instanceId: string,
+  cmd: string,
+  timeoutMs?: number
+) => Promise<string>;
+export const isStopRequestedByCtrl: () => boolean;
+export const addSharedAppAsync: (filesDir: string, srcPath: string, hintLabel?: string) => Promise<string>;
+export const shareInstanceAppAsync: (
+  filesDir: string,
+  dataSubdir: string,
+  pkg: string,
+  hintLabel?: string
+) => Promise<string>;
+export const removeSharedApp: (filesDir: string, pkg: string) => string;
+export const listSharedApps: (filesDir: string) => string;
+export const listInstanceUserApps: (filesDir: string, dataSubdir: string) => string;
+export const getSharedPkgDir: (filesDir: string, pkg: string) => string;

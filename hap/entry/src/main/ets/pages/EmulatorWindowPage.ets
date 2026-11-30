@@ -344,7 +344,7 @@ struct EmulatorWindowPage {
     const filesDir: string = this.sandboxFilesDir.length > 0
       ? this.sandboxFilesDir : '/data/storage/el2/base/haps/entry/files';
     const inst: DeviceInstance | undefined = this.emuInstanceId.length > 0
-      ? instanceManager.getById(filesDir, this.emuInstanceId)
+      ? instanceManager.getFreshById(filesDir, this.emuInstanceId)
       : instanceManager.getAll(filesDir)[0];
     if (inst) {
       this.dispW = inst.width;
@@ -364,7 +364,7 @@ struct EmulatorWindowPage {
         native.setInstanceConfig(
           inst.id, inst.dataSubdir, inst.dpi, inst.enableAudio,
           inst.enableRoot, inst.deviceBrand, inst.deviceModel, inst.adbPort,
-          inst.enableGms, inst.gmsMode, inst.baseImageId
+          inst.enableGms, inst.gmsMode, inst.baseImageId, inst.useSharedApps
         );
         native.setResourceConfig(inst.profile, '', inst.memLimitMb, inst.diskLimitGb, inst.cpuCores);
         native.setGpuMode(inst.gpuMode);
@@ -419,7 +419,8 @@ struct EmulatorWindowPage {
             this.applyGuestRotation(guestRot, true);
           }
         }
-        if ((cur.refreshRate === 60 || cur.refreshRate === 90 || cur.refreshRate === 120) &&
+        if ((cur.refreshRate === 30 || cur.refreshRate === 45 || cur.refreshRate === 60 ||
+             cur.refreshRate === 90 || cur.refreshRate === 120) &&
             this.refreshRate !== cur.refreshRate) {
           this.refreshRate = cur.refreshRate;
         }
@@ -432,6 +433,13 @@ struct EmulatorWindowPage {
         }
         if (!cur.running) {
           this.notifiedZygoteErr = false;
+          if (native.isStopRequestedByCtrl()) {
+            try {
+              const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+              ctx.terminateSelf().catch(() => {});
+            } catch (_e) {
+            }
+          }
         }
       } catch (_e) {
       }
@@ -503,6 +511,7 @@ struct EmulatorWindowPage {
           bundleName: 'org.svbox.android',
           abilityName: 'AppWindowAbility',
           parameters: {
+            'instanceId': this.emuInstanceId.length > 0 ? this.emuInstanceId : 'inst_0',
             'androidPkg': targetPkg,
             'androidComp': targetComp,
             'androidLabel': label,

@@ -14,6 +14,7 @@ add_subdirectory(
 add_library(entry SHARED
     napi_init.cpp
     android_runtime.cpp
+    shared_app_pool.cpp
     userspace_exec.cpp
     userspace_exec_tramp.S
     xz_tiny.cpp

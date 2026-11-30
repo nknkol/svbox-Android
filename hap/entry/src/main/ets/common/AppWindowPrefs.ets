@@ -9,14 +9,16 @@ export interface ResolutionPresetItem {
 }
 
 export const RESOLUTION_PRESETS: ResolutionPresetItem[] = [
+  { label: '540×960 轻量竖', key: '540x960', w: 540, h: 960 },
   { label: '720×1280 竖', key: '720x1280', w: 720, h: 1280 },
   { label: '1080×1920 竖', key: '1080x1920', w: 1080, h: 1920 },
+  { label: '960×540 轻量横', key: '960x540', w: 960, h: 540 },
   { label: '1280×720 横', key: '1280x720', w: 1280, h: 720 },
   { label: '1600×900 横', key: '1600x900', w: 1600, h: 900 },
   { label: '1920×1080 横', key: '1920x1080', w: 1920, h: 1080 },
 ];
 
-export const REFRESH_RATES: number[] = [60, 90, 120];
+export const REFRESH_RATES: number[] = [30, 45, 60, 90, 120];
 
 export interface AndroidAppItem {
   packageName: string;

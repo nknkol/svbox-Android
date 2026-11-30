@@ -18,6 +18,7 @@
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace SchedQos {
 
@@ -360,7 +361,8 @@ std::string ResolveCpuset(const std::string& profile,
                           const std::string& customCpuset,
                           int32_t targetCores,
                           int32_t* outNice,
-                          std::string* outSched) {
+                          std::string* outSched,
+                          int32_t instanceSlot) {
     if (outNice) *outNice = 0x7fffffff;
     if (outSched) outSched->clear();
     if (!customCpuset.empty()) {
@@ -451,11 +453,25 @@ std::string ResolveCpuset(const std::string& profile,
     appendUnique(allowed);
 
     if (static_cast<int32_t>(ranked.size()) > want) {
-        ranked.resize(static_cast<size_t>(want));
+        // Stagger core slices across concurrent multi-open instances so multiple
+        // low-core instances (e.g. 1-core / 2-core game windows) spread across
+        // distinct host cores instead of colliding on the same cores.
+        if (instanceSlot > 0 && want < static_cast<int32_t>(ranked.size())) {
+            const size_t poolSz = ranked.size();
+            const size_t offset = (static_cast<size_t>(instanceSlot) * static_cast<size_t>(want)) % poolSz;
+            std::vector<int32_t> slice;
+            slice.reserve(static_cast<size_t>(want));
+            for (int32_t k = 0; k < want; ++k) {
+                slice.push_back(ranked[(offset + static_cast<size_t>(k)) % poolSz]);
+            }
+            ranked = std::move(slice);
+        } else {
+            ranked.resize(static_cast<size_t>(want));
+        }
     }
     std::string result = FormatCpuList(ranked);
-    OB_LOG_INFO("SvboxQos", "ResolveCpuset(profile=" QOS_FMT_S ", target=" QOS_FMT_D ", host=" QOS_FMT_D "c) -> " QOS_FMT_S,
-                p.c_str(), targetCores, total, result.c_str());
+    OB_LOG_INFO("SvboxQos", "ResolveCpuset(profile=" QOS_FMT_S ", target=" QOS_FMT_D ", slot=" QOS_FMT_D ", host=" QOS_FMT_D "c) -> " QOS_FMT_S,
+                p.c_str(), targetCores, instanceSlot, total, result.c_str());
     return result;
 }
 
@@ -732,9 +748,12 @@ int ReassertFastAffinity(const std::string& profile,
         closedir(td);
     }
 
-    // 2. Same-UID child container processes (svbox / surfaceflinger / hwcomposer / games)
+    // 2. Descendant container processes of THIS host process only (never clobber
+    // sibling concurrent instances' cpusets in multi-instance PC mode).
     const uid_t myUid = getuid();
     const pid_t myPid = getpid();
+    std::unordered_map<pid_t, pid_t> ppidMap;
+    std::vector<pid_t> sameUidPids;
     if (DIR* pd = opendir("/proc")) {
         struct dirent* pent = nullptr;
         while ((pent = readdir(pd)) != nullptr) {
@@ -745,19 +764,50 @@ int ReassertFastAffinity(const std::string& profile,
             snprintf(ppath, sizeof(ppath), "/proc/%d", static_cast<int>(pid));
             struct stat st = {};
             if (stat(ppath, &st) != 0 || st.st_uid != myUid) continue;
-            char tdirPath[80];
-            snprintf(tdirPath, sizeof(tdirPath), "/proc/%d/task", static_cast<int>(pid));
-            if (DIR* td = opendir(tdirPath)) {
-                struct dirent* tent = nullptr;
-                while ((tent = readdir(td)) != nullptr) {
-                    if (tent->d_name[0] < '1' || tent->d_name[0] > '9') continue;
-                    pid_t tid = static_cast<pid_t>(std::atoi(tent->d_name));
-                    if (tid > 0 && maybePinTid(tid)) ++repinned;
+            char statPath[80];
+            snprintf(statPath, sizeof(statPath), "/proc/%d/stat", static_cast<int>(pid));
+            if (FILE* sf = fopen(statPath, "r")) {
+                char sbuf[512] = {};
+                size_t sn = fread(sbuf, 1, sizeof(sbuf) - 1, sf);
+                fclose(sf);
+                sbuf[sn] = '\0';
+                char* rp = std::strrchr(sbuf, ')');
+                if (rp) {
+                    char stateCh = 0;
+                    int pp = 0;
+                    if (sscanf(rp + 1, " %c %d", &stateCh, &pp) == 2 && pp > 0) {
+                        ppidMap[pid] = static_cast<pid_t>(pp);
+                        sameUidPids.push_back(pid);
+                    }
                 }
-                closedir(td);
             }
         }
         closedir(pd);
+    }
+    auto isDescendant = [&](pid_t pid) -> bool {
+        pid_t cur = pid;
+        for (int depth = 0; depth < 32; ++depth) {
+            auto it = ppidMap.find(cur);
+            if (it == ppidMap.end()) return false;
+            if (it->second == myPid) return true;
+            if (it->second <= 1 || it->second == cur) return false;
+            cur = it->second;
+        }
+        return false;
+    };
+    for (pid_t pid : sameUidPids) {
+        if (!isDescendant(pid)) continue;
+        char tdirPath[80];
+        snprintf(tdirPath, sizeof(tdirPath), "/proc/%d/task", static_cast<int>(pid));
+        if (DIR* td = opendir(tdirPath)) {
+            struct dirent* tent = nullptr;
+            while ((tent = readdir(td)) != nullptr) {
+                if (tent->d_name[0] < '1' || tent->d_name[0] > '9') continue;
+                pid_t tid = static_cast<pid_t>(std::atoi(tent->d_name));
+                if (tid > 0 && maybePinTid(tid)) ++repinned;
+            }
+            closedir(td);
+        }
     }
 
     g_affinitySweepBusy.store(false, std::memory_order_release);

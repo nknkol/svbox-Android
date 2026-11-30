@@ -72,11 +72,49 @@ export default class MyAbilityStage extends AbilityStage {
     this.stageGuestRawfileBundle();
   }
 
+  private sanitizeInstanceKey(raw: Object | undefined): string {
+    const s: string = typeof raw === 'string' && raw.length > 0 ? raw : 'inst_0';
+    let out: string = '';
+    for (let i: number = 0; i < s.length; i++) {
+      const ch: string = s.charAt(i);
+      const code: number = s.charCodeAt(i);
+      const ok: boolean = (code >= 48 && code <= 57) || (code >= 65 && code <= 90) ||
+        (code >= 97 && code <= 122) || ch === '_' || ch === '-';
+      if (ok) {
+        out += ch;
+      }
+    }
+    if (out.length === 0) return 'inst_0';
+    if (out.length <= 24) return out;
+    let h: number = 2166136261;
+    for (let i: number = 0; i < out.length; i++) {
+      h ^= out.charCodeAt(i);
+      h = Math.imul(h, 16777619) >>> 0;
+    }
+    return `i_${h.toString(16)}_${out.substring(out.length - 8)}`;
+  }
+
+  onNewProcessRequest(want: Want): string {
+    if (want.abilityName === 'EmulatorWindowAbility' || want.abilityName === 'AppWindowAbility') {
+      const instKey: string = this.sanitizeInstanceKey(want.parameters ? want.parameters['instanceId'] : undefined);
+      const procTag: string = `emu_${instKey}`;
+      hilog.info(0x0000, TAG, 'onNewProcessRequest %{public}s -> %{public}s', want.abilityName ?? '', procTag);
+      return procTag;
+    }
+    return 'main';
+  }
+
   onAcceptWant(want: Want): string {
+    const instKey: string = this.sanitizeInstanceKey(want.parameters ? want.parameters['instanceId'] : undefined);
+    if (want.abilityName === 'EmulatorWindowAbility') {
+      const key: string = `svbox_emu_${instKey}`;
+      hilog.info(0x0000, TAG, 'onAcceptWant EmulatorWindowAbility -> %{public}s', key);
+      return key;
+    }
     if (want.abilityName === 'AppWindowAbility') {
       const rawPkg: Object | undefined = want.parameters ? want.parameters['androidPkg'] : undefined;
       const pkg: string = typeof rawPkg === 'string' && rawPkg.length > 0 ? rawPkg : 'default';
-      const key: string = `svbox_app_${pkg}`;
+      const key: string = `svbox_app_${instKey}_${pkg}`;
       hilog.info(0x0000, TAG, 'onAcceptWant AppWindowAbility -> %{public}s', key);
       return key;
     }
