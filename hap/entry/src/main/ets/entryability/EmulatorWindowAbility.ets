@@ -211,7 +211,7 @@ export default class EmulatorWindowAbility extends UIAbility {
       if (daemonClient.isRunning(this.instanceId)) {
         native.daemonSetDisplayVisible(this.instanceId, 0, true);
         native.daemonNotifyWindowActive(this.instanceId, 0, true);
-        hostImeManager.setWindowActive(0, true);
+        hostImeManager.setWindowActive(0, true, this.instanceId);
         native.daemonWmRpcAsync(this.instanceId, 'FOCUS_DISPLAY 0').catch(() => {});
       }
     } catch (_e) {
@@ -223,7 +223,7 @@ export default class EmulatorWindowAbility extends UIAbility {
       if (daemonClient.isRunning(this.instanceId)) {
         native.daemonSetDisplayVisible(this.instanceId, 0, true);
         native.daemonNotifyWindowActive(this.instanceId, 0, true);
-        hostImeManager.setWindowActive(0, true);
+        hostImeManager.setWindowActive(0, true, this.instanceId);
         native.daemonWmRpcAsync(this.instanceId, 'FOCUS_DISPLAY 0').catch(() => {});
       }
     } catch (_e) {
@@ -232,7 +232,7 @@ export default class EmulatorWindowAbility extends UIAbility {
 
   onBackground(): void {
     try {
-      hostImeManager.setWindowActive(0, false);
+      hostImeManager.setWindowActive(0, false, this.instanceId);
       if (daemonClient.isRunning(this.instanceId)) {
         native.daemonNotifyWindowActive(this.instanceId, 0, false);
         native.daemonSetDisplayVisible(this.instanceId, 0, false);
@@ -246,7 +246,7 @@ export default class EmulatorWindowAbility extends UIAbility {
       const win: window.Window = windowStage.getMainWindowSync();
       this.mainWindow = win;
       registerSlotWindow(0, win);
-      hostImeManager.registerWindow(0, win, EMU_TOP_BAR_VP);
+      hostImeManager.registerWindow(0, win, EMU_TOP_BAR_VP, this.instanceId);
 
       const inst: DeviceInstance | undefined = instanceManager.getById(this.context.filesDir, this.instanceId);
       const cfg: InstanceConfig = instanceConfigStore.get(this.context.filesDir);
@@ -273,10 +273,10 @@ export default class EmulatorWindowAbility extends UIAbility {
         if (!daemonClient.isRunning(this.instanceId)) return;
         if (ev === window.WindowEventType.WINDOW_ACTIVE) {
           native.daemonNotifyWindowActive(this.instanceId, 0, true);
-          hostImeManager.setWindowActive(0, true);
+          hostImeManager.setWindowActive(0, true, this.instanceId);
         } else if (ev === window.WindowEventType.WINDOW_INACTIVE) {
           native.daemonNotifyWindowActive(this.instanceId, 0, false);
-          hostImeManager.setWindowActive(0, false);
+          hostImeManager.setWindowActive(0, false, this.instanceId);
         }
       });
       try {
@@ -346,7 +346,7 @@ export default class EmulatorWindowAbility extends UIAbility {
       }
       this.displayChangeListener = undefined;
     }
-    hostImeManager.unregisterWindow(0);
+    hostImeManager.unregisterWindow(0, this.instanceId);
     unregisterSlotWindow(0);
     daemonClient.removeFromStandalone(this.instanceId);
   }

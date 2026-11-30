@@ -215,6 +215,10 @@ std::string BuildLocalStatusJson(const std::string& instanceId, bool syncTelemet
 
 std::string BuildLocalImeStateJson() {
     auto st = AndroidRuntime::Instance().GetImeState();
+    float tapX = -1.0f, tapY = -1.0f;
+    InputBridge::Instance().GetLastPointerPos(st.slot, tapX, tapY);
+    int32_t statsSlot = (st.cursorSlot >= 0) ? st.cursorSlot : st.slot;
+    auto ds = AndroidRuntime::Instance().GetDisplayStats(statsSlot);
     std::ostringstream oss;
     oss << "{"
         << "\"seq\":" << st.seq << ","
@@ -228,6 +232,10 @@ std::string BuildLocalImeStateJson() {
         << "\"cursorX\":" << st.cursorX << ","
         << "\"cursorY\":" << st.cursorY << ","
         << "\"cursorH\":" << st.cursorH << ","
+        << "\"lastTapX\":" << static_cast<int32_t>(tapX) << ","
+        << "\"lastTapY\":" << static_cast<int32_t>(tapY) << ","
+        << "\"dispW\":" << ds.width << ","
+        << "\"dispH\":" << ds.height << ","
         << "\"pkg\":\"" << JsonEscape(st.pkg) << "\""
         << "}";
     return oss.str();
@@ -421,7 +429,8 @@ void StartChildFastInputServer(const std::string& sockPath) {
             } else if (pkt.kind == kFastOhosKey) {
                 bool down = pkt.arg1 != 0;
                 if (!InputBridge::Instance().ShouldSuppressKeyForHostIme(pkt.slot, pkt.arg0, down)) {
-                    if (!InputBridge::Instance().HandleKeymapKey(pkt.slot, pkt.arg0, down)) {
+                    bool imeActive = InputBridge::Instance().IsHostImeActive(pkt.slot);
+                    if (imeActive || !InputBridge::Instance().HandleKeymapKey(pkt.slot, pkt.arg0, down)) {
                         InputBridge::Instance().InjectOhosKey(pkt.arg0, down);
                     }
                 }
@@ -707,7 +716,8 @@ int OnDaemonRemoteRequest(uint32_t code, const OHIPCParcel* data, OHIPCParcel* r
             int32_t keyCode = SafeReadInt(data, 0);
             bool down = SafeReadInt(data, 0) != 0;
             if (!InputBridge::Instance().ShouldSuppressKeyForHostIme(slot, keyCode, down)) {
-                if (!InputBridge::Instance().HandleKeymapKey(slot, keyCode, down)) {
+                bool imeActive = InputBridge::Instance().IsHostImeActive(slot);
+                if (imeActive || !InputBridge::Instance().HandleKeymapKey(slot, keyCode, down)) {
                     InputBridge::Instance().InjectOhosKey(keyCode, down);
                 }
             }
@@ -1669,7 +1679,8 @@ void DaemonManager::SendOhosKey(const std::string& instanceId, int32_t slot, int
     if (!d) return;
     if (d->isLocal) {
         if (!InputBridge::Instance().ShouldSuppressKeyForHostIme(slot, keyCode, down)) {
-            if (!InputBridge::Instance().HandleKeymapKey(slot, keyCode, down)) {
+            bool imeActive = InputBridge::Instance().IsHostImeActive(slot);
+            if (imeActive || !InputBridge::Instance().HandleKeymapKey(slot, keyCode, down)) {
                 InputBridge::Instance().InjectOhosKey(keyCode, down);
             }
         }
