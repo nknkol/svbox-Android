@@ -3,6 +3,8 @@ import { pasteboard } from '@kit.BasicServicesKit';
 import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import native from 'libentry.so';
+import { daemonClient } from './DaemonClient';
+import { notificationBridge } from './NotificationBridge';
 
 const TAG: string = 'SvboxInputBridge';
 
@@ -15,6 +17,27 @@ export type CrossAppLaunchHandler = (pkg: string, comp: string, label: string, t
 let gLastSyncedClip: string = '';
 let gLastCtrlVPasteMs: number = 0;
 let gCrossAppLaunchHandler: CrossAppLaunchHandler | undefined = undefined;
+
+function resolveTargetInstanceId(instanceId?: string): string {
+  if (instanceId && instanceId.length > 0) return instanceId;
+  const list = daemonClient.listRunning();
+  if (list.length > 0) return list[0].instanceId;
+  return 'inst_0';
+}
+
+function isDaemonWmReady(instanceId?: string): boolean {
+  const id: string = resolveTargetInstanceId(instanceId);
+  if (daemonClient.getStatus(id, false).wmAgentReady) return true;
+  return native.isWmAgentReady();
+}
+
+async function execWmRpc(cmd: string, instanceId?: string): Promise<string> {
+  const id: string = resolveTargetInstanceId(instanceId);
+  if (daemonClient.isRunning(id)) {
+    return await native.daemonWmRpcAsync(id, cmd);
+  }
+  return await native.wmRpcAsync(cmd);
+}
 
 function delayMs(ms: number): Promise<void> {
   return new Promise<void>((resolve: () => void): void => {
@@ -62,15 +85,16 @@ export async function readHostClipboardText(retryOnDeny: boolean = false): Promi
 
 export async function syncHostClipboardToAndroid(
   force: boolean = false,
-  retryOnDeny: boolean = false
+  retryOnDeny: boolean = false,
+  instanceId?: string
 ): Promise<string> {
-  if (!native.isWmAgentReady()) return '';
+  if (!isDaemonWmReady(instanceId)) return '';
   try {
     const txt: string = await readHostClipboardText(retryOnDeny);
     if (txt.length === 0) return '';
     if (!force && txt === gLastSyncedClip) return txt;
     gLastSyncedClip = txt;
-    await native.wmRpcAsync(`SET_CLIPBOARD ${utf8ToBase64(txt)}`);
+    await execWmRpc(`SET_CLIPBOARD ${utf8ToBase64(txt)}`, instanceId);
     return txt;
   } catch (err) {
     hilog.warn(0x0000, TAG, 'syncHostClipboardToAndroid failed: %{public}s', String(err));
@@ -92,11 +116,11 @@ export async function applyAndroidClipboardToHost(b64: string): Promise<void> {
   }
 }
 
-export async function sendTextToAndroid(displaySlot: number, text: string): Promise<boolean> {
-  if (!native.isWmAgentReady() || text.length === 0) return false;
+export async function sendTextToAndroid(displaySlot: number, text: string, instanceId?: string): Promise<boolean> {
+  if (!isDaemonWmReady(instanceId) || text.length === 0) return false;
   try {
     gLastSyncedClip = text;
-    const raw: string = await native.wmRpcAsync(`INPUT_TEXT ${displaySlot} ${utf8ToBase64(text)}`);
+    const raw: string = await execWmRpc(`INPUT_TEXT ${displaySlot} ${utf8ToBase64(text)}`, instanceId);
     return raw.indexOf('"ok":true') >= 0;
   } catch (err) {
     hilog.warn(0x0000, TAG, 'sendTextToAndroid failed: %{public}s', String(err));
@@ -109,12 +133,12 @@ export async function sendTextToAndroid(displaySlot: number, text: string): Prom
  * Uses Ctrl+V (KEYCODE_V + META_CTRL_ON) which works universally across EditText,
  * Android System WebView / Chromium (e.g. Google login), Compose, and Terminal apps.
  */
-export async function pasteHostClipboardToAndroid(displaySlot: number): Promise<boolean> {
-  if (!native.isWmAgentReady()) return false;
+export async function pasteHostClipboardToAndroid(displaySlot: number, instanceId?: string): Promise<boolean> {
+  if (!isDaemonWmReady(instanceId)) return false;
   try {
-    const txt: string = await syncHostClipboardToAndroid(true, false);
+    const txt: string = await syncHostClipboardToAndroid(true, false, instanceId);
     if (txt.length === 0) return false;
-    await native.wmRpcAsync(`SEND_KEY_COMBO ${displaySlot} ${ANDROID_KEYCODE_V} ${ANDROID_META_CTRL_LEFT_ON}`);
+    await execWmRpc(`SEND_KEY_COMBO ${displaySlot} ${ANDROID_KEYCODE_V} ${ANDROID_META_CTRL_LEFT_ON}`, instanceId);
     return true;
   } catch (err) {
     hilog.warn(0x0000, TAG, 'pasteHostClipboardToAndroid failed: %{public}s', String(err));
@@ -122,25 +146,18 @@ export async function pasteHostClipboardToAndroid(displaySlot: number): Promise<
   }
 }
 
-/**
- * Paste triggered by physical Ctrl+V inside a focused emulator/app window.
- * HarmonyOS pasteboard_service grants temporary clipboard read authorization during
- * Ctrl+V (IsCtrlVProcess). We sync HarmonyOS -> Android BEFORE injecting Ctrl+V into
- * Android, and still inject Ctrl+V even if host clipboard is empty so intra-Android
- * copy/paste continues to work seamlessly.
- */
-export async function pasteFromCtrlV(displaySlot: number): Promise<boolean> {
+export async function pasteFromCtrlV(displaySlot: number, instanceId?: string): Promise<boolean> {
   const now: number = Date.now();
   if (now - gLastCtrlVPasteMs < 120) {
     return true;
   }
   gLastCtrlVPasteMs = now;
-  if (!native.isWmAgentReady()) return false;
+  if (!isDaemonWmReady(instanceId)) return false;
   try {
-    const txt: string = await syncHostClipboardToAndroid(true, true);
+    const txt: string = await syncHostClipboardToAndroid(true, true, instanceId);
     hilog.info(0x0000, TAG, 'pasteFromCtrlV slot=%{public}d hostClipLen=%{public}d',
       displaySlot, txt.length);
-    await native.wmRpcAsync(`SEND_KEY_COMBO ${displaySlot} ${ANDROID_KEYCODE_V} ${ANDROID_META_CTRL_LEFT_ON}`);
+    await execWmRpc(`SEND_KEY_COMBO ${displaySlot} ${ANDROID_KEYCODE_V} ${ANDROID_META_CTRL_LEFT_ON}`, instanceId);
     return true;
   } catch (err) {
     hilog.warn(0x0000, TAG, 'pasteFromCtrlV failed: %{public}s', String(err));
@@ -198,11 +215,16 @@ export function registerCrossAppLaunchHandler(handler: CrossAppLaunchHandler | u
   gCrossAppLaunchHandler = handler;
 }
 
-export function pollSharedWmEvents(): void {
-  if (!native.isWmAgentReady()) return;
+export function pollSharedWmEvents(
+  instanceId?: string,
+  fallbackCrossApp?: CrossAppLaunchHandler
+): void {
+  const id: string = resolveTargetInstanceId(instanceId);
+  const runningDaemon: boolean = daemonClient.isRunning(id);
+  if (!runningDaemon && !native.isWmAgentReady()) return;
   try {
-    const raw: string = native.pollWmEvents();
-    if (!raw || raw === '[]') return;
+    const raw: string = runningDaemon ? native.daemonPollWmEvents(id) : native.pollWmEvents();
+    if (!raw || raw.length <= 2 || raw === '[]') return;
     const items: Record<string, Object>[] = JSON.parse(raw) as Record<string, Object>[];
     for (let i: number = 0; i < items.length; i++) {
       const ev: Record<string, Object> = items[i];
@@ -212,15 +234,25 @@ export function pollSharedWmEvents(): void {
         if (b64.length > 0) {
           applyAndroidClipboardToHost(b64);
         }
-      } else if (evName === 'CROSS_APP_LAUNCH' && gCrossAppLaunchHandler) {
-        const pkg: string = String(ev['packageName'] ?? '');
-        if (pkg.length > 0) {
-          gCrossAppLaunchHandler(
-            pkg,
-            String(ev['component'] ?? ''),
-            String(ev['label'] ?? pkg),
-            Number(ev['taskId'] ?? -1)
-          );
+      } else if (evName === 'NOTIFICATION_POSTED') {
+        notificationBridge.onAndroidNotificationPosted(
+          id,
+          String(ev['key'] ?? ''),
+          String(ev['pkg'] ?? ''),
+          String(ev['appName'] ?? ''),
+          String(ev['title'] ?? ''),
+          String(ev['text'] ?? '')
+        );
+      } else if (evName === 'NOTIFICATION_REMOVED') {
+        notificationBridge.onAndroidNotificationRemoved(String(ev['key'] ?? ''));
+      } else if (evName === 'CROSS_APP_LAUNCH') {
+        const pkg: string = String(ev['packageName'] ?? ev['pkg'] ?? '');
+        const comp: string = String(ev['component'] ?? ev['comp'] ?? '');
+        const label: string = String(ev['label'] ?? pkg);
+        const taskId: number = Number(ev['taskId'] ?? -1);
+        const handler: CrossAppLaunchHandler | undefined = gCrossAppLaunchHandler ?? fallbackCrossApp;
+        if (pkg.length > 0 && handler) {
+          handler(pkg, comp, label, taskId);
         }
       }
     }

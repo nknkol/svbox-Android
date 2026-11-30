@@ -145,7 +145,7 @@ export default class AppWindowAbility extends UIAbility {
         hostImeManager.registerWindow(curSlot, win, 38);
       }
 
-      const globalHz: number = AppStorage.get<number>('refreshRate') ?? 60;
+      const globalHz: number = AppStorage.get<number>('refreshRate') ?? 120;
       let appMeta: AndroidAppItem | undefined = undefined;
       let cachedApps: AndroidAppItem[] = AppStorage.get<AndroidAppItem[]>('androidApps') ?? [];
       if (cachedApps.length === 0) {
@@ -162,20 +162,32 @@ export default class AppWindowAbility extends UIAbility {
         }
       }
       const pref: AppWindowPref = appWindowPrefs.getPref(this.context.filesDir, this.androidPkg, appMeta, globalHz);
+      if (curSlot >= 1) {
+        try {
+          native.daemonSetRefreshRate(this.instanceId, curSlot, pref.refreshRate);
+        } catch (_e) {
+        }
+      }
 
       if (isPcDevice()) {
         try {
           win.resize(pref.winW, pref.winH);
         } catch (_e) {
         }
-      }
-      if (isPcDevice() && (pref.mode === 'fixed_portrait' || pref.mode === 'fixed_landscape')) {
-        const ratio: number = pref.mode === 'fixed_landscape' ? (1280.0 / 784.0) : (720.0 / 1344.0);
-        try {
-          win.setContentAspectRatio(ratio, false, false).catch(() => {});
-        } catch (_e) {
+        if (pref.mode === 'fixed_portrait' || pref.mode === 'fixed_landscape') {
+          const ratio: number = pref.mode === 'fixed_landscape' ? (1280.0 / 784.0) : (720.0 / 1344.0);
+          try {
+            win.setContentAspectRatio(ratio, false, false).catch(() => {});
+          } catch (_e) {
+          }
+        } else {
+          try {
+            win.resetAspectRatio().catch(() => {});
+          } catch (_e) {
+          }
         }
       } else {
+        // Mobile / Tablet: never lock aspect ratio so system Split-Screen & Floating Window stay enabled
         try {
           win.resetAspectRatio().catch(() => {});
         } catch (_e) {
@@ -231,7 +243,17 @@ export default class AppWindowAbility extends UIAbility {
         });
       } catch (_e) {
       }
-      const rightAvoid: number = applyImmersiveDecor(this.mainWindow, 38, true);
+      const rightAvoid: number = isPcDevice()
+        ? applyImmersiveDecor(this.mainWindow, 38, true)
+        : 0;
+      if (!isPcDevice()) {
+        try {
+          this.mainWindow.setWindowSystemBarProperties({
+            statusBarContentColor: '#000000',
+          }).catch(() => {});
+        } catch (_e) {
+        }
+      }
       this.localStorage.setOrCreate<number>('decorRightAvoidVp', rightAvoid);
 
       const title: string = this.localStorage.get<string>('androidLabel') ?? this.androidPkg;

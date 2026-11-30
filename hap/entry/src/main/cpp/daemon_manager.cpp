@@ -20,11 +20,17 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <errno.h>
 #include <memory>
 #include <mutex>
+#include <poll.h>
 #include <sstream>
 #include <string>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <thread>
+#include <time.h>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -75,6 +81,56 @@ constexpr uint32_t kCmdNormTouch = 29;
 constexpr uint32_t kCmdSetKeymap = 30;
 constexpr uint32_t kCmdReleaseAllKeys = 31;
 constexpr uint32_t kCmdGetPid = 32;
+constexpr uint32_t kCmdTouchFrame = 33;
+
+constexpr uint32_t kFastMagic = 0x5356494Eu; // 'SVIN'
+constexpr uint16_t kFastTouchFrame = 1;
+constexpr uint16_t kFastMouse = 2;
+constexpr uint16_t kFastScroll = 3;
+constexpr uint16_t kFastOhosKey = 4;
+
+struct FastTouchPointWire {
+    int32_t fingerId;
+    int32_t action;
+    float x;
+    float y;
+};
+
+struct FastInputPacket {
+    uint32_t magic;
+    uint16_t kind;
+    uint16_t count;
+    int32_t slot;
+    int32_t arg0; // button or keyCode
+    int32_t arg1; // action or down
+    float fx;
+    float fy;
+    float fz;
+    int64_t timeStampNs;
+    int64_t sentMonotonicNs;
+    FastTouchPointWire pts[10];
+};
+
+int64_t NowMonotonicNs() {
+    struct timespec ts = {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<int64_t>(ts.tv_sec) * 1000000000LL + static_cast<int64_t>(ts.tv_nsec);
+}
+
+std::string MakeFastInputSockPath(const std::string& tempDir, const std::string& instanceId) {
+    std::string base = tempDir.empty() ? "/data/storage/el2/base/haps/entry/temp" : tempDir;
+    std::string safeId;
+    safeId.reserve(instanceId.size());
+    for (char c : instanceId) {
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            safeId.push_back(c);
+        }
+    }
+    if (safeId.empty()) safeId = "inst_0";
+    if (safeId.size() > 24) safeId.resize(24);
+    return base + "/svbox_fin_" + safeId + ".sock";
+}
 
 int32_t FloatToBits(float f) {
     int32_t bits = 0;
@@ -283,6 +339,98 @@ std::mutex g_childWinMu;
 OHNativeWindow* g_childWins[SVBOX_GFX_MAX_DISPLAYS] = {};
 std::string g_childInstanceId;
 
+std::atomic<bool> g_fastInStop{false};
+int g_fastInFd = -1;
+std::string g_fastInPath;
+std::thread g_fastInThread;
+
+void StopChildFastInputServer() {
+    g_fastInStop.store(true);
+    if (g_fastInFd >= 0) {
+        shutdown(g_fastInFd, SHUT_RDWR);
+        close(g_fastInFd);
+        g_fastInFd = -1;
+    }
+    if (g_fastInThread.joinable()) {
+        g_fastInThread.join();
+    }
+    if (!g_fastInPath.empty()) {
+        unlink(g_fastInPath.c_str());
+        g_fastInPath.clear();
+    }
+}
+
+void StartChildFastInputServer(const std::string& sockPath) {
+    StopChildFastInputServer();
+    if (sockPath.empty() || sockPath.size() >= sizeof(sockaddr_un::sun_path)) return;
+    unlink(sockPath.c_str());
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return;
+    int rcvBuf = 262144;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
+    struct sockaddr_un sa = {};
+    sa.sun_family = AF_UNIX;
+    std::strncpy(sa.sun_path, sockPath.c_str(), sizeof(sa.sun_path) - 1);
+    if (bind(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) < 0) {
+        OH_LOG_WARN(LOG_APP, "FastInput bind(%{public}s) failed errno=%{public}d", sockPath.c_str(), errno);
+        close(fd);
+        return;
+    }
+    chmod(sockPath.c_str(), 0666);
+    g_fastInFd = fd;
+    g_fastInPath = sockPath;
+    g_fastInStop.store(false);
+    g_fastInThread = std::thread([fd]() {
+        SchedQos::SetCurrentThreadQoS(SchedQos::Level::UserInteractive, "fast-input");
+        uint64_t downSamples = 0;
+        while (!g_fastInStop.load(std::memory_order_relaxed)) {
+            FastInputPacket pkt = {};
+            ssize_t r = recv(fd, &pkt, sizeof(pkt), 0);
+            if (r < static_cast<ssize_t>(offsetof(FastInputPacket, pts))) {
+                if (r < 0 && errno == EINTR) continue;
+                if (g_fastInStop.load(std::memory_order_relaxed)) break;
+                continue;
+            }
+            if (pkt.magic != kFastMagic) continue;
+            if (pkt.kind == kFastTouchFrame) {
+                int32_t cnt = std::min<int32_t>(pkt.count, 10);
+                InputBridge::TouchPointInput pts[10];
+                bool hasDown = false;
+                for (int32_t i = 0; i < cnt; ++i) {
+                    pts[i].fingerId = pkt.pts[i].fingerId;
+                    pts[i].action = pkt.pts[i].action;
+                    pts[i].x = pkt.pts[i].x;
+                    pts[i].y = pkt.pts[i].y;
+                    if (pts[i].action == 0) hasDown = true;
+                }
+                InputBridge::Instance().InjectTouchFrameForDisplay(pkt.slot, pts, cnt, pkt.timeStampNs);
+                if (hasDown) {
+                    downSamples++;
+                    if (downSamples == 1 || (downSamples % 50 == 0)) {
+                        int64_t latUs = (NowMonotonicNs() - pkt.sentMonotonicNs) / 1000LL;
+                        OH_LOG_INFO(LOG_APP, "FastInput[%{public}s] slot=%{public}d pts=%{public}d ipc=%{public}lldus",
+                                    g_childInstanceId.c_str(), pkt.slot, cnt, static_cast<long long>(latUs));
+                    }
+                }
+            } else if (pkt.kind == kFastMouse) {
+                if (!InputBridge::Instance().HandleKeymapMouse(pkt.slot, pkt.arg1, pkt.arg0, pkt.fx, pkt.fy)) {
+                    InputBridge::Instance().InjectMouseForDisplay(pkt.slot, pkt.arg1, pkt.arg0, pkt.fx, pkt.fy);
+                }
+            } else if (pkt.kind == kFastScroll) {
+                InputBridge::Instance().InjectScrollForDisplay(pkt.slot, pkt.fx, pkt.fy, pkt.fz);
+            } else if (pkt.kind == kFastOhosKey) {
+                bool down = pkt.arg1 != 0;
+                if (!InputBridge::Instance().ShouldSuppressKeyForHostIme(pkt.slot, pkt.arg0, down)) {
+                    if (!InputBridge::Instance().HandleKeymapKey(pkt.slot, pkt.arg0, down)) {
+                        InputBridge::Instance().InjectOhosKey(pkt.arg0, down);
+                    }
+                }
+            }
+        }
+    });
+    OH_LOG_INFO(LOG_APP, "FastInput DGRAM server ready: %{public}s", sockPath.c_str());
+}
+
 void ReleaseAllChildWindows() {
     std::lock_guard<std::mutex> lk(g_childWinMu);
     for (int i = 0; i < SVBOX_GFX_MAX_DISPLAYS; ++i) {
@@ -304,6 +452,7 @@ int OnDaemonRemoteRequest(uint32_t code, const OHIPCParcel* data, OHIPCParcel* r
             svbox_daemon::StartConfig cfg = ReadStartConfigFromParcel(data);
             g_childInstanceId = cfg.instanceId;
             SchedQos::StartCoreTopologyProbeAsync();
+            StartChildFastInputServer(MakeFastInputSockPath(cfg.sandboxTempDir, cfg.instanceId));
             std::string res = StartLocalRuntime(cfg);
             OH_LOG_WARN(LOG_APP, "Daemon[%{public}s] pid=%{public}d started: %{public}s",
                         cfg.instanceId.c_str(), static_cast<int>(getpid()), res.c_str());
@@ -313,6 +462,7 @@ int OnDaemonRemoteRequest(uint32_t code, const OHIPCParcel* data, OHIPCParcel* r
         case kCmdStop: {
             OH_LOG_WARN(LOG_APP, "Daemon[%{public}s] pid=%{public}d stopping...",
                         g_childInstanceId.c_str(), static_cast<int>(getpid()));
+            StopChildFastInputServer();
             ReleaseAllChildWindows();
             std::string res = AndroidRuntime::Instance().Stop();
             if (reply) OH_IPCParcel_WriteString(reply, res.c_str());
@@ -326,6 +476,7 @@ int OnDaemonRemoteRequest(uint32_t code, const OHIPCParcel* data, OHIPCParcel* r
         case kCmdFastKill: {
             OH_LOG_WARN(LOG_APP, "Daemon[%{public}s] pid=%{public}d fast kill",
                         g_childInstanceId.c_str(), static_cast<int>(getpid()));
+            StopChildFastInputServer();
             AndroidRuntime::Instance().FastKillForExit();
             {
                 std::lock_guard<std::mutex> lk(g_childLifeMu);
@@ -513,6 +664,25 @@ int OnDaemonRemoteRequest(uint32_t code, const OHIPCParcel* data, OHIPCParcel* r
             InputBridge::Instance().InjectTouchForDisplay(slot, fingerId, action, x, y);
             return 0;
         }
+        case kCmdTouchFrame: {
+            int32_t slot = SafeReadInt(data, 0);
+            int32_t cnt = std::clamp<int32_t>(SafeReadInt(data, 0), 0, 10);
+            int32_t tsLo = SafeReadInt(data, 0);
+            int32_t tsHi = SafeReadInt(data, 0);
+            int64_t tsNs = (static_cast<int64_t>(static_cast<uint32_t>(tsHi)) << 32) |
+                           static_cast<int64_t>(static_cast<uint32_t>(tsLo));
+            InputBridge::TouchPointInput pts[10];
+            for (int32_t i = 0; i < cnt; ++i) {
+                pts[i].fingerId = SafeReadInt(data, 0);
+                pts[i].action = SafeReadInt(data, 1);
+                pts[i].x = BitsToFloat(SafeReadInt(data, 0));
+                pts[i].y = BitsToFloat(SafeReadInt(data, 0));
+            }
+            if (cnt > 0) {
+                InputBridge::Instance().InjectTouchFrameForDisplay(slot, pts, cnt, tsNs);
+            }
+            return 0;
+        }
         case kCmdMouse: {
             int32_t slot = SafeReadInt(data, 0);
             int32_t action = SafeReadInt(data, 0);
@@ -589,6 +759,33 @@ struct DaemonEntry {
     OHIPCRemoteProxy* proxy = nullptr;
     pid_t childPid = 0;
     std::atomic<bool> alive{true};
+    std::atomic<int> fastInFd{-1};
+    std::string fastInPath;
+
+    void ConnectFastInput(const std::string& path) {
+        fastInPath = path;
+        if (path.empty() || path.size() >= sizeof(sockaddr_un::sun_path)) return;
+        int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (fd < 0) return;
+        int sndBuf = 262144;
+        setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndBuf, sizeof(sndBuf));
+        struct sockaddr_un sa = {};
+        sa.sun_family = AF_UNIX;
+        std::strncpy(sa.sun_path, path.c_str(), sizeof(sa.sun_path) - 1);
+        if (connect(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) == 0) {
+            int old = fastInFd.exchange(fd);
+            if (old >= 0) close(old);
+        } else {
+            close(fd);
+        }
+    }
+
+    bool TrySendFastPacket(const FastInputPacket& pkt, size_t len) {
+        int fd = fastInFd.load(std::memory_order_acquire);
+        if (fd < 0) return false;
+        ssize_t w = send(fd, &pkt, len, MSG_DONTWAIT | MSG_NOSIGNAL);
+        return w == static_cast<ssize_t>(len);
+    }
 
     // Ordered per-daemon surface worker so Attach/Resize/Detach never block ArkUI
     // and never reorder against each other.
@@ -674,6 +871,10 @@ struct DaemonEntry {
         }
         opCv.notify_all();
         if (worker.joinable()) worker.join();
+        int ffd = fastInFd.exchange(-1);
+        if (ffd >= 0) {
+            close(ffd);
+        }
         if (proxy) {
             OH_IPCRemoteProxy_Destroy(proxy);
             proxy = nullptr;
@@ -859,6 +1060,7 @@ std::string DaemonManager::StartInstance(const StartConfig& cfg) {
         OH_IPCParcel_Destroy(req);
         OH_IPCParcel_Destroy(rep);
 
+        entry->ConnectFastInput(MakeFastInputSockPath(cfg.sandboxTempDir, id));
         {
             std::lock_guard<std::mutex> lk(g_mgrMu);
             g_daemons[id] = entry;
@@ -1347,22 +1549,60 @@ std::string DaemonManager::InstallSharedPkgSync(const std::string& instanceId, c
     return out;
 }
 
-void DaemonManager::SendTouch(const std::string& instanceId, int32_t slot, int32_t fingerId,
-                              int32_t action, float x, float y) {
+void DaemonManager::SendTouchFrame(const std::string& instanceId, int32_t slot,
+                                   const TouchPoint* pts, int32_t count, int64_t timeStampNs) {
+    if (!pts || count <= 0) return;
+    if (count > 10) count = 10;
     auto d = LookupDaemon(instanceId);
     if (!d) return;
     if (d->isLocal) {
-        InputBridge::Instance().InjectTouchForDisplay(slot, fingerId, action, x, y);
+        InputBridge::TouchPointInput loc[10];
+        for (int32_t i = 0; i < count; ++i) {
+            loc[i].fingerId = pts[i].fingerId;
+            loc[i].action = pts[i].action;
+            loc[i].x = pts[i].x;
+            loc[i].y = pts[i].y;
+        }
+        InputBridge::Instance().InjectTouchFrameForDisplay(slot, loc, count, timeStampNs);
+        return;
+    }
+    FastInputPacket pkt = {};
+    pkt.magic = kFastMagic;
+    pkt.kind = kFastTouchFrame;
+    pkt.count = static_cast<uint16_t>(count);
+    pkt.slot = slot;
+    pkt.timeStampNs = timeStampNs;
+    pkt.sentMonotonicNs = NowMonotonicNs();
+    for (int32_t i = 0; i < count; ++i) {
+        pkt.pts[i].fingerId = pts[i].fingerId;
+        pkt.pts[i].action = pts[i].action;
+        pkt.pts[i].x = pts[i].x;
+        pkt.pts[i].y = pts[i].y;
+    }
+    const size_t bytes = offsetof(FastInputPacket, pts) +
+                         static_cast<size_t>(count) * sizeof(FastTouchPointWire);
+    if (d->TrySendFastPacket(pkt, bytes)) {
         return;
     }
     OHIPCParcel* req = OH_IPCParcel_Create();
     OH_IPCParcel_WriteInt32(req, slot);
-    OH_IPCParcel_WriteInt32(req, fingerId);
-    OH_IPCParcel_WriteInt32(req, action);
-    OH_IPCParcel_WriteInt32(req, FloatToBits(x));
-    OH_IPCParcel_WriteInt32(req, FloatToBits(y));
-    SendAsync(d, kCmdTouch, req);
+    OH_IPCParcel_WriteInt32(req, count);
+    OH_IPCParcel_WriteInt32(req, static_cast<int32_t>(static_cast<uint64_t>(timeStampNs) & 0xffffffffull));
+    OH_IPCParcel_WriteInt32(req, static_cast<int32_t>((static_cast<uint64_t>(timeStampNs) >> 32) & 0xffffffffull));
+    for (int32_t i = 0; i < count; ++i) {
+        OH_IPCParcel_WriteInt32(req, pts[i].fingerId);
+        OH_IPCParcel_WriteInt32(req, pts[i].action);
+        OH_IPCParcel_WriteInt32(req, FloatToBits(pts[i].x));
+        OH_IPCParcel_WriteInt32(req, FloatToBits(pts[i].y));
+    }
+    SendAsync(d, kCmdTouchFrame, req);
     OH_IPCParcel_Destroy(req);
+}
+
+void DaemonManager::SendTouch(const std::string& instanceId, int32_t slot, int32_t fingerId,
+                              int32_t action, float x, float y) {
+    TouchPoint pt{ fingerId, action, x, y };
+    SendTouchFrame(instanceId, slot, &pt, 1, 0);
 }
 
 void DaemonManager::SendMouse(const std::string& instanceId, int32_t slot, int32_t action,
@@ -1373,6 +1613,18 @@ void DaemonManager::SendMouse(const std::string& instanceId, int32_t slot, int32
         if (!InputBridge::Instance().HandleKeymapMouse(slot, action, button, x, y)) {
             InputBridge::Instance().InjectMouseForDisplay(slot, action, button, x, y);
         }
+        return;
+    }
+    FastInputPacket pkt = {};
+    pkt.magic = kFastMagic;
+    pkt.kind = kFastMouse;
+    pkt.slot = slot;
+    pkt.arg0 = button;
+    pkt.arg1 = action;
+    pkt.fx = x;
+    pkt.fy = y;
+    pkt.sentMonotonicNs = NowMonotonicNs();
+    if (d->TrySendFastPacket(pkt, offsetof(FastInputPacket, pts))) {
         return;
     }
     OHIPCParcel* req = OH_IPCParcel_Create();
@@ -1390,6 +1642,17 @@ void DaemonManager::SendScroll(const std::string& instanceId, int32_t slot, floa
     if (!d) return;
     if (d->isLocal) {
         InputBridge::Instance().InjectScrollForDisplay(slot, x, y, deltaY);
+        return;
+    }
+    FastInputPacket pkt = {};
+    pkt.magic = kFastMagic;
+    pkt.kind = kFastScroll;
+    pkt.slot = slot;
+    pkt.fx = x;
+    pkt.fy = y;
+    pkt.fz = deltaY;
+    pkt.sentMonotonicNs = NowMonotonicNs();
+    if (d->TrySendFastPacket(pkt, offsetof(FastInputPacket, pts))) {
         return;
     }
     OHIPCParcel* req = OH_IPCParcel_Create();
@@ -1410,6 +1673,16 @@ void DaemonManager::SendOhosKey(const std::string& instanceId, int32_t slot, int
                 InputBridge::Instance().InjectOhosKey(keyCode, down);
             }
         }
+        return;
+    }
+    FastInputPacket pkt = {};
+    pkt.magic = kFastMagic;
+    pkt.kind = kFastOhosKey;
+    pkt.slot = slot;
+    pkt.arg0 = keyCode;
+    pkt.arg1 = down ? 1 : 0;
+    pkt.sentMonotonicNs = NowMonotonicNs();
+    if (d->TrySendFastPacket(pkt, offsetof(FastInputPacket, pts))) {
         return;
     }
     OHIPCParcel* req = OH_IPCParcel_Create();

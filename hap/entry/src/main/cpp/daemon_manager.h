@@ -102,7 +102,15 @@ public:
     std::string InstallApkSync(const std::string& instanceId, const std::string& guestApkPath);
     std::string InstallSharedPkgSync(const std::string& instanceId, const std::string& hostPkgDir);
 
-    // Non-blocking async input forwarding
+    // Non-blocking async input forwarding (dedicated zero-OHIPC fast DGRAM channel)
+    struct TouchPoint {
+        int32_t fingerId = 0;
+        int32_t action = 1; // 0=down, 1=move, 2=up, 3=cancel
+        float x = 0.0f;
+        float y = 0.0f;
+    };
+    void SendTouchFrame(const std::string& instanceId, int32_t slot,
+                        const TouchPoint* pts, int32_t count, int64_t timeStampNs = 0);
     void SendTouch(const std::string& instanceId, int32_t slot, int32_t fingerId,
                    int32_t action, float x, float y);
     void SendMouse(const std::string& instanceId, int32_t slot, int32_t action,

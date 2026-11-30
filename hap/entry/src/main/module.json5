@@ -49,6 +49,12 @@
         "label": "$string:EntryAbility_label",
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
+        "supportWindowMode": [
+          "fullscreen",
+          "split",
+          "floating"
+        ],
+        "orientation": "auto_rotation_unspecified",
         "backgroundModes": [
           "taskKeeping",
           "audioPlayback"
@@ -68,6 +74,12 @@
         "icon": "$media:layered_image",
         "label": "$string:EntryAbility_label",
         "launchType": "specified",
+        "supportWindowMode": [
+          "fullscreen",
+          "split",
+          "floating"
+        ],
+        "orientation": "auto_rotation_unspecified",
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true
@@ -79,6 +91,12 @@
         "icon": "$media:layered_image",
         "label": "$string:EntryAbility_label",
         "launchType": "specified",
+        "supportWindowMode": [
+          "fullscreen",
+          "split",
+          "floating"
+        ],
+        "orientation": "auto_rotation_unspecified",
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
         "exported": true
