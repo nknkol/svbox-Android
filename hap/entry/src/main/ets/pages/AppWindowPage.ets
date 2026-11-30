@@ -247,11 +247,27 @@ struct AppWindowPage {
     }
   }
 
+  private needsPcFallbackTopBar(): boolean {
+    if (!isPcDevice()) return false;
+    if (this.statusBarVisible) return false;
+    // In true OS fullscreen on PC, system decor buttons auto-hide so canvas can fill 100%
+    if (this.winStatusType === window.WindowStatusType.FULL_SCREEN) return false;
+    return true;
+  }
+
   private applyNativeSystemBarAttrs(lightStatusBar: boolean, statusBarVisible: boolean, lightNavBar: boolean): void {
     this.hasNativeBarAttrs = true;
+    const prevFallback: boolean = this.needsPcFallbackTopBar();
     const darkBg: boolean = !lightStatusBar;
     this.isDarkBar = darkBg;
     this.statusBarVisible = statusBarVisible;
+    const nextFallback: boolean = this.needsPcFallbackTopBar();
+    if (prevFallback !== nextFallback) {
+      this.syncHostInsetsToAndroid(true);
+      if (this.winMode === 'adaptive') {
+        this.scheduleAdaptiveResize();
+      }
+    }
     const win: window.Window | undefined = getSlotWindow(this.displaySlot);
     if (!win) return;
     updateDecorButtonTheme(win, darkBg);
@@ -280,14 +296,16 @@ struct AppWindowPage {
         physH = Math.round(uiCtx.vp2px(surfVpH));
       }
       if (isPcDevice()) {
-        rawTopPx = Math.round(uiCtx.vp2px(38));
+        // When PC fallback topbar is shown (Android hid statusBars on a non-fullscreen PC window),
+        // the XComponent already starts below 38vp so guest insetTopPx should be 0 (no double padding).
+        rawTopPx = this.needsPcFallbackTopBar() ? 0 : Math.round(uiCtx.vp2px(38));
         rawBotPx = 0;
       } else {
         rawTopPx = Math.round(uiCtx.vp2px(this.safeTopVp));
         rawBotPx = Math.round(uiCtx.vp2px(this.safeBottomVp));
       }
     } catch (_e) {
-      rawTopPx = isPcDevice() ? 72 : Math.round(this.safeTopVp * 2);
+      rawTopPx = isPcDevice() ? (this.needsPcFallbackTopBar() ? 0 : 72) : Math.round(this.safeTopVp * 2);
       rawBotPx = isPcDevice() ? 0 : Math.round(this.safeBottomVp * 2);
     }
     const scaleY: number = (this.dispH > 0 && physH > 0) ? (this.dispH / physH) : 1.0;
@@ -905,29 +923,12 @@ struct AppWindowPage {
   }
 
   build() {
-    // True Edge-to-Edge Full-Window Layout on BOTH PC and Pad/Phone:
-    // XComponent occupies 100% of the window (y=0..height) so Android apps extend their own
-    // background seamlessly behind HarmonyOS status bar / bottom indicator / PC decor buttons,
-    // while avoiding overlap via real WindowInsets injected by SvboxWmAgent (SET_INSETS).
-    Stack({ alignContent: Alignment.Center }) {
-      if (this.displaySlot >= 1) {
-        XComponent({
-          id: daemonXComponentId(this.instanceId, this.displaySlot),
-          type: XComponentType.SURFACE,
-          libraryname: 'entry'
-        })
-          .focusable(true)
-          .defaultFocus(true)
-          .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
-          .width(this.winMode === 'adaptive' ? '100%' : this.computeFitWidth())
-          .height(this.winMode === 'adaptive' ? '100%' : this.computeFitHeight())
-          .backgroundColor('#000000')
-      }
-
-      // PC-only minimal floating Back + More overlay inside the top-left 38vp immersive decor band
-      // (transparent over the Android app's extended top bar; auto-hides in fullscreen games/videos).
-      if (isPcDevice() && this.statusBarVisible) {
-        Row({ space: 4 }) {
+    Column() {
+      // On PC floating/maximized windows, if an Android page explicitly hides statusBars()
+      // (e.g. a fullscreen canvas or game), reserve the 38vp decor strip automatically so
+      // the app's top-right toolbar never collides with HarmonyOS's native Min/Max/Close buttons.
+      if (this.needsPcFallbackTopBar()) {
+        Row({ space: 6 }) {
           Button({ type: ButtonType.Normal }) {
             SymbolGlyph($r('sys.symbol.chevron_left'))
               .fontSize(15)
@@ -955,10 +956,75 @@ struct AppWindowPage {
           .backgroundColor(this.isDarkBar ? '#28FFFFFF' : '#18000000')
           .hoverEffect(HoverEffect.Highlight)
           .bindMenu(this.modeMenuBuilder())
+
+          Text(this.androidLabel.length > 0 ? this.androidLabel : this.androidPkg)
+            .fontSize(12)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.titleInkColor())
+            .opacity(0.78)
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .layoutWeight(1)
         }
-        .position({ x: 8, y: 6 })
+        .width('100%')
+        .height(38)
+        .padding({ left: 8, right: Math.max(136, this.decorRightAvoidVp) })
+        .backgroundColor(this.isDarkBar ? '#161920' : '#F5F6F8')
         .alignItems(VerticalAlign.Center)
       }
+
+      // True Edge-to-Edge Full-Window Canvas:
+      // Occupies 100% when statusBarVisible=true (Android extends its own background seamlessly
+      // behind PC decor buttons / Pad status bar / bottom indicator via SET_INSETS).
+      Stack({ alignContent: Alignment.Center }) {
+        if (this.displaySlot >= 1) {
+          XComponent({
+            id: daemonXComponentId(this.instanceId, this.displaySlot),
+            type: XComponentType.SURFACE,
+            libraryname: 'entry'
+          })
+            .focusable(true)
+            .defaultFocus(true)
+            .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
+            .width(this.winMode === 'adaptive' ? '100%' : this.computeFitWidth())
+            .height(this.winMode === 'adaptive' ? '100%' : this.computeFitHeight())
+            .backgroundColor('#000000')
+        }
+
+        // PC-only minimal floating Back + More overlay inside the top-left 38vp immersive decor band
+        if (isPcDevice() && this.statusBarVisible) {
+          Row({ space: 4 }) {
+            Button({ type: ButtonType.Normal }) {
+              SymbolGlyph($r('sys.symbol.chevron_left'))
+                .fontSize(15)
+                .fontColor([this.titleInkColor()])
+            }
+            .width(26)
+            .height(26)
+            .borderRadius(13)
+            .backgroundColor(this.isDarkBar ? '#28FFFFFF' : '#18000000')
+            .hoverEffect(HoverEffect.Highlight)
+            .onClick(() => {
+              if (this.ready) {
+                native.daemonWmRpcAsync(this.instanceId, `SEND_KEY ${this.displaySlot} 4`).catch(() => {});
+              }
+            })
+
+            Button({ type: ButtonType.Normal }) {
+              SymbolGlyph($r('sys.symbol.dot_grid_1x2'))
+                .fontSize(14)
+                .fontColor([this.titleInkColor()])
+            }
+            .width(26)
+            .height(26)
+            .borderRadius(13)
+            .backgroundColor(this.isDarkBar ? '#28FFFFFF' : '#18000000')
+            .hoverEffect(HoverEffect.Highlight)
+            .bindMenu(this.modeMenuBuilder())
+          }
+          .position({ x: 8, y: 6 })
+          .alignItems(VerticalAlign.Center)
+        }
 
         if (this.keymapProfile.enabled && this.keymapProfile.showHints &&
             !this.showKeymapEditor && this.keymapProfile.items.length > 0 && this.stageReady) {
@@ -1050,7 +1116,7 @@ struct AppWindowPage {
         }
       }
       .width('100%')
-      .height('100%')
+      .layoutWeight(1)
       .backgroundColor('#000000')
       .onAreaChange((_oldVal: Area, newVal: Area) => {
         const w: number = Number(newVal.width);
@@ -1072,6 +1138,10 @@ struct AppWindowPage {
           }
         }
       })
-      .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor(this.isDarkBar ? '#161920' : '#F5F6F8')
+    .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
   }
 }
