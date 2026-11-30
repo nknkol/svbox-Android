@@ -262,11 +262,10 @@ struct AppWindowPage {
     this.isDarkBar = darkBg;
     this.statusBarVisible = statusBarVisible;
     const nextFallback: boolean = this.needsPcFallbackTopBar();
-    if (prevFallback !== nextFallback) {
-      this.syncHostInsetsToAndroid(true);
-      if (this.winMode === 'adaptive') {
-        this.scheduleAdaptiveResize();
-      }
+    if (prevFallback !== nextFallback && this.winMode === 'adaptive') {
+      // Keep SvboxStatusInsets window alive (do NOT send SET_INSETS 0 0!) so Android continues
+      // reporting the app's true statusBars visibility without oscillating.
+      this.scheduleAdaptiveResize();
     }
     const win: window.Window | undefined = getSlotWindow(this.displaySlot);
     if (!win) return;
@@ -296,16 +295,16 @@ struct AppWindowPage {
         physH = Math.round(uiCtx.vp2px(surfVpH));
       }
       if (isPcDevice()) {
-        // When PC fallback topbar is shown (Android hid statusBars on a non-fullscreen PC window),
-        // the XComponent already starts below 38vp so guest insetTopPx should be 0 (no double padding).
-        rawTopPx = this.needsPcFallbackTopBar() ? 0 : Math.round(uiCtx.vp2px(38));
+        // Always keep 38vp statusBar inset provider active on PC; when an app hides statusBars(),
+        // Android itself collapses the inset to 0px while still reporting statusBarVisible=false.
+        rawTopPx = Math.round(uiCtx.vp2px(38));
         rawBotPx = 0;
       } else {
         rawTopPx = Math.round(uiCtx.vp2px(this.safeTopVp));
         rawBotPx = Math.round(uiCtx.vp2px(this.safeBottomVp));
       }
     } catch (_e) {
-      rawTopPx = isPcDevice() ? (this.needsPcFallbackTopBar() ? 0 : 72) : Math.round(this.safeTopVp * 2);
+      rawTopPx = isPcDevice() ? 72 : Math.round(this.safeTopVp * 2);
       rawBotPx = isPcDevice() ? 0 : Math.round(this.safeBottomVp * 2);
     }
     const scaleY: number = (this.dispH > 0 && physH > 0) ? (this.dispH / physH) : 1.0;
@@ -687,6 +686,12 @@ struct AppWindowPage {
       native.daemonSetDisplayVisible(this.instanceId, this.displaySlot, true);
       if (!launched) {
         return;
+      }
+      // Wait for the first rendered frame before dismissing the native splash screen
+      // so the user never sees a brief black-screen flash on app open.
+      try {
+        await native.daemonWmRpcAsync(this.instanceId, `WAIT_FRAME ${this.displaySlot} 1600`);
+      } catch (_wf) {
       }
       this.ready = true;
       this.launchError = false;
