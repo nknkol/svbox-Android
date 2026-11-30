@@ -912,21 +912,19 @@ struct Index {
     }
 
     // 2. Concurrent multi-open platforms: HarmonyOS PC (2in1) & Tablet
+    // Always launch via isolated UIAbility (EmulatorWindowAbility, org.svbox.android:emu_<id>)
+    // because EmbeddedUIExtensionAbility has a strict ~24 pids.max cgroup cap on HarmonyOS Tablet.
+    // On Tablet fullscreen, EmulatorWindowPage renders a seamless top switcher bar back to Manager & peer devices.
     if (supportsConcurrentRunning()) {
       if (!this.checkBudgetBeforeStart(inst)) {
         return;
       }
       this.activeInstanceId = inst.id;
       instanceManager.markLastRun(this.getSandboxFilesDir(), inst.id);
-      if (isSystemFreeformWindow()) {
-        // PC or Tablet with System Freeform ON: independent isolated multi-window
-        this.openEmulatorWindow(inst);
-        this.showToast(`正在独立窗口中启动「${inst.name}」`);
-      } else {
-        // Tablet with System Freeform OFF (Plan A): Integrated Workbench embedded tab
-        this.openEmbeddedWorkbenchSlot(inst);
-        this.showToast(`正在工作台启动「${inst.name}」`);
-      }
+      this.openEmulatorWindow(inst);
+      this.showToast(isSystemFreeformWindow()
+        ? `正在独立窗口中启动「${inst.name}」`
+        : `正在启动「${inst.name}」`);
       return;
     }
 
