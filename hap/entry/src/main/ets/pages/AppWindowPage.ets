@@ -39,8 +39,10 @@ import { isPcDevice } from '../common/DeviceProfile';
 import {
   applyMissionIconAndQuickBar,
   argbToHex,
+  getAbilityWindow,
   getSlotWindow,
   isColorDark,
+  registerSlotWindow,
   snapWindowToStageAspect,
   updateDecorButtonTheme,
   WindowSnapResult
@@ -59,6 +61,7 @@ interface WmBasicReply {
 @Component
 struct AppWindowPage {
   @LocalStorageProp('instanceId') instanceId: string = 'inst_0';
+  @LocalStorageProp('winToken') winToken: string = '';
   @LocalStorageProp('androidPkg') androidPkg: string = '';
   @LocalStorageProp('androidComp') androidComp: string = '';
   @LocalStorageProp('androidLabel') androidLabel: string = '';
@@ -227,8 +230,13 @@ struct AppWindowPage {
   private bindSlotHelpers(): void {
     if (this.displaySlot < 1) return;
     try {
+      const win: window.Window | undefined = getSlotWindow(this.displaySlot) ?? getAbilityWindow(this.winToken);
+      if (win) {
+        registerSlotWindow(this.displaySlot, win);
+        hostImeManager.registerWindow(this.displaySlot, win, this.needsPcFallbackTopBar() ? 38 : 0, this.instanceId);
+      }
       native.setCtrlVHandler(this.displaySlot, (slot: number): void => {
-        pasteFromCtrlV(slot);
+        pasteFromCtrlV(slot, this.instanceId);
       });
       native.daemonSetRefreshRate(this.instanceId, this.displaySlot, this.curHz);
       registerSystemBarHandler(this.displaySlot, (
@@ -264,10 +272,13 @@ struct AppWindowPage {
     this.isDarkBar = darkBg;
     this.statusBarVisible = statusBarVisible;
     const nextFallback: boolean = this.needsPcFallbackTopBar();
-    if (prevFallback !== nextFallback && this.winMode === 'adaptive') {
-      // Keep SvboxStatusInsets window alive (do NOT send SET_INSETS 0 0!) so Android continues
-      // reporting the app's true statusBars visibility without oscillating.
-      this.scheduleAdaptiveResize();
+    if (prevFallback !== nextFallback) {
+      hostImeManager.updateTopBarVp(this.displaySlot, nextFallback ? 38 : 0, this.instanceId);
+      if (this.winMode === 'adaptive') {
+        // Keep SvboxStatusInsets window alive (do NOT send SET_INSETS 0 0!) so Android continues
+        // reporting the app's true statusBars visibility without oscillating.
+        this.scheduleAdaptiveResize();
+      }
     }
     const win: window.Window | undefined = getSlotWindow(this.displaySlot);
     if (!win) return;
@@ -560,12 +571,12 @@ struct AppWindowPage {
 
   private async handleToggleHostIme(): Promise<void> {
     if (!this.ready) return;
-    await hostImeManager.toggleManualAttach(this.displaySlot);
+    await hostImeManager.toggleManualAttach(this.displaySlot, this.instanceId);
   }
 
   private async handlePasteClipboard(): Promise<void> {
     if (!this.ready) return;
-    await pasteHostClipboardToAndroid(this.displaySlot);
+    await pasteHostClipboardToAndroid(this.displaySlot, this.instanceId);
   }
 
   private availBarVp(): number {
@@ -1007,7 +1018,7 @@ struct AppWindowPage {
           })
             .focusable(true)
             .defaultFocus(true)
-            .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
+            .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot, this.instanceId))
             .width(this.winMode === 'adaptive' ? '100%' : this.computeFitWidth())
             .height(this.winMode === 'adaptive' ? '100%' : this.computeFitHeight())
             .backgroundColor($r('sys.color.background_primary'))
@@ -1166,6 +1177,6 @@ struct AppWindowPage {
     .width('100%')
     .height('100%')
     .backgroundColor(this.isDarkBar ? '#161920' : '#F5F6F8')
-    .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot))
+    .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot, this.instanceId))
   }
 }

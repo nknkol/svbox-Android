@@ -8,6 +8,23 @@ import { quickBarManager } from '@kit.DeskTopExtensionKit';
 const TAG: string = 'SvboxWinHelper';
 
 const slotWindows: Map<number, window.Window> = new Map<number, window.Window>();
+const abilityWindows: Map<string, window.Window> = new Map<string, window.Window>();
+
+export function registerAbilityWindow(token: string, win: window.Window): void {
+  if (token.length > 0) {
+    abilityWindows.set(token, win);
+  }
+}
+
+export function unregisterAbilityWindow(token: string): void {
+  if (token.length > 0) {
+    abilityWindows.delete(token);
+  }
+}
+
+export function getAbilityWindow(token: string): window.Window | undefined {
+  return token.length > 0 ? abilityWindows.get(token) : undefined;
+}
 
 export function registerSlotWindow(slot: number, win: window.Window): void {
   if (slot >= 0) {

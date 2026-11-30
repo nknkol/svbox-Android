@@ -206,7 +206,7 @@ export class CtrlVKeyTracker {
     this.swallowVUp = false;
   }
 
-  handleKeyEvent(ev: KeyEvent, displaySlot: number): boolean {
+  handleKeyEvent(ev: KeyEvent, displaySlot: number, instanceId?: string): boolean {
     if (!ev) return false;
     const isDown: boolean = ev.type === KeyType.Down;
     const isUp: boolean = ev.type === KeyType.Up;
@@ -229,7 +229,7 @@ export class CtrlVKeyTracker {
       if (isDown && modCtrl) {
         this.swallowVUp = true;
         hilog.info(0x0000, TAG, 'onKeyPreIme intercepted Ctrl+V slot=%{public}d', displaySlot);
-        pasteFromCtrlV(displaySlot);
+        pasteFromCtrlV(displaySlot, instanceId);
         return true;
       }
       if (isUp && this.swallowVUp) {

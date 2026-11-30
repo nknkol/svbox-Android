@@ -398,7 +398,7 @@ struct EmulatorWindowPage {
       this.showToast('等待 Android 14 窗口服务就绪');
       return;
     }
-    const attachedNow: boolean = await hostImeManager.toggleManualAttach(0);
+    const attachedNow: boolean = await hostImeManager.toggleManualAttach(0, this.targetId());
     if (attachedNow) {
       this.showToast('已直接接管鸿蒙系统输入法，可直接打字');
     } else {
@@ -439,7 +439,7 @@ struct EmulatorWindowPage {
 
     try {
       native.setCtrlVHandler(0, (slot: number): void => {
-        pasteFromCtrlV(slot);
+        pasteFromCtrlV(slot, this.targetId());
       });
       if (daemonClient.isRunning(id)) {
         native.daemonSetDisplayVisible(id, 0, true);
@@ -513,7 +513,7 @@ struct EmulatorWindowPage {
     try {
       this.ctrlVTracker.reset();
       native.clearCtrlVHandler(0);
-      hostImeManager.setWindowActive(0, false);
+      hostImeManager.setWindowActive(0, false, this.targetId());
       native.daemonSetKeymap(this.targetId(), 0, false, '');
     } catch (_e) {
     }
@@ -702,7 +702,7 @@ struct EmulatorWindowPage {
       this.showToast('等待系统服务就绪');
       return;
     }
-    const ok: boolean = await pasteHostClipboardToAndroid(0);
+    const ok: boolean = await pasteHostClipboardToAndroid(0, this.targetId());
     if (!ok) {
       this.showToast('剪贴板为空或未读取到文本');
     }
@@ -1014,7 +1014,7 @@ struct EmulatorWindowPage {
         })
           .focusable(true)
           .defaultFocus(true)
-          .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, 0))
+          .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, 0, this.targetId()))
           .width(this.surfaceBoxW())
           .height(this.surfaceBoxH())
           .rotate({ angle: this.surfaceRotateAngle() })
@@ -1106,6 +1106,6 @@ struct EmulatorWindowPage {
     .width('100%')
     .height('100%')
     .backgroundColor('#0D0F14')
-    .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, 0))
+    .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, 0, this.targetId()))
   }
 }

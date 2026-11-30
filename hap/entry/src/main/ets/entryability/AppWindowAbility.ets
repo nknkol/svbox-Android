@@ -11,11 +11,14 @@ import {
   applyImmersiveDecor,
   applyMissionIconAndQuickBar,
   cleanupQuickBarGroup,
+  registerAbilityWindow,
   registerSlotWindow,
+  unregisterAbilityWindow,
   unregisterSlotWindow
 } from '../common/WindowHelper';
 
 const TAG: string = 'SvboxAppWin';
+let nextAppWinSeq: number = 1;
 
 export default class AppWindowAbility extends UIAbility {
   private localStorage: LocalStorage = new LocalStorage();
@@ -24,6 +27,7 @@ export default class AppWindowAbility extends UIAbility {
   private androidPkg: string = '';
   private mainWindow: window.Window | undefined = undefined;
   private quickBarGroupKey: string = '';
+  private winToken: string = `appwin_${nextAppWinSeq++}`;
 
   private resolveTargetInstanceId(rawInst: Object | undefined): string {
     if (typeof rawInst === 'string' && rawInst.length > 0) {
@@ -91,6 +95,7 @@ export default class AppWindowAbility extends UIAbility {
     }
 
     this.localStorage.setOrCreate<string>('instanceId', this.instanceId);
+    this.localStorage.setOrCreate<string>('winToken', this.winToken);
     this.localStorage.setOrCreate<string>('androidPkg', this.androidPkg);
     this.localStorage.setOrCreate<string>('androidComp', comp);
     this.localStorage.setOrCreate<string>('androidLabel', label.length > 0 ? label : this.androidPkg);
@@ -123,7 +128,7 @@ export default class AppWindowAbility extends UIAbility {
       try {
         native.daemonSetDisplayVisible(this.instanceId, slot, true);
         native.daemonNotifyWindowActive(this.instanceId, slot, true);
-        hostImeManager.setWindowActive(slot, true);
+        hostImeManager.setWindowActive(slot, true, this.instanceId);
         native.daemonWmRpcAsync(this.instanceId, `FOCUS_DISPLAY ${slot}`).catch(() => {});
       } catch (_e) {
       }
@@ -134,7 +139,7 @@ export default class AppWindowAbility extends UIAbility {
     const slot: number = this.getCurrentSlot();
     if (slot >= 1 && daemonClient.isRunning(this.instanceId)) {
       try {
-        hostImeManager.setWindowActive(slot, false);
+        hostImeManager.setWindowActive(slot, false, this.instanceId);
         native.daemonNotifyWindowActive(this.instanceId, slot, false);
         native.daemonSetDisplayVisible(this.instanceId, slot, false);
       } catch (_e) {
@@ -146,13 +151,14 @@ export default class AppWindowAbility extends UIAbility {
     try {
       const win: window.Window = windowStage.getMainWindowSync();
       this.mainWindow = win;
+      registerAbilityWindow(this.winToken, win);
       if (!isPcDevice()) {
         win.setWindowLayoutFullScreen(true).catch(() => {});
       }
       const curSlot: number = this.getCurrentSlot();
       if (curSlot >= 1) {
         registerSlotWindow(curSlot, win);
-        hostImeManager.registerWindow(curSlot, win, 38);
+        hostImeManager.registerWindow(curSlot, win, 0, this.instanceId);
       }
 
       const globalHz: number = AppStorage.get<number>('refreshRate') ?? 120;
@@ -228,7 +234,7 @@ export default class AppWindowAbility extends UIAbility {
         if (ev === window.WindowEventType.WINDOW_ACTIVE) {
           try {
             native.daemonNotifyWindowActive(this.instanceId, slot, true);
-            hostImeManager.setWindowActive(slot, true);
+            hostImeManager.setWindowActive(slot, true, this.instanceId);
             native.daemonWmRpcAsync(this.instanceId, `FOCUS_DISPLAY ${slot}`).catch(() => {});
           } catch (_e) {
           }
@@ -237,7 +243,7 @@ export default class AppWindowAbility extends UIAbility {
             native.daemonNotifyWindowActive(this.instanceId, slot, false);
           } catch (_e) {
           }
-          hostImeManager.setWindowActive(slot, false);
+          hostImeManager.setWindowActive(slot, false, this.instanceId);
         }
       });
     } catch (err) {
@@ -309,9 +315,10 @@ export default class AppWindowAbility extends UIAbility {
       cleanupQuickBarGroup(this.context, grp);
     }
     const pulledBack: boolean = this.localStorage.get<boolean>('pulledBack') ?? false;
+    unregisterAbilityWindow(this.winToken);
     if (slot >= 1) {
       const pkg: string = this.androidPkg;
-      hostImeManager.unregisterWindow(slot);
+      hostImeManager.unregisterWindow(slot, this.instanceId);
       unregisterSlotWindow(slot);
       try {
         if (daemonClient.isRunning(this.instanceId)) {
