@@ -67,6 +67,8 @@ import { RenameDialog } from '../components/RenameDialog';
 import { BackupRestoreSheet } from '../components/BackupRestoreDialog';
 import { GlobalSettingsSheet } from '../components/GlobalSettingsDialog';
 import { RunningInstanceBrief, SharedAppPoolDialog } from '../components/SharedAppPoolDialog';
+import { FirmwareManagerSheet } from '../components/FirmwareManagerDialog';
+import { imageManager } from '../common/ImageManager';
 
 const TAG: string = 'SvboxMain';
 const NAV_RAIL_ITEM_H: number = 58;
@@ -150,6 +152,10 @@ struct Index {
   @State private stoppingBusy: boolean = false;
   @State private runningInstances: RunningInstanceBrief[] = [];
   @State private showSharedPoolSheet: boolean = false;
+  @State private showFirmwareSheet: boolean = false;
+  @State private fwHighlightId: string = '';
+  @State private fwPromptDeviceName: string = '';
+  @State private fwEpoch: number = 0;
 
   // Integrated Apps Center State
   @State private iconsDir: string = '';
@@ -865,7 +871,24 @@ struct Index {
     this.openEmulatorWindow(inst);
   }
 
+  private isInstanceFirmwareReady(inst: DeviceInstance): boolean {
+    if (this.fwEpoch < 0) return false;
+    return imageManager.isBaseImageInstalledSync(inst.baseImageId, this.getSandboxFilesDir(), this.androidDir);
+  }
+
+  private openFirmwareSheet(highlightId: string, promptDeviceName: string): void {
+    this.fwHighlightId = highlightId;
+    this.fwPromptDeviceName = promptDeviceName;
+    this.showFirmwareSheet = true;
+  }
+
   private startDeviceInstance(inst: DeviceInstance, bootMode: string): void {
+    // 0. Ensure required Android system firmware is installed before booting
+    if (!this.isInstanceRunning(inst) && !this.isInstanceFirmwareReady(inst)) {
+      this.openFirmwareSheet(inst.baseImageId, inst.name);
+      return;
+    }
+
     // 1. If already running, simply focus / bring to front
     if (this.findEmbedSlot(inst.id) !== undefined) {
       this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => {
@@ -1547,6 +1570,25 @@ struct Index {
   }
 
   @Builder
+  private firmwareSheetBuilder() {
+    FirmwareManagerSheet({
+      filesDir: this.getSandboxFilesDir(),
+      androidDir: this.androidDir,
+      highlightItemId: this.fwHighlightId,
+      promptDeviceName: this.fwPromptDeviceName,
+      onClose: () => {
+        this.showFirmwareSheet = false;
+      },
+      onToast: (msg: string) => {
+        this.showToast(msg);
+      },
+      onFirmwareChanged: () => {
+        this.fwEpoch += 1;
+      }
+    })
+  }
+
+  @Builder
   private sharedPoolSheetBuilder() {
     SharedAppPoolDialog({
       filesDir: this.getSandboxFilesDir(),
@@ -1945,6 +1987,16 @@ struct Index {
               .padding({ left: Spacing.SM - 2, right: Spacing.SM - 2, top: 2, bottom: 2 })
               .borderRadius(Radius.BADGE)
               .backgroundColor(inst.runMode === 'multiwindow' ? $r('sys.color.comp_emphasize_tertiary') : $r('sys.color.background_secondary'))
+
+            if (!this.isInstanceRunning(inst) && !this.isInstanceFirmwareReady(inst)) {
+              Text('未下固件')
+                .fontSize(FontSize.BADGE)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.alert'))
+                .padding({ left: Spacing.SM - 2, right: Spacing.SM - 2, top: 2, bottom: 2 })
+                .borderRadius(Radius.BADGE)
+                .backgroundColor('#1FED6F21')
+            }
           }
         }
         .layoutWeight(1)
@@ -2042,10 +2094,10 @@ struct Index {
         } else {
           Button({ type: ButtonType.Capsule }) {
             Row({ space: Spacing.XS + 2 }) {
-              SymbolGlyph($r('sys.symbol.play_fill'))
+              SymbolGlyph(this.isInstanceFirmwareReady(inst) ? $r('sys.symbol.play_fill') : $r('sys.symbol.cloud_and_arrow_down'))
                 .fontSize(IconSize.SM)
                 .fontColor([$r('sys.color.icon_on_primary')])
-              Text('启动设备')
+              Text(this.isInstanceFirmwareReady(inst) ? '启动设备' : '下载系统固件')
                 .fontSize(FontSize.CAPTION)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_on_primary'))
@@ -2208,6 +2260,16 @@ struct Index {
             .padding({ left: Spacing.SM, right: Spacing.SM, top: 2, bottom: 2 })
             .borderRadius(Radius.BADGE)
             .backgroundColor(inst.runMode === 'multiwindow' ? $r('sys.color.comp_emphasize_tertiary') : $r('sys.color.background_secondary'))
+
+          if (!this.isInstanceRunning(inst) && !this.isInstanceFirmwareReady(inst)) {
+            Text('未下固件')
+              .fontSize(FontSize.BADGE)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.alert'))
+              .padding({ left: Spacing.SM, right: Spacing.SM, top: 2, bottom: 2 })
+              .borderRadius(Radius.BADGE)
+              .backgroundColor('#1FED6F21')
+          }
         }
         .alignItems(VerticalAlign.Center)
 
@@ -2556,6 +2618,35 @@ struct Index {
                 shadow: ShadowStyle.OUTER_DEFAULT_LG
               })
 
+              Button({ type: ButtonType.Capsule }) {
+                Row({ space: Spacing.XS + 2 }) {
+                  SymbolGlyph($r('sys.symbol.cloud_and_arrow_down'))
+                    .fontSize(IconSize.SM)
+                    .fontColor([$r('sys.color.icon_emphasize')])
+                  Text(this.bp === 'sm' ? '固件' : '系统固件')
+                    .fontSize(FontSize.BODY_MD)
+                    .fontColor($r('sys.color.font_primary'))
+                }
+              }
+              .height(ControlSize.BTN_MD)
+              .padding({ left: Spacing.MD, right: Spacing.MD })
+              .backgroundColor($r('sys.color.comp_background_primary'))
+              .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+              .onClick(() => {
+                this.openFirmwareSheet('', '');
+              })
+              .bindSheet($$this.showFirmwareSheet, this.firmwareSheetBuilder(), {
+                preferType: this.computeSheetType(),
+                width: this.computeSheetWidth(640),
+                height: this.computeSheetHeight(560),
+                blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+                dragBar: false,
+                showClose: false,
+                shadow: ShadowStyle.OUTER_DEFAULT_LG
+              })
+
               if (this.getRunningInstanceCount() > 1) {
                 Button({ type: ButtonType.Capsule }) {
                   Row({ space: Spacing.XS + 2 }) {
@@ -2773,7 +2864,7 @@ struct Index {
               .transition(Motion.cardTransition())
             },
             (inst: DeviceInstance): string =>
-              `g_${inst.id}_${inst.name}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.paused ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.bp}`
+              `g_${inst.id}_${inst.name}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.paused ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.bp}_${this.fwEpoch}`
           )
         }
         .columnsTemplate('1fr 1fr')
@@ -2802,7 +2893,7 @@ struct Index {
               .transition(Motion.cardTransition())
             },
             (inst: DeviceInstance): string =>
-              `${inst.id}_${inst.name}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.paused ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.viewMode}_${this.bp}`
+              `${inst.id}_${inst.name}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.paused ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.viewMode}_${this.bp}_${this.fwEpoch}`
           )
         }
         .width('100%')
