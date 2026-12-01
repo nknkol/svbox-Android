@@ -2504,6 +2504,37 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
             mounts.push_back(shareHostDir_ + ":/mnt/user/0/emulated/0/Download/HarmonyShare:rw,nomnt");
         }
     }
+    // Optional HarmonyOS subdirectory passthroughs (Download/Documents/Desktop) &
+    // FILE_ACCESS_PERSIST custom folder mounts written to ${sandboxFiles_}/extra_mounts.conf.
+    if (!sandboxFiles_.empty()) {
+        std::ifstream emf(sandboxFiles_ + "/extra_mounts.conf");
+        std::string line;
+        while (std::getline(emf, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) {
+                line.pop_back();
+            }
+            auto sep = line.find('|');
+            if (sep == std::string::npos || sep == 0 || sep + 1 >= line.size()) continue;
+            std::string hostDir = line.substr(0, sep);
+            std::string guestRel = line.substr(sep + 1);
+            if (guestRel.find("..") != std::string::npos || guestRel.find(':') != std::string::npos) continue;
+            if (access(hostDir.c_str(), R_OK | X_OK) != 0) continue;
+            MkdirP(dataBase_ + "/data/media/0/" + guestRel);
+            const char* modeFlag = (access(hostDir.c_str(), W_OK) == 0) ? ":rw,nomnt" : ":ro,nomnt";
+            mounts.push_back("-v");
+            mounts.push_back(hostDir + ":/data/media/0/" + guestRel + modeFlag);
+            if (includeStorageSubmounts) {
+                mounts.push_back("-v");
+                mounts.push_back(hostDir + ":/sdcard/" + guestRel + modeFlag);
+                mounts.push_back("-v");
+                mounts.push_back(hostDir + ":/storage/emulated/0/" + guestRel + modeFlag);
+                mounts.push_back("-v");
+                mounts.push_back(hostDir + ":/storage/self/primary/" + guestRel + modeFlag);
+                mounts.push_back("-v");
+                mounts.push_back(hostDir + ":/mnt/user/0/emulated/0/" + guestRel + modeFlag);
+            }
+        }
+    }
     args.insert(args.end(), mounts.begin(), mounts.end());
 
     std::vector<std::string> vdevsAndEnv = {
@@ -4276,6 +4307,10 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     if (!shareHostDir_.empty()) {
         MkdirP(shareHostDir_);
     }
+    MkdirP(runBase_ + "/ipc/host_bridge");
+    chmod((runBase_ + "/ipc/host_bridge").c_str(), 0777);
+    MkdirP(dataBase_ + "/data/media/0/Pictures/HarmonyShare");
+    MkdirP(dataBase_ + "/data/media/0/Download/HarmonyShare");
     {
         const std::string legacyEmulated = runBase_ + "/mnt/user/0/emulated/0";
         if (FileExists(legacyEmulated)) {

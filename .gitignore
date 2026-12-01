@@ -39,6 +39,8 @@ hap/local.properties
 *.p7b
 *.cer
 *.keystore
+signing-release/
+release-out/
 
 # Step 4 GPU engine fetched sources, sysroot & build outputs
 gpu/third_party/

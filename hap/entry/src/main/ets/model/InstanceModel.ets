@@ -9,6 +9,8 @@ import {
 } from '../common/AppWindowPrefs';
 import { getDeviceFormFactor, getHostCapability } from '../common/DeviceProfile';
 import { initAppLang, normalizeLangPref, tr } from '../common/I18n';
+import { syncExtraMountsConfig } from '../common/ExtraMountsHelper';
+import { PersistedMountEntry } from '../common/UserDirHelper';
 import { HostCapabilityInfo } from 'libentry.so';
 
 export interface DeviceModelPreset {
@@ -134,6 +136,13 @@ export interface GlobalSettings {
   wallResolutionKey: string;        // 嵌入管理器多开墙统一分辨率/比例
   wallColumns: number;              // 0=自动, 2=2列, 3=3列
   language?: string;                // 'auto' | 'zh' | 'en'
+  minimizeToTrayOnClose?: boolean;  // PC 关闭主窗口时最小化到系统托盘保留后台运行
+  passthroughDownload?: boolean;    // 直通鸿蒙「下载」到 /sdcard/Download/HarmonyDownload
+  passthroughDocuments?: boolean;   // 直通鸿蒙「文档」到 /sdcard/Documents/HarmonyDocuments
+  passthroughDesktop?: boolean;     // 直通鸿蒙「桌面」到 /sdcard/HarmonyDesktop
+  autoSyncGallery?: boolean;        // 自动将 Android 截图/相册新图写入鸿蒙相册 (WRITE_IMAGEVIDEO)
+  enableSafBridge?: boolean;        // 劫持 Android 系统文件/图库选择器桥接到鸿蒙原生 Picker
+  customMounts?: PersistedMountEntry[]; // PC/平板任意目录持久化挂载
 }
 
 interface PersistedStateV2 {
@@ -157,6 +166,13 @@ export function defaultGlobalSettings(): GlobalSettings {
     wallResolutionKey: '960x540',
     wallColumns: 0,
     language: 'auto',
+    minimizeToTrayOnClose: true,
+    passthroughDownload: false,
+    passthroughDocuments: false,
+    passthroughDesktop: false,
+    autoSyncGallery: false,
+    enableSafBridge: true,
+    customMounts: [],
   };
 }
 
@@ -410,6 +426,13 @@ class InstanceManagerStore {
                 wallResolutionKey: parsed.globalSettings.wallResolutionKey ?? def.wallResolutionKey,
                 wallColumns: parsed.globalSettings.wallColumns ?? def.wallColumns,
                 language: normalizeLangPref(parsed.globalSettings.language),
+                minimizeToTrayOnClose: parsed.globalSettings.minimizeToTrayOnClose !== false,
+                passthroughDownload: parsed.globalSettings.passthroughDownload === true,
+                passthroughDocuments: parsed.globalSettings.passthroughDocuments === true,
+                passthroughDesktop: parsed.globalSettings.passthroughDesktop === true,
+                autoSyncGallery: parsed.globalSettings.autoSyncGallery === true,
+                enableSafBridge: parsed.globalSettings.enableSafBridge !== false,
+                customMounts: Array.isArray(parsed.globalSettings.customMounts) ? parsed.globalSettings.customMounts : [],
               };
             }
             initAppLang(this.settings.language);
@@ -714,6 +737,13 @@ class InstanceManagerStore {
       wallResolutionKey: this.settings.wallResolutionKey,
       wallColumns: this.settings.wallColumns,
       language: normalizeLangPref(this.settings.language),
+      minimizeToTrayOnClose: this.settings.minimizeToTrayOnClose !== false,
+      passthroughDownload: this.settings.passthroughDownload === true,
+      passthroughDocuments: this.settings.passthroughDocuments === true,
+      passthroughDesktop: this.settings.passthroughDesktop === true,
+      autoSyncGallery: this.settings.autoSyncGallery === true,
+      enableSafBridge: this.settings.enableSafBridge !== false,
+      customMounts: Array.isArray(this.settings.customMounts) ? this.settings.customMounts.slice() : [],
     };
   }
 
@@ -733,8 +763,16 @@ class InstanceManagerStore {
       wallResolutionKey: next.wallResolutionKey && next.wallResolutionKey.length > 0 ? next.wallResolutionKey : '960x540',
       wallColumns: next.wallColumns ?? 0,
       language: nextLang,
+      minimizeToTrayOnClose: next.minimizeToTrayOnClose !== false,
+      passthroughDownload: next.passthroughDownload === true,
+      passthroughDocuments: next.passthroughDocuments === true,
+      passthroughDesktop: next.passthroughDesktop === true,
+      autoSyncGallery: next.autoSyncGallery === true,
+      enableSafBridge: next.enableSafBridge !== false,
+      customMounts: Array.isArray(next.customMounts) ? next.customMounts.slice() : [],
     };
     initAppLang(nextLang);
+    syncExtraMountsConfig(filesDir, this.settings);
     this.syncFusionRunModes();
     this.persist();
   }

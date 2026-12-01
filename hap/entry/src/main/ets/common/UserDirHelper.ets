@@ -1,15 +1,34 @@
 import { abilityAccessCtrl, bundleManager, common, Permissions } from '@kit.AbilityKit';
-import { Environment, fileIo, fileUri, picker } from '@kit.CoreFileKit';
+import { Environment, fileIo, fileShare, fileUri, picker } from '@kit.CoreFileKit';
+import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import native from 'libentry.so';
 
 const TAG: string = 'SvboxUserDir';
 const FOLDER_OBTAIN_SYSCAP: string = 'SystemCapability.FileManagement.File.Environment.FolderObtain';
+const FOLDER_AUTH_SYSCAP: string = 'SystemCapability.FileManagement.AppFileService.FolderAuthorization';
 const BUNDLE_NAME: string = 'org.svbox.android';
+
+export interface PersistedMountEntry {
+  id: string;
+  name: string;
+  uri: string;
+  hostPath: string;
+  guestSubdir: string;
+  enabled: boolean;
+}
 
 export function supportsPublicDirObtain(): boolean {
   try {
     return canIUse(FOLDER_OBTAIN_SYSCAP);
+  } catch (_e) {
+    return false;
+  }
+}
+
+export function supportsFolderPersist(): boolean {
+  try {
+    return canIUse(FOLDER_AUTH_SYSCAP);
   } catch (_e) {
     return false;
   }
@@ -66,6 +85,19 @@ export function getPublicDocumentsRoot(): string {
   return '';
 }
 
+export function getPublicDesktopRoot(): string {
+  if (supportsPublicDirObtain()) {
+    try {
+      const p: string = Environment.getUserDesktopDir();
+      if (p && p.length > 0) {
+        return p;
+      }
+    } catch (_e) {
+    }
+  }
+  return '';
+}
+
 export function isDirWritable(dirPath: string): boolean {
   if (!dirPath || dirPath.length === 0) return false;
   try {
@@ -76,6 +108,40 @@ export function isDirWritable(dirPath: string): boolean {
   } catch (_e) {
     return false;
   }
+}
+
+export async function requestSinglePermission(ctx: common.UIAbilityContext, perm: Permissions): Promise<boolean> {
+  try {
+    const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+    const res = await atManager.requestPermissionsFromUser(ctx, [perm]);
+    return !!(res && res.authResults && res.authResults.length > 0 && res.authResults[0] === 0);
+  } catch (e) {
+    hilog.warn(0x0000, TAG, 'requestSinglePermission %{public}s failed: %{public}s', String(perm), String(e));
+    return false;
+  }
+}
+
+export async function requestClipboardPermission(ctx: common.UIAbilityContext): Promise<boolean> {
+  return requestSinglePermission(ctx, 'ohos.permission.READ_PASTEBOARD');
+}
+
+export async function requestWriteImagePermission(ctx: common.UIAbilityContext): Promise<boolean> {
+  return requestSinglePermission(ctx, 'ohos.permission.WRITE_IMAGEVIDEO');
+}
+
+export async function requestDesktopDirPermission(ctx: common.UIAbilityContext): Promise<boolean> {
+  if (!supportsPublicDirObtain()) return false;
+  return requestSinglePermission(ctx, 'ohos.permission.READ_WRITE_DESKTOP_DIRECTORY');
+}
+
+export async function requestDownloadDirPermission(ctx: common.UIAbilityContext): Promise<boolean> {
+  if (!supportsPublicDirObtain()) return false;
+  return requestSinglePermission(ctx, 'ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY');
+}
+
+export async function requestDocumentsDirPermission(ctx: common.UIAbilityContext): Promise<boolean> {
+  if (!supportsPublicDirObtain()) return false;
+  return requestSinglePermission(ctx, 'ohos.permission.READ_WRITE_DOCUMENTS_DIRECTORY');
 }
 
 export async function requestPublicDirPermissions(ctx: common.UIAbilityContext): Promise<boolean> {
@@ -102,11 +168,6 @@ export async function requestPublicDirPermissions(ctx: common.UIAbilityContext):
   return false;
 }
 
-/**
- * Authorizes a persistent per-app folder under Download/<bundleName> via
- * DocumentViewPicker (DocumentSaveMode.DOWNLOAD) — requires zero ACL permissions
- * and works on 2in1, Tablet, and Phone.
- */
 export async function authorizeAppDownloadDir(ctx: common.UIAbilityContext): Promise<string> {
   try {
     const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
@@ -125,11 +186,6 @@ export async function authorizeAppDownloadDir(ctx: common.UIAbilityContext): Pro
   return '';
 }
 
-/**
- * Requests user-grant Download/Documents directory permission (PC & Tablet API 26+)
- * or falls back to DocumentViewPicker DOWNLOAD mode (Phone / declined grant),
- * returning a guaranteed writable public Download base directory (or '' if canceled).
- */
 export async function ensurePublicDownloadAccess(ctx: common.UIAbilityContext): Promise<string> {
   if (supportsPublicDirObtain()) {
     const granted: boolean = await requestPublicDirPermissions(ctx);
@@ -145,6 +201,99 @@ export async function ensurePublicDownloadAccess(ctx: common.UIAbilityContext): 
     return appDl;
   }
   return '';
+}
+
+function sanitizeMountSubdirName(raw: string): string {
+  const trimmed: string = raw.trim();
+  let out: string = '';
+  for (let i: number = 0; i < trimmed.length; i++) {
+    const ch: string = trimmed.charAt(i);
+    if (ch !== '/' && ch !== '\\' && ch !== ':' && ch !== '\n' && ch !== '\r' && ch !== '\0') {
+      out += ch;
+    }
+  }
+  return out.length > 0 ? out.substring(0, 48) : 'SharedFolder';
+}
+
+/**
+ * Lets the user pick an arbitrary HarmonyOS folder via DocumentViewPicker(FOLDER)
+ * and persists RW access across restarts using FILE_ACCESS_PERSIST.
+ */
+export async function pickAndPersistFolder(ctx: common.UIAbilityContext): Promise<PersistedMountEntry | undefined> {
+  try {
+    const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+    const opts: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+    opts.selectMode = picker.DocumentSelectMode.FOLDER;
+    opts.maxSelectNumber = 1;
+    const uris: Array<string> = await docPicker.select(opts);
+    if (!uris || uris.length === 0 || uris[0].length === 0) {
+      return undefined;
+    }
+    const uri: string = uris[0];
+    if (supportsFolderPersist()) {
+      try {
+        const policy: fileShare.PolicyInfo = {
+          uri: uri,
+          operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE,
+        };
+        await fileShare.persistPermission([policy]);
+        await fileShare.activatePermission([policy]);
+      } catch (pe) {
+        hilog.warn(0x0000, TAG, 'persistPermission warning: %{public}s', String(pe));
+      }
+    }
+    const hostPath: string = new fileUri.FileUri(uri).path;
+    if (!hostPath || hostPath.length === 0) {
+      return undefined;
+    }
+    const segs: string[] = hostPath.split('/').filter((s: string): boolean => s.length > 0);
+    const baseName: string = segs.length > 0 ? segs[segs.length - 1] : 'Folder';
+    const cleanName: string = sanitizeMountSubdirName(baseName);
+    return {
+      id: `mnt_${Date.now()}`,
+      name: cleanName,
+      uri: uri,
+      hostPath: hostPath,
+      guestSubdir: cleanName,
+      enabled: true,
+    };
+  } catch (e) {
+    hilog.error(0x0000, TAG, 'pickAndPersistFolder failed: %{public}s', String(e));
+    return undefined;
+  }
+}
+
+export async function activatePersistedFolders(entries: PersistedMountEntry[]): Promise<void> {
+  if (!supportsFolderPersist() || !entries || entries.length === 0) return;
+  const policies: Array<fileShare.PolicyInfo> = [];
+  for (let i: number = 0; i < entries.length; i++) {
+    const item: PersistedMountEntry = entries[i];
+    if (item.enabled && item.uri && item.uri.length > 0) {
+      policies.push({
+        uri: item.uri,
+        operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE,
+      });
+    }
+  }
+  if (policies.length === 0) return;
+  try {
+    await fileShare.activatePermission(policies);
+    hilog.info(0x0000, TAG, 'Activated %{public}d persisted folder mounts', policies.length);
+  } catch (e) {
+    hilog.warn(0x0000, TAG, 'activatePersistedFolders partial/error: %{public}s', String(e));
+  }
+}
+
+export async function revokePersistedFolder(uri: string): Promise<void> {
+  if (!supportsFolderPersist() || !uri || uri.length === 0) return;
+  try {
+    const policy: fileShare.PolicyInfo = {
+      uri: uri,
+      operationMode: fileShare.OperationMode.READ_MODE | fileShare.OperationMode.WRITE_MODE,
+    };
+    await fileShare.revokePermission([policy]);
+  } catch (_e) {
+  }
 }
 
 export function resolveBestBackupDir(filesDir: string, preferred?: string): string {
@@ -195,19 +344,43 @@ function streamCopyFd(srcFd: number, dstFd: number): void {
   const chunkSize: number = 1024 * 1024;
   const buf: ArrayBuffer = new ArrayBuffer(chunkSize);
   let totalRead: number = 0;
-  while (true) {
-    const n: number = fileIo.readSync(srcFd, buf);
-    if (n <= 0) break;
-    fileIo.writeSync(dstFd, buf, { length: n });
-    totalRead += n;
+  try {
+    while (true) {
+      const n: number = fileIo.readSync(srcFd, buf);
+      if (n <= 0) break;
+      fileIo.writeSync(dstFd, buf, { length: n });
+      totalRead += n;
+    }
+  } catch (e) {
+    hilog.error(0x0000, TAG, 'streamCopyFd error after %{public}d bytes: %{public}s', totalRead, String(e));
+    throw new Error(String(e));
   }
   hilog.info(0x0000, TAG, 'streamCopyFd copied %{public}d bytes', totalRead);
 }
 
-/**
- * Exports a local sandbox/backup file to a user-chosen destination via DocumentViewPicker.save().
- * Requires zero directory permissions.
- */
+export function copyUriToLocalFile(srcUri: string, dstFilePath: string): boolean {
+  try {
+    const src: fileIo.File = fileIo.openSync(srcUri, fileIo.OpenMode.READ_ONLY);
+    try {
+      const dst: fileIo.File = fileIo.openSync(
+        dstFilePath,
+        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC
+      );
+      try {
+        streamCopyFd(src.fd, dst.fd);
+      } finally {
+        fileIo.closeSync(dst);
+      }
+    } finally {
+      fileIo.closeSync(src);
+    }
+    return true;
+  } catch (e) {
+    hilog.error(0x0000, TAG, 'copyUriToLocalFile failed: %{public}s', String(e));
+    return false;
+  }
+}
+
 export async function exportFileViaPicker(
   ctx: common.UIAbilityContext,
   srcFilePath: string,
@@ -242,10 +415,6 @@ export async function exportFileViaPicker(
   }
 }
 
-/**
- * Imports a user-selected file via DocumentViewPicker.select() into a local sandbox path.
- * Returns the selected file's display name on success, or '' if canceled/failed.
- */
 export async function importFileViaPicker(
   ctx: common.UIAbilityContext,
   dstFilePath: string,
@@ -264,17 +433,126 @@ export async function importFileViaPicker(
     }
     const uri: string = uris[0];
     const parts: string[] = uri.split('/');
-    let displayName: string = parts.length > 0 ? parts[parts.length - 1] : 'backup.tar.gz';
+    let displayName: string = parts.length > 0 ? parts[parts.length - 1] : 'file';
     try {
       displayName = decodeURIComponent(displayName);
     } catch (_e) {
     }
-    const src: fileIo.File = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
+    if (!copyUriToLocalFile(uri, dstFilePath)) {
+      return '';
+    }
+    return displayName;
+  } catch (e) {
+    hilog.error(0x0000, TAG, 'importFileViaPicker failed: %{public}s', String(e));
+    return '';
+  }
+}
+
+export async function importMultipleFilesToDir(
+  ctx: common.UIAbilityContext,
+  dstDir: string,
+  maxSelect: number = 9,
+  fileSuffixFilters: string[] = []
+): Promise<string[]> {
+  const imported: string[] = [];
+  try {
+    native.ensureDir(dstDir);
+    const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+    const opts: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+    opts.maxSelectNumber = maxSelect;
+    if (fileSuffixFilters.length > 0) {
+      opts.fileSuffixFilters = fileSuffixFilters;
+    }
+    const uris: Array<string> = await docPicker.select(opts);
+    if (!uris || uris.length === 0) return imported;
+    for (let i: number = 0; i < uris.length; i++) {
+      const uri: string = uris[i];
+      const parts: string[] = uri.split('/');
+      let name: string = parts.length > 0 ? parts[parts.length - 1] : `file_${Date.now()}_${i}`;
+      try {
+        name = decodeURIComponent(name);
+      } catch (_e) {
+      }
+      const clean: string = sanitizeMountSubdirName(name);
+      const dstPath: string = `${dstDir}/${clean}`;
+      if (copyUriToLocalFile(uri, dstPath)) {
+        imported.push(clean);
+      }
+    }
+  } catch (e) {
+    hilog.error(0x0000, TAG, 'importMultipleFilesToDir failed: %{public}s', String(e));
+  }
+  return imported;
+}
+
+/**
+ * Picks photos/videos from HarmonyOS Gallery via zero-permission PhotoViewPicker
+ * and copies them into dstDir. Returns copied filenames.
+ */
+export async function pickPhotosToDir(
+  ctx: common.UIAbilityContext,
+  dstDir: string,
+  maxSelect: number = 9,
+  mimeFilter: string = ''
+): Promise<string[]> {
+  const imported: string[] = [];
+  try {
+    native.ensureDir(dstDir);
+    const photoPicker: photoAccessHelper.PhotoViewPicker = new photoAccessHelper.PhotoViewPicker();
+    const opts: photoAccessHelper.PhotoSelectOptions = new photoAccessHelper.PhotoSelectOptions();
+    opts.maxSelectNumber = maxSelect;
+    const low: string = mimeFilter.toLowerCase();
+    if (low.startsWith('image/')) {
+      opts.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_TYPE;
+    } else if (low.startsWith('video/')) {
+      opts.MIMEType = photoAccessHelper.PhotoViewMIMETypes.VIDEO_TYPE;
+    } else {
+      opts.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE;
+    }
+    const res: photoAccessHelper.PhotoSelectResult = await photoPicker.select(opts);
+    if (!res || !res.photoUris || res.photoUris.length === 0) {
+      return imported;
+    }
+    for (let i: number = 0; i < res.photoUris.length; i++) {
+      const uri: string = res.photoUris[i];
+      const parts: string[] = uri.split('/');
+      let name: string = parts.length > 0 ? parts[parts.length - 1] : `media_${Date.now()}_${i}.jpg`;
+      try {
+        name = decodeURIComponent(name);
+      } catch (_e) {
+      }
+      const clean: string = sanitizeMountSubdirName(name);
+      const dstPath: string = `${dstDir}/${clean}`;
+      if (copyUriToLocalFile(uri, dstPath)) {
+        imported.push(clean);
+      }
+    }
+  } catch (e) {
+    hilog.error(0x0000, TAG, 'pickPhotosToDir failed: %{public}s', String(e));
+  }
+  return imported;
+}
+
+/**
+ * Saves an image or video file directly to HarmonyOS Gallery using WRITE_IMAGEVIDEO.
+ */
+export async function saveMediaToHostGallery(
+  ctx: common.UIAbilityContext,
+  srcFilePath: string,
+  extRaw: string
+): Promise<boolean> {
+  try {
+    const ext: string = extRaw.replace('.', '').toLowerCase();
+    const isVideo: boolean = ext === 'mp4' || ext === 'mov' || ext === 'mkv' || ext === 'webm';
+    const mediaType: photoAccessHelper.PhotoType = isVideo
+      ? photoAccessHelper.PhotoType.VIDEO
+      : photoAccessHelper.PhotoType.IMAGE;
+    const helper: photoAccessHelper.PhotoAccessHelper = photoAccessHelper.getPhotoAccessHelper(ctx);
+    const uri: string = await helper.createAsset(mediaType, ext.length > 0 ? ext : 'jpg');
+    if (!uri || uri.length === 0) return false;
+    const src: fileIo.File = fileIo.openSync(srcFilePath, fileIo.OpenMode.READ_ONLY);
     try {
-      const dst: fileIo.File = fileIo.openSync(
-        dstFilePath,
-        fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC
-      );
+      const dst: fileIo.File = fileIo.openSync(uri, fileIo.OpenMode.READ_WRITE);
       try {
         streamCopyFd(src.fd, dst.fd);
       } finally {
@@ -283,9 +561,9 @@ export async function importFileViaPicker(
     } finally {
       fileIo.closeSync(src);
     }
-    return displayName;
+    return true;
   } catch (e) {
-    hilog.error(0x0000, TAG, 'importFileViaPicker failed: %{public}s', String(e));
-    return '';
+    hilog.warn(0x0000, TAG, 'saveMediaToHostGallery failed: %{public}s', String(e));
+    return false;
   }
 }

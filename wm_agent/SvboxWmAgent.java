@@ -174,6 +174,15 @@ public class SvboxWmAgent {
             imeThread.setDaemon(true);
             imeThread.start();
 
+            Thread bridgeThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    serveBridgeLoop();
+                }
+            }, "svbox-bridge-server");
+            bridgeThread.setDaemon(true);
+            bridgeThread.start();
+
             Thread imeEnsureThread = new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -855,6 +864,9 @@ public class SvboxWmAgent {
                 return "{\"ok\":true,\"connected\":" + (imeFd >= 0 ? "true" : "false")
                         + ",\"focused\":" + (imeFocused ? "true" : "false")
                         + ",\"slot\":" + imeFocusSlot + "}";
+            } else if ("SET_SAF_BRIDGE".equals(cmd) && parts.length >= 2) {
+                boolean enabled = "1".equals(parts[1]) || "true".equalsIgnoreCase(parts[1]);
+                return cmdSetSafBridge(enabled);
             } else if ("SET_DISPLAY_ROTATION".equals(cmd) && parts.length >= 2) {
                 int rot = Integer.parseInt(parts[1]);
                 return cmdSetDisplayRotation(rot);
@@ -2251,6 +2263,91 @@ public class SvboxWmAgent {
             if (ds != null) return ds.slot;
         }
         return 0;
+    }
+
+    private void serveBridgeLoop() {
+        int listenFd = nativeListenUnix("@svbox_bridge");
+        if (listenFd < 0) {
+            log("Failed to listen on @svbox_bridge");
+            return;
+        }
+        log("Listening on @svbox_bridge for Share/SAF bridge");
+        while (true) {
+            final int cfd = nativeAcceptUnix(listenFd);
+            if (cfd < 0) continue;
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    handleBridgeClient(cfd);
+                }
+            }, "svbox-bridge-cli");
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    private void handleBridgeClient(int fd) {
+        try {
+            String line = nativeReadLine(fd);
+            if (line == null) return;
+            line = line.trim();
+            if (line.isEmpty()) return;
+            int sp = line.indexOf(' ');
+            if (sp <= 0 || sp + 1 >= line.length()) return;
+            String cmd = line.substring(0, sp).trim();
+            String b64 = line.substring(sp + 1).trim();
+            String evName = null;
+            if ("BRIDGE_SHARE".equals(cmd)) {
+                evName = "HOST_SHARE";
+            } else if ("BRIDGE_PICK".equals(cmd)) {
+                evName = "HOST_PICK_FILE";
+            } else if ("BRIDGE_SAVE_DONE".equals(cmd)) {
+                evName = "HOST_SAVE_FILE";
+            }
+            if (evName != null) {
+                broadcastEvent("{\"event\":" + jsonStr(evName) + ",\"b64\":" + jsonStr(b64) + "}");
+            }
+        } catch (Throwable t) {
+            log("handleBridgeClient error: " + t);
+        } finally {
+            nativeCloseFd(fd);
+        }
+    }
+
+    private String cmdSetSafBridge(boolean enabled) {
+        final String script = enabled
+                ? "pm enable --user 0 org.svbox.ime/.SafBridgeActivity >/dev/null 2>&1 || true; "
+                  + "pm disable --user 0 com.android.documentsui/.picker.PickActivity >/dev/null 2>&1 || true; "
+                  + "pm disable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity >/dev/null 2>&1 || true; "
+                  + "pm disable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerGetContentActivity >/dev/null 2>&1 || true"
+                : "pm disable --user 0 org.svbox.ime/.SafBridgeActivity >/dev/null 2>&1 || true; "
+                  + "pm enable --user 0 com.android.documentsui/.picker.PickActivity >/dev/null 2>&1 || true; "
+                  + "pm enable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity >/dev/null 2>&1 || true; "
+                  + "pm enable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerGetContentActivity >/dev/null 2>&1 || true";
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                Process p = null;
+                try {
+                    p = new ProcessBuilder("/system/bin/sh", "-c", script)
+                            .redirectErrorStream(true).start();
+                    p.waitFor(8000, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    log("SET_SAF_BRIDGE=" + enabled + " applied");
+                } catch (Throwable err) {
+                    log("SET_SAF_BRIDGE warn: " + err);
+                } finally {
+                    if (p != null) {
+                        try { p.getInputStream().close(); } catch (Throwable ignored) {}
+                        try { p.getErrorStream().close(); } catch (Throwable ignored) {}
+                        try { p.getOutputStream().close(); } catch (Throwable ignored) {}
+                        try { p.destroyForcibly(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }, "svbox-saf-toggle");
+        t.setDaemon(true);
+        t.start();
+        return "{\"ok\":true,\"enabled\":" + (enabled ? "true" : "false") + "}";
     }
 
     private void serveImeLoop() {

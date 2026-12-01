@@ -1,7 +1,9 @@
 import native, { DaemonStartConfig } from 'libentry.so';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { DeviceInstance } from '../model/InstanceModel';
+import { DeviceInstance, GlobalSettings, instanceManager } from '../model/InstanceModel';
+import { syncExtraMountsConfig } from './ExtraMountsHelper';
 import { tr } from './I18n';
+import { activatePersistedFolders } from './UserDirHelper';
 
 const TAG: string = 'SvboxDaemonClient';
 
@@ -94,6 +96,15 @@ class DaemonClientService {
     }
     this.startingIds.add(inst.id);
     try {
+      try {
+        const filesDir: string = AppStorage.get<string>('sandboxFilesDir') ?? '/data/storage/el2/base/haps/entry/files';
+        const gs: GlobalSettings = instanceManager.getGlobalSettings(filesDir);
+        if (gs.customMounts && gs.customMounts.length > 0) {
+          await activatePersistedFolders(gs.customMounts);
+        }
+        syncExtraMountsConfig(filesDir, gs);
+      } catch (_me) {
+      }
       const cfg: DaemonStartConfig = {
         instanceId: inst.id,
         dataSubdir: inst.dataSubdir,

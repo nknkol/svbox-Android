@@ -20,21 +20,32 @@ ANDROID_NS = "http://schemas.android.com/apk/res/android"
 
 # Android framework attribute resource IDs (verified against Android 14 framework)
 ATTR_RES_IDS = {
+    "theme": 0x01010000,
     "label": 0x01010001,
     "name": 0x01010003,
     "permission": 0x01010006,
+    "enabled": 0x0101000e,
     "exported": 0x01010010,
+    "excludeFromRecents": 0x01010017,
+    "authorities": 0x01010018,
+    "grantUriPermissions": 0x0101001b,
+    "priority": 0x0101001c,
+    "launchMode": 0x0101001d,
     "resource": 0x01010025,
+    "mimeType": 0x01010026,
     "minSdkVersion": 0x0101020c,
     "versionCode": 0x0101021b,
     "versionName": 0x0101021c,
+    "noHistory": 0x0101022d,
+    "targetSdkVersion": 0x01010270,
     "imeSubtypeLocale": 0x010102ec,
     "imeSubtypeMode": 0x010102ed,
-    "targetSdkVersion": 0x01010270,
     "isAsciiCapable": 0x010103e9,
     "supportsSwitchingToNextInputMethod": 0x010103eb,
     "directBootAware": 0x01010505,
 }
+
+THEME_TRANSLUCENT_NO_TITLE = 0x01030010
 
 TYPE_REFERENCE = 0x01
 TYPE_STRING = 0x03
@@ -498,8 +509,8 @@ def main():
         "manifest",
         [
             (None, "package", TYPE_STRING, "org.svbox.ime"),
-            (ANDROID_NS, "versionCode", TYPE_INT_DEC, 1),
-            (ANDROID_NS, "versionName", TYPE_STRING, "1.0"),
+            (ANDROID_NS, "versionCode", TYPE_INT_DEC, 2),
+            (ANDROID_NS, "versionName", TYPE_STRING, "1.1"),
         ],
         [
             (
@@ -513,7 +524,7 @@ def main():
             (
                 "application",
                 [
-                    (ANDROID_NS, "label", TYPE_STRING, "Svbox Host IME"),
+                    (ANDROID_NS, "label", TYPE_STRING, "Svbox Host Bridge"),
                     (ANDROID_NS, "directBootAware", TYPE_INT_BOOLEAN, True),
                 ],
                 [
@@ -547,6 +558,89 @@ def main():
                                 [],
                             ),
                         ],
+                    ),
+                    (
+                        "activity",
+                        [
+                            (ANDROID_NS, "name", TYPE_STRING, ".ShareBridgeActivity"),
+                            (ANDROID_NS, "label", TYPE_STRING, "HarmonyOS 分享"),
+                            (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_TRANSLUCENT_NO_TITLE),
+                            (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
+                            (ANDROID_NS, "excludeFromRecents", TYPE_INT_BOOLEAN, True),
+                            (ANDROID_NS, "noHistory", TYPE_INT_BOOLEAN, True),
+                        ],
+                        [
+                            (
+                                "intent-filter",
+                                [(ANDROID_NS, "priority", TYPE_INT_DEC, 999)],
+                                [
+                                    ("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.SEND")], []),
+                                    ("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category.DEFAULT")], []),
+                                    ("data", [(ANDROID_NS, "mimeType", TYPE_STRING, "*/*")], []),
+                                ],
+                            ),
+                            (
+                                "intent-filter",
+                                [(ANDROID_NS, "priority", TYPE_INT_DEC, 999)],
+                                [
+                                    ("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.SEND_MULTIPLE")], []),
+                                    ("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category.DEFAULT")], []),
+                                    ("data", [(ANDROID_NS, "mimeType", TYPE_STRING, "*/*")], []),
+                                ],
+                            ),
+                        ],
+                    ),
+                    (
+                        "activity",
+                        [
+                            (ANDROID_NS, "name", TYPE_STRING, ".SafBridgeActivity"),
+                            (ANDROID_NS, "label", TYPE_STRING, "HarmonyOS 文件"),
+                            (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_TRANSLUCENT_NO_TITLE),
+                            (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
+                            (ANDROID_NS, "excludeFromRecents", TYPE_INT_BOOLEAN, True),
+                        ],
+                        [
+                            (
+                                "intent-filter",
+                                [(ANDROID_NS, "priority", TYPE_INT_DEC, 1000)],
+                                [
+                                    ("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.OPEN_DOCUMENT")], []),
+                                    ("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.GET_CONTENT")], []),
+                                    ("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.CREATE_DOCUMENT")], []),
+                                    ("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category.DEFAULT")], []),
+                                    ("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category.OPENABLE")], []),
+                                    ("data", [(ANDROID_NS, "mimeType", TYPE_STRING, "*/*")], []),
+                                ],
+                            ),
+                            (
+                                "intent-filter",
+                                [(ANDROID_NS, "priority", TYPE_INT_DEC, 1000)],
+                                [
+                                    ("action", [(ANDROID_NS, "name", TYPE_STRING, "android.provider.action.PICK_IMAGES")], []),
+                                    ("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category.DEFAULT")], []),
+                                    ("data", [(ANDROID_NS, "mimeType", TYPE_STRING, "image/*")], []),
+                                    ("data", [(ANDROID_NS, "mimeType", TYPE_STRING, "video/*")], []),
+                                ],
+                            ),
+                            (
+                                "intent-filter",
+                                [(ANDROID_NS, "priority", TYPE_INT_DEC, 1000)],
+                                [
+                                    ("action", [(ANDROID_NS, "name", TYPE_STRING, "android.provider.action.PICK_IMAGES")], []),
+                                    ("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category.DEFAULT")], []),
+                                ],
+                            ),
+                        ],
+                    ),
+                    (
+                        "provider",
+                        [
+                            (ANDROID_NS, "name", TYPE_STRING, ".BridgeFileProvider"),
+                            (ANDROID_NS, "authorities", TYPE_STRING, "org.svbox.ime.bridge"),
+                            (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, False),
+                            (ANDROID_NS, "grantUriPermissions", TYPE_INT_BOOLEAN, True),
+                        ],
+                        [],
                     ),
                 ],
             ),

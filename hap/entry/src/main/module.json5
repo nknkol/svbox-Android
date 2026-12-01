@@ -7,8 +7,7 @@
     "mainElement": "EntryAbility",
     "deviceTypes": [
       "2in1",
-      "tablet",
-      "phone"
+      "tablet"
     ],
     "deliveryWithInstall": true,
     "installationFree": false,
@@ -21,6 +20,17 @@
         "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" }
       },
       {
+        "name": "ohos.permission.READ_PASTEBOARD",
+        "reason": "$string:perm_pasteboard",
+        "usedScene": {
+          "abilities": ["EntryAbility", "AppWindowAbility", "EmulatorWindowAbility"],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.FILE_ACCESS_PERSIST"
+      },
+      {
         "name": "ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY",
         "reason": "$string:perm_download_dir",
         "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" }
@@ -29,6 +39,19 @@
         "name": "ohos.permission.READ_WRITE_DOCUMENTS_DIRECTORY",
         "reason": "$string:perm_documents_dir",
         "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" }
+      },
+      {
+        "name": "ohos.permission.READ_WRITE_DESKTOP_DIRECTORY",
+        "reason": "$string:perm_desktop_dir",
+        "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" }
+      },
+      {
+        "name": "ohos.permission.WRITE_IMAGEVIDEO",
+        "reason": "$string:perm_write_imagevideo",
+        "usedScene": {
+          "abilities": ["EntryAbility", "AppWindowAbility", "EmulatorWindowAbility"],
+          "when": "inuse"
+        }
       },
       {
         "name": "ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY"
@@ -61,6 +84,17 @@
           {
             "entities": ["entity.system.home"],
             "actions": ["ohos.want.action.home"]
+          },
+          {
+            "actions": ["ohos.want.action.sendData"],
+            "uris": [
+              { "scheme": "file", "utd": "general.plain-text", "maxFileSupported": 1 },
+              { "scheme": "https", "utd": "general.hyperlink", "maxFileSupported": 1 },
+              { "scheme": "http", "utd": "general.hyperlink", "maxFileSupported": 1 },
+              { "scheme": "file", "utd": "general.image", "maxFileSupported": 9 },
+              { "scheme": "file", "utd": "general.video", "maxFileSupported": 9 },
+              { "scheme": "file", "utd": "general.file", "maxFileSupported": 9 }
+            ]
           }
         ]
       },
@@ -126,6 +160,13 @@
         "srcEntry": "./ets/entryability/EmbeddedEmulatorAbility.ets",
         "type": "embeddedUI",
         "process": ":embed3",
+        "exported": false
+      },
+      {
+        "name": "TrayPanelAbility",
+        "srcEntry": "./ets/statusbarview/TrayPanelAbility.ets",
+        "type": "statusBarView",
+        "description": "$string:tray_panel_desc",
         "exported": false
       }
     ]
