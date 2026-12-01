@@ -1,0 +1,9 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "Android 空间运行时" },
+    { "name": "EntryAbility_desc", "value": "Android 空间" },
+    { "name": "EntryAbility_label", "value": "Android 空间" },
+    { "name": "perm_internet", "value": "为 Android 应用提供网络连接" },
+    { "name": "perm_user_file", "value": "用于导入和备份 Android 应用、系统镜像与共享文件" }
+  ]
+}

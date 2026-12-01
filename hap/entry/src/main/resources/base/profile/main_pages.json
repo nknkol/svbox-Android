@@ -1,7 +1,6 @@
 {
   "src": [
     "pages/Index",
-    "pages/AppsPage",
     "pages/AppWindowPage",
     "pages/EmulatorWindowPage"
   ]

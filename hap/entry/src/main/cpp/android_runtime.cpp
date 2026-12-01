@@ -5769,6 +5769,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                         std::string resp = WmRpc("PING", 2000);
                         if (resp.find("\"ok\":true") != std::string::npos) {
                             wmAgentReady_.store(true);
+                            SetStatus("Running Android 14");
                             OH_LOG_INFO(LOG_APP, "SvboxWmAgent online (%s)", wmSockCopy.c_str());
                             {
                                 std::lock_guard<std::mutex> wlk(wmEventThreadMu_);

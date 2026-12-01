@@ -36,6 +36,7 @@ import {
 import { getSlotWindow, snapWindowToStageAspect, WindowSnapResult } from '../common/WindowHelper';
 import { daemonClient, DaemonRuntimeStatus, daemonXComponentId } from '../common/DaemonClient';
 import { DeviceInstance, instanceManager } from '../model/InstanceModel';
+import { getAppLang, localizeRuntimeStatus, tr } from '../common/I18n';
 
 const TAG: string = 'SvboxEmuPage';
 
@@ -81,8 +82,10 @@ struct EmulatorWindowPage {
   @LocalStorageProp('emuEmbedded') emuEmbedded: boolean = false;
   @LocalStorageProp('hostLandscape') @Watch('onHostOrientationChanged') hostLandscape: boolean = true;
   @StorageProp('hostImeAttachedSlot') hostImeAttachedSlot: number = -1;
+  @StorageProp('appLang') appLang: string = getAppLang();
 
   @State private running: boolean = false;
+  @State private paused: boolean = false;
   @State private wmAgentReady: boolean = false;
   @State private frames: number = 0;
   @State private dispW: number = 720;
@@ -90,7 +93,8 @@ struct EmulatorWindowPage {
   @State private displayRotation: number = 0; // 0 = natural, 1 = rotated 90 deg CCW
   @State private fps: number = 0;
   @State private refreshRate: number = 120;
-  @State private statusText: string = '正在启动设备系统...';
+  @State private rawStatus: string = '';
+  @State private startError: string = '';
   @State private immersiveFullscreen: boolean = false;
   @State private followOrientation: boolean = true;
   @State private muted: boolean = false;
@@ -369,7 +373,7 @@ struct EmulatorWindowPage {
 
   private async handleToggleRotation(): Promise<void> {
     if (!this.wmAgentReady) {
-      this.showToast('等待 Android 14 窗口服务就绪后再旋转');
+      this.showToast(tr('等待 Android 14 窗口服务就绪后再旋转', 'Wait for Android 14 window service before rotating', this.appLang));
       return;
     }
     const nextRot: number = this.isRotated90() ? 0 : 1;
@@ -378,14 +382,14 @@ struct EmulatorWindowPage {
       const raw: string = await native.daemonWmRpcAsync(this.targetId(), `SET_DISPLAY_ROTATION ${nextRot}`);
       const rep: RotationReply = JSON.parse(raw) as RotationReply;
       if (!rep.ok) {
-        this.showToast('屏幕旋转失败');
+        this.showToast(tr('屏幕旋转失败', 'Failed to rotate screen', this.appLang));
         return;
       }
       const applied: number = rep.rotation !== undefined ? (rep.rotation & 3) : nextRot;
       this.applyGuestRotation(applied, true);
     } catch (err) {
       hilog.warn(0x0000, TAG, 'handleToggleRotation failed: %{public}s', String(err));
-      this.showToast(`旋转异常：${String(err)}`);
+      this.showToast(tr('旋转失败，请重试', 'Rotation failed, please retry', this.appLang));
     } finally {
       setTimeout(() => {
         this.manualRotating = false;
@@ -395,14 +399,14 @@ struct EmulatorWindowPage {
 
   private async handleToggleHostIme(): Promise<void> {
     if (!this.wmAgentReady) {
-      this.showToast('等待 Android 14 窗口服务就绪');
+      this.showToast(tr('等待 Android 14 窗口服务就绪', 'Waiting for Android 14 window service', this.appLang));
       return;
     }
     const attachedNow: boolean = await hostImeManager.toggleManualAttach(0, this.targetId());
     if (attachedNow) {
-      this.showToast('已直接接管鸿蒙系统输入法，可直接打字');
+      this.showToast(tr('已直接接管鸿蒙系统输入法，可直接打字', 'Shared input method enabled — ready to type', this.appLang));
     } else {
-      this.showToast('已释放鸿蒙输入法，恢复键鼠直通');
+      this.showToast(tr('已释放鸿蒙输入法，恢复键鼠直通', 'Shared input method released — direct input restored', this.appLang));
     }
   }
 
@@ -427,13 +431,15 @@ struct EmulatorWindowPage {
     if (!daemonClient.isRunning(id) && inst) {
       const tempDir: string = this.sandboxTempDir.length > 0
         ? this.sandboxTempDir : '/data/storage/el2/base/haps/entry/temp';
-      this.statusText = '正在启动后台容器服务...';
+      this.startError = '';
+      this.rawStatus = 'Booting';
       daemonClient.startForInstance(inst, tempDir, this.svboxPath, this.androidDir, 'full')
         .then((res: string) => {
-          this.statusText = res;
+          this.rawStatus = res;
         })
         .catch((e: Error) => {
-          this.statusText = `启动失败：${String(e)}`;
+          hilog.error(0x0000, TAG, 'startForInstance failed: %{public}s', String(e));
+          this.startError = tr('启动设备失败，请重试', 'Failed to start device, please retry', this.appLang);
         });
     }
 
@@ -457,6 +463,7 @@ struct EmulatorWindowPage {
       try {
         const cur: DaemonRuntimeStatus = daemonClient.getStatus(id, false);
         if (this.running !== cur.running) this.running = cur.running;
+        if (this.paused !== cur.paused) this.paused = cur.paused;
         if (this.muted !== cur.muted) this.muted = cur.muted;
         if (this.wmAgentReady !== cur.wmAgentReady) {
           this.wmAgentReady = cur.wmAgentReady;
@@ -486,11 +493,16 @@ struct EmulatorWindowPage {
             this.refreshRate !== cur.refreshRate) {
           this.refreshRate = cur.refreshRate;
         }
-        if (this.statusText !== cur.status && cur.status.length > 0) {
-          this.statusText = cur.status;
-          if (cur.status.indexOf('Zygote64 启动异常退出') >= 0 && !this.notifiedZygoteErr) {
+        if (this.rawStatus !== cur.status && cur.status.length > 0) {
+          this.rawStatus = cur.status;
+          if (cur.running) {
+            this.startError = '';
+          }
+          const low: string = cur.status.toLowerCase();
+          if (low.includes('zygote') && (cur.status.includes('异常') || low.includes('exit') || low.includes('died') || low.includes('crash')) &&
+              !this.notifiedZygoteErr) {
             this.notifiedZygoteErr = true;
-            this.showToast(cur.status);
+            this.showToast(localizeRuntimeStatus(cur.status, cur.running, cur.wmAgentReady, cur.paused, this.appLang));
           }
         }
         if (!cur.running && !daemonClient.isStarting(id)) {
@@ -546,7 +558,7 @@ struct EmulatorWindowPage {
 
   private async handlePopOutCurrentApp(): Promise<void> {
     if (!this.wmAgentReady) {
-      this.showToast('等待 Android 14 窗口服务就绪');
+      this.showToast(tr('等待 Android 14 窗口服务就绪', 'Waiting for Android 14 window service', this.appLang));
       return;
     }
     const id: string = this.targetId();
@@ -570,7 +582,7 @@ struct EmulatorWindowPage {
         const popRaw: string = await native.daemonWmRpcAsync(id, 'POP_OUT_EMULATOR 1');
         const pr: PopOutReply = JSON.parse(popRaw) as PopOutReply;
         if (!pr.ok) {
-          this.showToast('当前模拟器前台没有可拆出的应用');
+          this.showToast(tr('当前模拟器前台没有可拆出的应用', 'No foreground app available to pop out', this.appLang));
           return;
         }
         targetPkg = pr.packageName ?? '';
@@ -602,7 +614,7 @@ struct EmulatorWindowPage {
       }
     } catch (err) {
       hilog.warn(0x0000, TAG, 'popOut failed: %{public}s', String(err));
-      this.showToast(`拆出失败：${String(err)}`);
+      this.showToast(tr('拆出应用失败，请重试', 'Failed to pop out app, please retry', this.appLang));
     }
   }
 
@@ -610,58 +622,70 @@ struct EmulatorWindowPage {
   private emuMoreMenuBuilder() {
     Menu() {
       if (!this.showFpsInBar()) {
-        MenuItem({ content: `实时帧率：${this.fps}/${this.refreshRate}Hz` })
+        MenuItem({ content: tr(`实时帧率：${this.fps}/${this.refreshRate}Hz`, `Live FPS: ${this.fps}/${this.refreshRate}Hz`, this.appLang) })
           .enabled(false)
       }
       if (!this.showRecentsInBar()) {
-        MenuItem({ content: '多任务视图' })
+        MenuItem({ content: tr('多任务视图', 'Recent Apps', this.appLang) })
           .onClick(() => { native.daemonSendNavKey(this.targetId(), 'recents', 0); })
       }
       if (!this.showImeInBar()) {
         MenuItem({
           content: this.hostImeAttachedSlot === 0
-            ? '关闭鸿蒙共享输入法'
-            : '手动唤起鸿蒙共享输入法'
+            ? tr('关闭鸿蒙共享输入法', 'Disable Shared Input Method', this.appLang)
+            : tr('手动唤起鸿蒙共享输入法', 'Enable Shared Input Method', this.appLang)
         })
           .enabled(this.wmAgentReady)
           .onClick(() => { this.handleToggleHostIme(); })
       }
-      MenuItem({ content: this.isRotated90() ? '旋转回竖屏' : '旋转为横屏' })
+      MenuItem({
+        content: this.isRotated90()
+          ? tr('旋转回竖屏', 'Rotate to Portrait', this.appLang)
+          : tr('旋转为横屏', 'Rotate to Landscape', this.appLang)
+      })
         .enabled(this.wmAgentReady)
         .onClick(() => { this.handleToggleRotation(); })
-      MenuItem({ content: this.muted ? '取消静音' : '静音此设备' })
+      MenuItem({
+        content: this.muted
+          ? tr('取消静音', 'Unmute Device', this.appLang)
+          : tr('静音此设备', 'Mute Device', this.appLang)
+      })
         .onClick(() => {
           this.muted = !this.muted;
           native.daemonSetMuted(this.targetId(), this.muted);
         })
-      MenuItem({ content: '收回管理器多开墙（不断线）' })
+      MenuItem({ content: tr('收回管理器多开墙（不断线）', 'Dock to Multi-Wall (Keep Running)', this.appLang) })
         .onClick(() => { this.dockToMultiOpenWall(); })
-      MenuItem({ content: '关闭窗口并保持后台运行' })
+      MenuItem({ content: tr('关闭窗口并保持后台运行', 'Close Window & Keep Running', this.appLang) })
         .onClick(() => { this.closeWindowKeepDaemon(); })
       if (!this.showPopOutInBar() && !this.emuEmbedded) {
-        MenuItem({ content: '拆出前台应用到独立窗口' })
+        MenuItem({ content: tr('拆出前台应用到独立窗口', 'Pop Out Foreground App', this.appLang) })
           .enabled(this.wmAgentReady)
           .onClick(() => { this.handlePopOutCurrentApp(); })
       }
       if (supportsPcKeymap()) {
-        MenuItem({ content: this.keymapProfile.enabled ? '关闭键鼠映射' : '开启键鼠映射' })
+        MenuItem({
+          content: this.keymapProfile.enabled
+            ? tr('关闭键鼠映射', 'Disable Keymap', this.appLang)
+            : tr('开启键鼠映射', 'Enable Keymap', this.appLang)
+        })
           .onClick(() => { this.toggleKeymapEnabled(); })
-        MenuItem({ content: '编辑键鼠映射布局...' })
+        MenuItem({ content: tr('编辑键鼠映射布局...', 'Edit Keymap Layout...', this.appLang) })
           .onClick(() => {
             this.showMacroPanel = false;
             this.showKeymapEditor = true;
           })
-        MenuItem({ content: '自动化脚本 / 宏录制...' })
+        MenuItem({ content: tr('自动化脚本 / 宏录制...', 'Automation / Macro...', this.appLang) })
           .onClick(() => {
             this.showKeymapEditor = false;
             this.showMacroPanel = !this.showMacroPanel;
           })
       }
-      MenuItem({ content: '音量加' })
+      MenuItem({ content: tr('音量加', 'Volume Up', this.appLang) })
         .onClick(() => { native.daemonSendNavKey(this.targetId(), 'vol_up', 0); })
-      MenuItem({ content: '音量减' })
+      MenuItem({ content: tr('音量减', 'Volume Down', this.appLang) })
         .onClick(() => { native.daemonSendNavKey(this.targetId(), 'vol_down', 0); })
-      MenuItem({ content: '电源键 / 锁屏唤醒' })
+      MenuItem({ content: tr('电源键 / 锁屏唤醒', 'Power / Wake', this.appLang) })
         .onClick(() => { native.daemonSendNavKey(this.targetId(), 'power', 0); })
     }
   }
@@ -674,7 +698,7 @@ struct EmulatorWindowPage {
   private toggleKeymapEnabled(): void {
     if (this.keymapProfile.items.length === 0) {
       this.showKeymapEditor = true;
-      this.showToast('尚未配置键位，请选择模板或添加键位');
+      this.showToast(tr('尚未配置键位，请选择模板或添加键位', 'No key bindings yet — select a preset or add keys', this.appLang));
       return;
     }
     const next: KeymapProfile = {
@@ -686,7 +710,9 @@ struct EmulatorWindowPage {
     this.keymapProfile = next;
     keymapStore.saveProfile(this.getFilesDir(), next);
     applyKeymapToNative(0, next);
-    this.showToast(next.enabled ? '已开启键鼠映射' : '已关闭键鼠映射');
+    this.showToast(next.enabled
+      ? tr('已开启键鼠映射', 'Keymap enabled', this.appLang)
+      : tr('已关闭键鼠映射', 'Keymap disabled', this.appLang));
   }
 
   private handleSaveKeymap(profile: KeymapProfile): void {
@@ -694,17 +720,19 @@ struct EmulatorWindowPage {
     this.showKeymapEditor = false;
     keymapStore.saveProfile(this.getFilesDir(), profile);
     applyKeymapToNative(0, profile);
-    this.showToast(profile.enabled ? `键鼠映射已生效 (${profile.items.length} 项)` : '键鼠映射已清空');
+    this.showToast(profile.enabled
+      ? tr(`键鼠映射已生效 (${profile.items.length} 项)`, `Keymap active (${profile.items.length} items)`, this.appLang)
+      : tr('键鼠映射已清空', 'Keymap cleared', this.appLang));
   }
 
   private async handlePasteClipboard(): Promise<void> {
     if (!this.wmAgentReady) {
-      this.showToast('等待系统服务就绪');
+      this.showToast(tr('等待系统服务就绪', 'Waiting for system service', this.appLang));
       return;
     }
     const ok: boolean = await pasteHostClipboardToAndroid(0, this.targetId());
     if (!ok) {
-      this.showToast('剪贴板为空或未读取到文本');
+      this.showToast(tr('剪贴板为空或未读取到文本', 'Clipboard is empty or has no text', this.appLang));
     }
   }
 
@@ -745,7 +773,9 @@ struct EmulatorWindowPage {
         }
         next.push({ instanceId: r.instanceId, running: true, name: nm, resKey: rk });
       }
-      if (next.length !== this.peerRunning.length) {
+      const nextIds: string = next.map((x: PeerRunningEntry): string => `${x.instanceId}:${x.name}`).join(',');
+      const curIds: string = this.peerRunning.map((x: PeerRunningEntry): string => `${x.instanceId}:${x.name}`).join(',');
+      if (nextIds !== curIds) {
         this.peerRunning = next;
       }
     } catch (_e) {
@@ -783,10 +813,24 @@ struct EmulatorWindowPage {
   }
 
   private getDisplayLoadingStatus(): string {
-    if (!this.running && this.statusText.length > 0 && this.statusText !== 'Idle') {
-      return this.statusText;
+    if (!this.running && this.startError.length > 0) {
+      return this.startError;
     }
-    return '正在启动 Android 14 设备系统，请稍候...';
+    if (this.rawStatus.length > 0) {
+      const localized: string = localizeRuntimeStatus(
+        this.rawStatus,
+        this.running,
+        this.wmAgentReady,
+        this.paused,
+        this.appLang
+      );
+      const readyLabel: string = tr('就绪', 'Ready', this.appLang);
+      if (!this.running && localized === readyLabel) {
+        return tr('正在启动 Android 14 设备系统，请稍候...', 'Starting Android 14 device, please wait...', this.appLang);
+      }
+      return localized;
+    }
+    return tr('正在启动 Android 14 设备系统，请稍候...', 'Starting Android 14 device, please wait...', this.appLang);
   }
 
   build() {
@@ -799,7 +843,7 @@ struct EmulatorWindowPage {
               SymbolGlyph($r('sys.symbol.chevron_left'))
                 .fontSize(IconSize.XS)
                 .fontColor([$r('sys.color.icon_primary')])
-              Text('设备管理')
+              Text(tr('设备管理', 'Devices', this.appLang))
                 .fontSize(FontSize.CAPTION)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_primary'))
@@ -852,7 +896,7 @@ struct EmulatorWindowPage {
               SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
                 .fontSize(IconSize.XS)
                 .fontColor([$r('sys.color.icon_emphasize')])
-              Text('全屏')
+              Text(tr('全屏', 'Fullscreen', this.appLang))
                 .fontSize(FontSize.CAPTION)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_emphasize'))
@@ -896,7 +940,7 @@ struct EmulatorWindowPage {
           }
 
           if (this.showTitleInBar()) {
-            Text(this.emuInstanceName.length > 0 ? this.emuInstanceName : 'Android 14 · 默认设备')
+            Text(this.emuInstanceName.length > 0 ? this.emuInstanceName : tr('Android 14 · 默认设备', 'Android 14 · Default', this.appLang))
               .fontSize(FontSize.BODY_MD)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.font_primary'))
@@ -966,7 +1010,7 @@ struct EmulatorWindowPage {
               if (result === PasteButtonOnClickResult.SUCCESS) {
                 this.handlePasteClipboard();
               } else {
-                this.showToast('剪贴板授权失败，请直接按 Ctrl+V 粘贴');
+                this.showToast(tr('剪贴板授权失败，请直接按 Ctrl+V 粘贴', 'Clipboard permission denied — press Ctrl+V to paste', this.appLang));
               }
             })
 
@@ -1075,7 +1119,7 @@ struct EmulatorWindowPage {
               SymbolGlyph($r('sys.symbol.arrow_down_right_and_arrow_up_left'))
                 .fontSize(IconSize.XS)
                 .fontColor(['#FFFFFF'])
-              Text('退出全屏')
+              Text(tr('退出全屏', 'Exit Fullscreen', this.appLang))
                 .fontSize(FontSize.CAPTION)
                 .fontWeight(FontWeight.Medium)
                 .fontColor('#FFFFFF')

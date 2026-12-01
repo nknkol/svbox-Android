@@ -1,6 +1,7 @@
 import native, { DaemonStartConfig } from 'libentry.so';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { DeviceInstance } from '../model/InstanceModel';
+import { tr } from './I18n';
 
 const TAG: string = 'SvboxDaemonClient';
 
@@ -44,7 +45,7 @@ export function emptyDaemonStatus(instanceId: string): DaemonRuntimeStatus {
     guestRotation: 0,
     gpuMode: 'vulkan',
     gpuRenderer: '',
-    status: '已停止',
+    status: tr('已停止', 'Stopped'),
     cpuset: '',
     muted: false,
     activeProcs: 0,
@@ -86,10 +87,10 @@ class DaemonClientService {
     overrideH?: number
   ): Promise<string> {
     if (this.isRunning(inst.id)) {
-      return 'Already running';
+      return tr('已在运行', 'Already running');
     }
     if (this.startingIds.has(inst.id)) {
-      return 'Starting';
+      return tr('启动中', 'Starting');
     }
     this.startingIds.add(inst.id);
     try {

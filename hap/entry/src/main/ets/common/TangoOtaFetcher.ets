@@ -3,6 +3,7 @@ import { cryptoFramework } from '@kit.CryptoArchitectureKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { buffer, util } from '@kit.ArkTS';
 import native from 'libentry.so';
+import { tr } from './I18n';
 
 export interface TangoOtaPreset {
   id: string;
@@ -21,10 +22,17 @@ export interface TangoOtaProgress {
 }
 
 export const TANGO_OTA_PRESETS: TangoOtaPreset[] = [
-  { id: 'op16', label: '一加 16 · Android 17（推荐）', model: 'PYB110', letter: 'A', rui: 7, reqMode: 'manual' },
-  { id: 'op15', label: '一加 15 · Android 16', model: 'PLK110', letter: 'A', rui: 6, reqMode: 'manual' },
-  { id: 'op13', label: '一加 13 · Android 16', model: 'PJZ110', letter: 'C', rui: 6, reqMode: 'manual' },
+  { id: 'op16', label: tr('一加 16 · Android 17（推荐）', 'OnePlus 16 · Android 17 (Recommended)'), model: 'PYB110', letter: 'A', rui: 7, reqMode: 'manual' },
+  { id: 'op15', label: tr('一加 15 · Android 16', 'OnePlus 15 · Android 16'), model: 'PLK110', letter: 'A', rui: 6, reqMode: 'manual' },
+  { id: 'op13', label: tr('一加 13 · Android 16', 'OnePlus 13 · Android 16'), model: 'PJZ110', letter: 'C', rui: 6, reqMode: 'manual' },
 ];
+
+export function formatTangoOtaPresetLabel(preset: TangoOtaPreset, lang?: string): string {
+  if (preset.id === 'op16') return tr('一加 16 · Android 17（推荐）', 'OnePlus 16 · Android 17 (Recommended)', lang);
+  if (preset.id === 'op15') return tr('一加 15 · Android 16', 'OnePlus 15 · Android 16', lang);
+  if (preset.id === 'op13') return tr('一加 13 · Android 16', 'OnePlus 13 · Android 16', lang);
+  return preset.label;
+}
 
 const CN_OTA_SERVER_URL: string = 'https://component-otapc-cn.allawntech.com/update/v3';
 const CN_OTA_PUBKEY_B64: string =
@@ -156,7 +164,7 @@ interface TangoOtaErrObj {
 }
 
 function formatOtaErr(e: Object | string | undefined): string {
-  if (e === undefined) return '未知错误';
+  if (e === undefined) return tr('未知错误', 'Unknown error');
   if (typeof e === 'string') return e;
   if (e instanceof Error) {
     return e.message && e.message.length > 0 ? e.message : String(e);
@@ -166,7 +174,7 @@ function formatOtaErr(e: Object | string | undefined): string {
     return obj.code !== undefined ? `[${obj.code}] ${obj.message}` : obj.message;
   }
   if (obj.code !== undefined) {
-    return `错误码 ${obj.code}`;
+    return tr(`错误码 ${obj.code}`, `Error ${obj.code}`);
   }
   return String(e);
 }
@@ -325,7 +333,7 @@ function decodeProtobufFields(buf: Uint8Array): TangoOtaPbField[] {
       pos += 4;
       out.push({ field: field, wtype: wtype, numVal: 0, bytesVal: slice });
     } else {
-      throw new Error(`不支持的 protobuf wire type: ${wtype}`);
+      throw new Error(tr('升级包校验失败，请重试或更换镜像源', 'Package verification failed, please retry or switch mirror'));
     }
   }
   return out;
@@ -390,7 +398,9 @@ function parseSystemExtManifest(manifestBytes: Uint8Array): TangoOtaPartManifest
       }
     }
   }
-  throw new Error('payload.bin 清单中未找到 system_ext 分区');
+  throw new Error(
+    tr('该升级包中未找到 32 位加速组件，请切换其他预设重试', '32-bit accelerator not found in this package, please switch preset and retry')
+  );
 }
 
 class TangoOtaFetcherService {
@@ -571,7 +581,10 @@ class TangoOtaFetcherService {
       });
       this.checkCancel();
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
-        throw new Error(`OTA 查询服务器返回 HTTP ${resp.responseCode}`);
+        throw new Error(tr(
+          `升级包服务器响应异常 (HTTP ${resp.responseCode})，请稍后重试`,
+          `Update server returned HTTP ${resp.responseCode}, please try again later`
+        ));
       }
       rawResp = typeof resp.result === 'string' ? resp.result : String(resp.result);
     } finally {
@@ -581,14 +594,23 @@ class TangoOtaFetcherService {
 
     const outer: TangoOtaOuterResp = JSON.parse(rawResp) as TangoOtaOuterResp;
     if (outer.responseCode !== undefined && outer.responseCode !== 200) {
-      throw new Error(`OTA 查询失败 (${outer.responseCode}): ${outer.errMsg ?? ''}`);
+      throw new Error(tr(
+        '暂未查询到可用升级包，请稍后重试或切换来源',
+        'No available update package found, please retry or switch source'
+      ));
     }
     if (!outer.body || outer.body.length === 0) {
-      throw new Error('OTA 响应体为空');
+      throw new Error(tr(
+        '升级包响应数据为空，请稍后重试',
+        'Empty response from update server, please retry'
+      ));
     }
     const encBody: TangoOtaEncBody = JSON.parse(outer.body) as TangoOtaEncBody;
     if (!encBody.cipher || !encBody.iv) {
-      throw new Error('OTA 加密体缺少 cipher/iv');
+      throw new Error(tr(
+        '升级包信息校验失败，请重试或切换来源',
+        'Package info verification failed, please retry or switch source'
+      ));
     }
     const decBytes: Uint8Array = await this.aes256Ctr(
       b64.decodeSync(encBody.cipher),
@@ -611,7 +633,10 @@ class TangoOtaFetcherService {
       }
     }
     if (otaUrl.length === 0) {
-      throw new Error('OTA 响应中未包含固件下载地址');
+      throw new Error(tr(
+        '暂未找到可用的升级包下载地址，请切换其他来源重试',
+        'No download URL available for this preset, please try another source'
+      ));
     }
     return {
       url: otaUrl,
@@ -693,7 +718,10 @@ class TangoOtaFetcherService {
         readTimeout: 20000,
       });
       if (resp.responseCode !== 206 && resp.responseCode !== 200) {
-        throw new Error(`探测固件大小失败 (HTTP ${resp.responseCode})`);
+        throw new Error(tr(
+          `连接升级包节点失败 (HTTP ${resp.responseCode})`,
+          `Failed to connect to package server (HTTP ${resp.responseCode})`
+        ));
       }
       const cr: string = getHeaderCI(resp.header, 'content-range');
       const slashIdx: number = cr.lastIndexOf('/');
@@ -704,7 +732,10 @@ class TangoOtaFetcherService {
       const cl: string = getHeaderCI(resp.header, 'content-length');
       const clNum: number = Number(cl.trim());
       if (clNum > 0) return clNum;
-      throw new Error('OTA CDN 未返回 Content-Range / Content-Length');
+      throw new Error(tr(
+        '下载节点暂不支持按需提取，请切换来源重试',
+        'Download server does not support on-demand extraction, please switch source'
+      ));
     } finally {
       try { req.destroy(); } catch (_e) {}
       if (this.activeReq === req) this.activeReq = undefined;
@@ -734,7 +765,10 @@ class TangoOtaFetcherService {
       });
       this.checkCancel();
       if (resp.responseCode !== 206 && resp.responseCode !== 200) {
-        throw new Error(`HTTP Range 请求失败 (${resp.responseCode})`);
+        throw new Error(tr(
+          `拉取升级包数据失败 (HTTP ${resp.responseCode})`,
+          `Failed to fetch package data (HTTP ${resp.responseCode})`
+        ));
       }
       const ab: ArrayBuffer = resp.result as ArrayBuffer;
       const u8: Uint8Array = new Uint8Array(ab);
@@ -760,7 +794,7 @@ class TangoOtaFetcherService {
       }
     }
     if (eocdPos < 0) {
-      throw new Error('远程 OTA ZIP 缺少 EOCD 记录');
+      throw new Error(tr('升级包校验失败，请重试或更换镜像源', 'Package verification failed, please retry or switch mirror'));
     }
 
     let cdSize: number = readU32LE(tail, eocdPos + 12);
@@ -775,12 +809,12 @@ class TangoOtaFetcherService {
         }
       }
       if (locPos < 0) {
-        throw new Error('未找到 ZIP64 EOCD Locator');
+        throw new Error(tr('升级包校验失败，请重试或更换镜像源', 'Package verification failed, please retry or switch mirror'));
       }
       const z64Off: number = readU64LE(tail, locPos + 8);
       const z64: Uint8Array = await this.httpRangeRead(url, fileSize, z64Off, 56);
       if (z64[0] !== 0x50 || z64[1] !== 0x4B || z64[2] !== 0x06 || z64[3] !== 0x06) {
-        throw new Error('无效的 ZIP64 EOCD');
+        throw new Error(tr('升级包校验失败，请重试或更换镜像源', 'Package verification failed, please retry or switch mirror'));
       }
       cdSize = readU64LE(z64, 40);
       cdOffset = readU64LE(z64, 48);
@@ -831,11 +865,11 @@ class TangoOtaFetcherService {
 
       if (name === 'payload.bin') {
         if (method !== 0) {
-          throw new Error(`payload.bin 非 STORED 格式 (method=${method})`);
+          throw new Error(tr('该升级包格式暂不支持按需提取，请切换其他来源重试', 'This package format does not support on-demand extraction, please switch source'));
         }
         const lh: Uint8Array = await this.httpRangeRead(url, fileSize, lhOff, 30);
         if (lh[0] !== 0x50 || lh[1] !== 0x4B || lh[2] !== 0x03 || lh[3] !== 0x04) {
-          throw new Error('无效的 payload.bin 本地文件头');
+          throw new Error(tr('升级包校验失败，请重试或更换镜像源', 'Package verification failed, please retry or switch mirror'));
         }
         const lnLen: number = readU16LE(lh, 26);
         const leLen: number = readU16LE(lh, 28);
@@ -843,7 +877,7 @@ class TangoOtaFetcherService {
       }
       pos += 46 + nameLen + extraLen + cmtLen;
     }
-    throw new Error('远程 OTA 包中未找到 payload.bin');
+    throw new Error(tr('升级包校验失败，请重试或更换镜像源', 'Package verification failed, please retry or switch mirror'));
   }
 
   public async fetchAndInstallFromOta(
@@ -852,7 +886,7 @@ class TangoOtaFetcherService {
     onProgress: (p: TangoOtaProgress) => void
   ): Promise<string> {
     if (this.busy) {
-      return 'ERR:已有正在进行的获取任务';
+      return `ERR:${tr('已有正在进行的获取任务', 'A fetch task is already in progress')}`;
     }
     this.busy = true;
     this.cancelRequested = false;
@@ -869,18 +903,26 @@ class TangoOtaFetcherService {
     };
 
     try {
-      emit('query', 5, `正在向官方 OTA 查询 ${preset.model} 最新固件...`);
+      emit(
+        'query',
+        5,
+        tr(`正在查询 ${preset.model} 最新官方升级包...`, `Querying latest official update package (${preset.model})...`)
+      );
       const qRes: TangoOtaQueryResult = await this.queryOplusCnOta(preset);
-      emit('query', 12, `已匹配固件 ${qRes.versionName}，正在解析高速节点...`);
+      emit(
+        'query',
+        12,
+        tr(`已匹配系统版本 ${qRes.versionName}，正在连接高速节点...`, `Matched version ${qRes.versionName}, connecting to download node...`)
+      );
 
       const directUrl: string = await this.resolveOtaRedirect(qRes.url);
       const totalSize: number = await this.probeRemoteSize(directUrl);
 
-      emit('manifest', 20, '正在按需读取 payload.bin 清单（Range 分片）...');
+      emit('manifest', 20, tr('正在解析系统升级包清单...', 'Parsing OTA package manifest...'));
       const payloadLoc: TangoOtaZipEntryLoc = await this.findZipPayloadOffset(directUrl, totalSize);
       const pHdr: Uint8Array = await this.httpRangeRead(directUrl, totalSize, payloadLoc.dataOffset, 24);
       if (pHdr[0] !== 0x43 || pHdr[1] !== 0x72 || pHdr[2] !== 0x41 || pHdr[3] !== 0x55) {
-        throw new Error('无效的 payload.bin CrAU 魔数');
+        throw new Error(tr('升级包校验失败，请重试或更换镜像源', 'Package verification failed, please retry or switch mirror'));
       }
       const manifestSz: number = readU64BE(pHdr, 12);
       const sigSz: number = readU32BE(pHdr, 20);
@@ -940,7 +982,7 @@ class TangoOtaFetcherService {
             const decAb: ArrayBuffer = await native.decompressXzAsync(copyAb);
             outBytes = new Uint8Array(decAb);
           } else {
-            throw new Error(`暂不支持的 payload 操作类型 (${op.opType})，请切换机型预设`);
+            throw new Error(tr('该升级包格式暂不支持按需提取，请切换其他预设重试', 'This package format is not supported, please switch preset and retry'));
           }
         }
         if (outBytes.length < rawLen) {
@@ -997,11 +1039,11 @@ class TangoOtaFetcherService {
       };
 
       // EROFS superblock & directory walk
-      emit('erofs', 45, '正在定位 system_ext/bin/tango_translator...');
+      emit('erofs', 45, tr('正在定位 32 位加速组件...', 'Locating 32-bit accelerator...'));
       const sb: Uint8Array = await partRead(1024, 128);
       const erofsMagic: number = readU32LE(sb, 0);
       if (erofsMagic !== 0xE0F5E1E2) {
-        throw new Error(`system_ext 非 EROFS 格式 (magic=0x${erofsMagic.toString(16)})`);
+        throw new Error(tr('升级包格式暂不兼容，请切换其他预设重试', 'Incompatible package format, please switch preset and retry'));
       }
       const blkszBits: number = sb[12];
       const erofsBlksz: number = 1 << blkszBits;
@@ -1137,7 +1179,7 @@ class TangoOtaFetcherService {
           return out;
         }
         if (ino.layout !== 1 && ino.layout !== 3) {
-          throw new Error(`不支持的 EROFS 布局类型: ${ino.layout}`);
+          throw new Error(tr('升级包格式暂不兼容，请切换其他预设重试', 'Incompatible package format, please switch preset and retry'));
         }
         const hdrOff: number = (ino.tailOff + 3) & ~3;
         const nLclusters: number = Math.floor((ino.size + erofsBlksz - 1) / erofsBlksz);
@@ -1193,7 +1235,7 @@ class TangoOtaFetcherService {
               while (nz < comp.length && comp[nz] === 0) nz++;
               const alg: number = lc.ltype === 1 ? algHead1 : ((hAlgType >>> 4) & 0x0F);
               if (alg !== 0) {
-                throw new Error(`不支持的 EROFS 文件压缩算法 (${alg})`);
+                throw new Error(tr('升级包压缩格式暂不兼容，请切换其他预设重试', 'Incompatible package compression, please switch preset and retry'));
               }
               const decomp: Uint8Array = lz4DecompressBlock(comp.subarray(nz), want);
               const take: number = Math.min(want, decomp.length);
@@ -1207,7 +1249,7 @@ class TangoOtaFetcherService {
             const pct: number = Math.min(92, 60 + Math.floor((i * 32) / lclusters.length));
             if (pct > lastPct) {
               lastPct = pct;
-              emit('extract', pct, `正在流式提取 tango_translator (${pct}%)...`);
+              emit('extract', pct, tr(`正在提取 32 位加速组件 (${pct}%)...`, `Extracting 32-bit accelerator (${pct}%)...`));
             }
           }
         }
@@ -1255,7 +1297,10 @@ class TangoOtaFetcherService {
             }
           }
           if (foundNid < 0) {
-            throw new Error(`未在固件中找到 system_ext/${relParts.join('/')}`);
+            throw new Error(tr(
+              '该升级包中未包含 32 位加速组件，请切换其他预设重试',
+              '32-bit accelerator not found in this package, please switch preset and retry'
+            ));
           }
           curNid = foundNid;
         }
@@ -1263,10 +1308,17 @@ class TangoOtaFetcherService {
       };
 
       const tangoIno: TangoOtaErofsInode = await lookupPath(['bin', 'tango_translator']);
-      emit('extract', 60, `已定位 tango_translator (${(tangoIno.size / 1024).toFixed(0)} KB)，正在拉取数据块...`);
+      emit(
+        'extract',
+        60,
+        tr(
+          `已定位 32 位加速组件（约 ${(tangoIno.size / 1024).toFixed(0)} KB），正在提取...`,
+          `Located 32-bit accelerator (~${(tangoIno.size / 1024).toFixed(0)} KB), extracting...`
+        )
+      );
       const tangoBytes: Uint8Array = await readErofsFile(tangoIno, true);
 
-      emit('install', 95, '正在校验 AArch64 ELF 并安装到应用私有目录...');
+      emit('install', 95, tr('正在校验并安装 32 位加速组件...', 'Verifying and installing 32-bit accelerator...'));
       const transDir: string = `${filesDir}/translators`;
       native.ensureDir(transDir);
       const tmpPath: string = `${transDir}/.ota_tango_${Date.now()}.bin`;
@@ -1297,12 +1349,16 @@ class TangoOtaFetcherService {
       }
 
       const mbStr: string = (this.fetchedBytes / (1024 * 1024)).toFixed(2);
-      emit('done', 100, `获取并安装完成（仅拉取 ${mbStr} MB · ${this.rangeReqs} 次分片）`);
+      emit(
+        'done',
+        100,
+        tr(`获取并安装完成（仅消耗约 ${mbStr} MB 流量）`, `Downloaded and installed (only ${mbStr} MB transferred)`)
+      );
       return instRes;
     } catch (e) {
       const msg: string = formatOtaErr(e);
       if (this.cancelRequested || msg === 'CANCELLED') {
-        emit('cancelled', 0, '已取消在线获取');
+        emit('cancelled', 0, tr('已取消在线获取', 'Download cancelled'));
         return 'CANCELLED';
       }
       emit('error', 0, msg);

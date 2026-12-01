@@ -2,6 +2,8 @@ import { AbilityStage, Want } from '@kit.AbilityKit';
 import { fileIo } from '@kit.CoreFileKit';
 import { buffer } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { initAppLang } from '../common/I18n';
+import { GlobalSettings, instanceManager } from '../model/InstanceModel';
 
 const TAG: string = 'SvboxStage';
 
@@ -69,6 +71,12 @@ export default class MyAbilityStage extends AbilityStage {
 
   onCreate(): void {
     hilog.info(0x0000, TAG, 'MyAbilityStage onCreate');
+    try {
+      const gs: GlobalSettings = instanceManager.getGlobalSettings(this.context.filesDir);
+      initAppLang(gs.language);
+    } catch (_e) {
+      initAppLang('auto');
+    }
     this.stageGuestRawfileBundle();
   }
 

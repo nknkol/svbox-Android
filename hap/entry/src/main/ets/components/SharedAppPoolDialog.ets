@@ -2,6 +2,7 @@ import { common } from '@kit.AbilityKit';
 import { LengthUnit } from '@kit.ArkUI';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import native from 'libentry.so';
+import { daemonClient, DaemonRuntimeStatus } from '../common/DaemonClient';
 import {
   ControlSize,
   FontSize,
@@ -9,6 +10,7 @@ import {
   Radius,
   Spacing
 } from '../common/DesignTokens';
+import { getAppLang, tr } from '../common/I18n';
 import { DeviceInstance } from '../model/InstanceModel';
 
 export interface SharedAppRecord {
@@ -59,6 +61,7 @@ export struct SharedAppPoolDialog {
   onClose: () => void = (): void => {};
   onToast: (msg: string) => void = (_msg: string): void => {};
 
+  @StorageProp('appLang') appLang: string = getAppLang();
   @State private activeTab: string = 'pool'; // 'pool' | 'promote'
   @State private sharedApps: SharedAppRecord[] = [];
   @State private selectedInstId: string = '';
@@ -111,22 +114,39 @@ export struct SharedAppPoolDialog {
     const pkgDir: string = native.getSharedPkgDir(this.filesDir, pkg);
     if (pkgDir.length === 0 || this.tempDir.length === 0) return 0;
     let synced: number = 0;
+    const runningIds: Set<string> = new Set<string>();
+    try {
+      const daemonList: DaemonRuntimeStatus[] = daemonClient.listRunning();
+      for (let i: number = 0; i < daemonList.length; i++) {
+        if (daemonList[i].running && daemonList[i].instanceId.length > 0) {
+          runningIds.add(daemonList[i].instanceId);
+        }
+      }
+    } catch (_e) {
+    }
     try {
       const raw: string = native.listRunningInstances(this.tempDir);
       const running: RunningInstanceBrief[] = JSON.parse(raw) as RunningInstanceBrief[];
       if (Array.isArray(running)) {
         for (let i: number = 0; i < running.length; i++) {
-          const r: RunningInstanceBrief = running[i];
-          if (!r.running) continue;
-          const rep: string = await native.sendInstanceCtrlAsync(
-            this.tempDir, r.instanceId, `INSTALL_SHARED_PKG ${pkgDir}`, 60000
-          );
-          if (rep.indexOf('OK') === 0) {
-            synced += 1;
+          if (running[i].running && running[i].instanceId.length > 0) {
+            runningIds.add(running[i].instanceId);
           }
         }
       }
     } catch (_e) {
+    }
+    const idList: string[] = Array.from(runningIds);
+    for (let i: number = 0; i < idList.length; i++) {
+      try {
+        const rep: string = await native.sendInstanceCtrlAsync(
+          this.tempDir, idList[i], `INSTALL_SHARED_PKG ${pkgDir}`, 60000
+        );
+        if (rep.indexOf('OK') === 0) {
+          synced += 1;
+        }
+      } catch (_e) {
+      }
     }
     return synced;
   }
@@ -147,7 +167,11 @@ export struct SharedAppPoolDialog {
       const cleanLabel: string = rawName.replace(/\.(apk|xapk|apks)$/i, '');
       const stagePath: string = `${this.tempDir}/shared_import_${Date.now()}.pkg`;
 
-      this.busyText = `正在导入 ${rawName} 到共享应用库...`;
+      this.busyText = tr(
+        `正在导入 ${rawName} 到共享应用库...`,
+        `Importing ${rawName} to Shared App Pool...`,
+        this.appLang
+      );
       const inFile: fileIo.File = fileIo.openSync(srcUri, fileIo.OpenMode.READ_ONLY);
       const outFile: fileIo.File = fileIo.openSync(
         stagePath,
@@ -174,19 +198,31 @@ export struct SharedAppPoolDialog {
         this.refreshPool();
         this.refreshInstanceApps();
         if (pkg.length > 0) {
-          this.busyText = `已加入共享库，正在同步到运行中设备 (${pkg})...`;
+          this.busyText = tr(
+            `已加入共享库，正在同步到运行中设备 (${pkg})...`,
+            `Added to pool, syncing to running devices (${pkg})...`,
+            this.appLang
+          );
           const synced: number = await this.syncPkgToRunningInstances(pkg);
           this.onToast(
             synced > 0
-              ? `已共享 ${pkg}，并实时同步到 ${synced} 台运行中设备（其余设备启动即用）`
-              : `已加入共享应用库 (${pkg})，所有已开启共享库的设备启动即用`
+              ? tr(
+                  `已共享 ${pkg}，并实时同步到 ${synced} 台运行中设备（其余设备启动即用）`,
+                  `Shared ${pkg} and synced to ${synced} running device(s) (ready on boot for others)`,
+                  this.appLang
+                )
+              : tr(
+                  `已加入共享应用库 (${pkg})，所有已开启共享库的设备启动即用`,
+                  `Added ${pkg} to Shared App Pool. Ready on boot for devices with sharing enabled.`,
+                  this.appLang
+                )
           );
         }
       } else {
-        this.onToast(res.replace(/^ERR:/, '共享导入失败：'));
+        this.onToast(res.replace(/^ERR:/, tr('共享导入失败：', 'Shared import failed: ', this.appLang)));
       }
     } catch (err) {
-      this.onToast(`选择安装包失败：${String(err)}`);
+      this.onToast(tr(`选择安装包失败：${String(err)}`, `Failed to pick package: ${String(err)}`, this.appLang));
     } finally {
       this.busyText = '';
     }
@@ -196,7 +232,7 @@ export struct SharedAppPoolDialog {
     if (this.busyText.length > 0) return;
     const inst: DeviceInstance | undefined = this.findSelectedInst();
     if (!inst) return;
-    this.busyText = `正在零拷贝共享 ${pkg}...`;
+    this.busyText = tr(`正在共享提取 ${pkg}...`, `Sharing ${pkg}...`, this.appLang);
     try {
       const res: string = await native.shareInstanceAppAsync(this.filesDir, inst.dataSubdir, pkg, pkg);
       if (res.indexOf('OK:') === 0) {
@@ -205,11 +241,19 @@ export struct SharedAppPoolDialog {
         const synced: number = await this.syncPkgToRunningInstances(pkg);
         this.onToast(
           synced > 0
-            ? `已零拷贝共享 ${pkg}（并同步到 ${synced} 台运行中设备）`
-            : `已零拷贝共享 ${pkg}，其他设备启动即可直接运行，账号存档相互独立`
+            ? tr(
+                `已共享 ${pkg}（并同步到 ${synced} 台运行中设备）`,
+                `Shared ${pkg} (synced to ${synced} running device(s))`,
+                this.appLang
+              )
+            : tr(
+                `已共享 ${pkg}，其他设备启动即可直接运行，账号存档相互独立`,
+                `Shared ${pkg}. Other devices can run it immediately with separate accounts and data.`,
+                this.appLang
+              )
         );
       } else {
-        this.onToast(res.replace(/^ERR:/, '共享失败：'));
+        this.onToast(res.replace(/^ERR:/, tr('共享失败：', 'Share failed: ', this.appLang)));
       }
     } finally {
       this.busyText = '';
@@ -221,9 +265,9 @@ export struct SharedAppPoolDialog {
     if (res === 'OK') {
       this.refreshPool();
       this.refreshInstanceApps();
-      this.onToast(`已从共享应用库移除 ${pkg}`);
+      this.onToast(tr(`已从共享应用库移除 ${pkg}`, `Removed ${pkg} from Shared App Pool`, this.appLang));
     } else {
-      this.onToast(`移除失败：${res}`);
+      this.onToast(tr(`移除失败：${res}`, `Failed to remove: ${res}`, this.appLang));
     }
   }
 
@@ -231,18 +275,22 @@ export struct SharedAppPoolDialog {
     Column({ space: Spacing.MD }) {
       Row({ space: Spacing.MD }) {
         Column({ space: 2 }) {
-          Text('共享应用与游戏库')
+          Text(tr('共享应用与游戏库', 'Shared App & Game Pool', this.appLang))
             .fontSize(FontSize.TITLE_LG)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('sys.color.font_primary'))
-          Text('单次安装，全容器零拷贝共用（仅占 1 份磁盘空间，每台设备账号与存档完全隔离）')
+          Text(tr(
+            '多设备共享，不重复占用空间（每台设备账号与存档相互独立）',
+            'Shared across devices with zero duplicate storage (each device keeps separate accounts & data)',
+            this.appLang
+          ))
             .fontSize(FontSize.CAPTION)
             .fontColor($r('sys.color.font_secondary'))
         }
         .alignItems(HorizontalAlign.Start)
         .layoutWeight(1)
 
-        Button('关闭', { type: ButtonType.Capsule })
+        Button(tr('关闭', 'Close', this.appLang), { type: ButtonType.Capsule })
           .height(ControlSize.BTN_SM)
           .padding({ left: Spacing.MD, right: Spacing.MD })
           .fontSize(FontSize.CAPTION)
@@ -252,26 +300,40 @@ export struct SharedAppPoolDialog {
       }
       .width('100%')
 
-      Row({ space: Spacing.SM }) {
-        Button(`共享库 (${this.sharedApps.length})`, { type: ButtonType.Capsule })
-          .height(ControlSize.BTN_SM)
-          .padding({ left: Spacing.MD, right: Spacing.MD })
-          .fontSize(FontSize.CAPTION)
-          .fontColor(this.activeTab === 'pool' ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
-          .backgroundColor(this.activeTab === 'pool' ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
-          .onClick(() => { this.activeTab = 'pool'; this.refreshPool(); })
+      Flex({
+        wrap: FlexWrap.Wrap,
+        justifyContent: FlexAlign.SpaceBetween,
+        alignItems: ItemAlign.Center,
+        space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+      }) {
+        Flex({
+          wrap: FlexWrap.Wrap,
+          alignItems: ItemAlign.Center,
+          space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+        }) {
+          Button(tr(`共享库 (${this.sharedApps.length})`, `Pool (${this.sharedApps.length})`, this.appLang), { type: ButtonType.Capsule })
+            .height(ControlSize.BTN_SM)
+            .padding({ left: Spacing.MD, right: Spacing.MD })
+            .fontSize(FontSize.CAPTION)
+            .fontColor(this.activeTab === 'pool' ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+            .backgroundColor(this.activeTab === 'pool' ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
+            .onClick(() => { this.activeTab = 'pool'; this.refreshPool(); })
 
-        Button('从已有设备提取共享', { type: ButtonType.Capsule })
-          .height(ControlSize.BTN_SM)
-          .padding({ left: Spacing.MD, right: Spacing.MD })
-          .fontSize(FontSize.CAPTION)
-          .fontColor(this.activeTab === 'promote' ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
-          .backgroundColor(this.activeTab === 'promote' ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
-          .onClick(() => { this.activeTab = 'promote'; this.refreshInstanceApps(); })
+          Button(tr('从已有设备提取共享', 'Share from Device', this.appLang), { type: ButtonType.Capsule })
+            .height(ControlSize.BTN_SM)
+            .padding({ left: Spacing.MD, right: Spacing.MD })
+            .fontSize(FontSize.CAPTION)
+            .fontColor(this.activeTab === 'promote' ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+            .backgroundColor(this.activeTab === 'promote' ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
+            .onClick(() => { this.activeTab = 'promote'; this.refreshInstanceApps(); })
+        }
 
-        Blank()
-
-        Button(this.busyText.length > 0 ? '处理中...' : '+ 共享安装 APK / XAPK', { type: ButtonType.Capsule })
+        Button(
+          this.busyText.length > 0
+            ? tr('处理中...', 'Processing...', this.appLang)
+            : tr('+ 共享安装 APK / XAPK', '+ Install Shared APK / XAPK', this.appLang),
+          { type: ButtonType.Capsule }
+        )
           .height(ControlSize.BTN_SM)
           .padding({ left: Spacing.MD, right: Spacing.MD })
           .fontSize(FontSize.CAPTION)
@@ -302,11 +364,15 @@ export struct SharedAppPoolDialog {
             SymbolGlyph($r('sys.symbol.square_grid_2x2'))
               .fontSize(36)
               .fontColor([$r('sys.color.font_tertiary')])
-            Text('共享应用库暂无内容')
+            Text(tr('共享应用库暂无内容', 'No Shared Apps Yet', this.appLang))
               .fontSize(FontSize.BODY_LG)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.font_primary'))
-            Text('点击右上角「+ 共享安装 APK / XAPK」，或切换到「从已有设备提取共享」，安装一次即可让多开的全部容器共享该游戏。')
+            Text(tr(
+              '点击上方「+ 共享安装 APK / XAPK」，或切换到「从已有设备提取共享」，安装一次即可供多台设备共同使用。',
+              'Tap "+ Install Shared APK / XAPK" above or switch to "Share from Device" to install once and share across all devices.',
+              this.appLang
+            ))
               .fontSize(FontSize.CAPTION)
               .fontColor($r('sys.color.font_secondary'))
               .textAlign(TextAlign.Center)
@@ -326,7 +392,7 @@ export struct SharedAppPoolDialog {
                       .fontColor($r('sys.color.font_primary'))
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(`${item.pkg} · ${formatByteSize(item.sizeBytes)}${item.hasArm64 ? ' · ARM64' : ''}${item.hasArm32 ? ' · ARM32' : ''}${item.hasObb ? ' · 含 OBB' : ''}`)
+                    Text(`${item.pkg} · ${formatByteSize(item.sizeBytes)}${item.hasArm64 ? ' · ARM64' : ''}${item.hasArm32 ? ' · ARM32' : ''}${item.hasObb ? tr(' · 含数据包', ' · Includes data pack', this.appLang) : ''}`)
                       .fontSize(FontSize.MICRO)
                       .fontColor($r('sys.color.font_tertiary'))
                       .maxLines(1)
@@ -335,7 +401,7 @@ export struct SharedAppPoolDialog {
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
 
-                  Button('移除', { type: ButtonType.Capsule })
+                  Button(tr('移除', 'Remove', this.appLang), { type: ButtonType.Capsule })
                     .height(ControlSize.BTN_XS)
                     .padding({ left: Spacing.SM, right: Spacing.SM })
                     .fontSize(FontSize.MICRO)
@@ -375,7 +441,7 @@ export struct SharedAppPoolDialog {
 
         if (this.instApps.length === 0) {
           Column({ space: Spacing.SM }) {
-            Text('该设备中尚未检测到已安装的第三方应用')
+            Text(tr('该设备中尚未检测到已安装的第三方应用', 'No third-party apps detected on this device', this.appLang))
               .fontSize(FontSize.BODY_MD)
               .fontColor($r('sys.color.font_secondary'))
           }
@@ -394,14 +460,23 @@ export struct SharedAppPoolDialog {
                       .fontColor($r('sys.color.font_primary'))
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(`占用 ${formatByteSize(ua.sizeBytes)} · 零拷贝硬链接提取（不增加额外磁盘占用）`)
+                    Text(tr(
+                      `占用 ${formatByteSize(ua.sizeBytes)} · 秒级共享提取，不占额外空间`,
+                      `${formatByteSize(ua.sizeBytes)} · Instant space-saving share`,
+                      this.appLang
+                    ))
                       .fontSize(FontSize.MICRO)
                       .fontColor($r('sys.color.font_tertiary'))
                   }
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
 
-                  Button(ua.alreadyShared ? '重新同步' : '共享给全部设备', { type: ButtonType.Capsule })
+                  Button(
+                    ua.alreadyShared
+                      ? tr('重新同步', 'Resync', this.appLang)
+                      : tr('共享给全部设备', 'Share to All', this.appLang),
+                    { type: ButtonType.Capsule }
+                  )
                     .height(ControlSize.BTN_XS)
                     .padding({ left: Spacing.MD, right: Spacing.MD })
                     .fontSize(FontSize.MICRO)

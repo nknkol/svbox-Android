@@ -13,7 +13,8 @@ import {
   updateDecorButtonTheme
 } from '../common/WindowHelper';
 import { hostImeManager } from '../common/HostImeController';
-import { DeviceInstance, instanceManager, normalizeCloseAction } from '../model/InstanceModel';
+import { initAppLang, tr } from '../common/I18n';
+import { DeviceInstance, GlobalSettings, instanceManager, normalizeCloseAction } from '../model/InstanceModel';
 
 const TAG: string = 'SvboxEmuWin';
 const EMU_TOP_BAR_VP: number = 40;
@@ -28,9 +29,18 @@ export default class EmulatorWindowAbility extends UIAbility {
   private allowCloseDirectly: boolean = false;
   private displayChangeListener: ((id: number) => void) | undefined = undefined;
 
+  private syncLangFromDisk(): void {
+    try {
+      instanceManager.reloadFromDisk(this.context.filesDir);
+      const gs: GlobalSettings = instanceManager.getGlobalSettings(this.context.filesDir);
+      initAppLang(gs.language);
+    } catch (_e) {
+    }
+  }
+
   private resolveCloseAction(): string {
     try {
-      const inst: DeviceInstance | undefined = instanceManager.getById(this.context.filesDir, this.instanceId);
+      const inst: DeviceInstance | undefined = instanceManager.getFreshById(this.context.filesDir, this.instanceId);
       if (inst) {
         return normalizeCloseAction(inst.closeAction);
       }
@@ -73,14 +83,15 @@ export default class EmulatorWindowAbility extends UIAbility {
     }
     this.closePromptBusy = true;
     try {
-      const title: string = this.localStorage.get<string>('emuInstanceName') ?? '当前设备';
+      this.syncLangFromDisk();
+      const title: string = this.localStorage.get<string>('emuInstanceName') ?? tr('当前设备', 'Current Device');
       const resp: promptAction.ShowDialogSuccessResponse = await _win.getUIContext().getPromptAction().showDialog({
-        title: `关闭「${title}」窗口`,
-        message: '选择关闭窗口后的行为（可在设备设置中修改默认动作）',
+        title: tr(`关闭「${title}」窗口`, `Close "${title}"`),
+        message: tr('选择关闭窗口后的行为（可在设备设置中修改默认动作）', 'Choose what happens when closing this window (changeable in Device Settings)'),
         buttons: [
-          { text: '关闭窗口保留运行', color: '#0A59F7' },
-          { text: '停止设备', color: '#E84026' },
-          { text: '取消', color: '#666666' },
+          { text: tr('关闭窗口保留运行', 'Keep Running in Background'), color: '#0A59F7' },
+          { text: tr('停止设备', 'Stop Device'), color: '#E84026' },
+          { text: tr('取消', 'Cancel'), color: '#666666' },
         ],
       });
       if (resp.index === 0) {
@@ -127,7 +138,7 @@ export default class EmulatorWindowAbility extends UIAbility {
     this.localStorage.setOrCreate<string>('sandboxFilesDir', this.context.filesDir);
     this.localStorage.setOrCreate<number>('safeTopVp', 0);
     this.localStorage.setOrCreate<number>('safeBottomVp', 0);
-    this.localStorage.setOrCreate<number>('emuWindowStatus', window.WindowStatusType.UNDEFINED);
+    this.localStorage.setOrCreate<number>('emuWinStatus', window.WindowStatusType.UNDEFINED);
     this.syncHostOrientation();
     daemonClient.addToStandalone(instId);
   }
@@ -157,7 +168,7 @@ export default class EmulatorWindowAbility extends UIAbility {
 
   private isWindowFreeform(): boolean {
     if (isPcDevice()) return true;
-    const st: number = this.localStorage.get<number>('emuWindowStatus') ?? window.WindowStatusType.UNDEFINED;
+    const st: number = this.localStorage.get<number>('emuWinStatus') ?? window.WindowStatusType.UNDEFINED;
     return st === window.WindowStatusType.FLOATING || st === window.WindowStatusType.MAXIMIZE;
   }
 
@@ -194,10 +205,12 @@ export default class EmulatorWindowAbility extends UIAbility {
     const isDark: boolean = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     updateDecorButtonTheme(this.mainWindow, isDark);
     this.syncHostOrientation();
+    this.syncLangFromDisk();
   }
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, TAG, 'EmulatorWindowAbility onCreate');
+    this.syncLangFromDisk();
     this.applyWant(want);
   }
 
@@ -219,7 +232,12 @@ export default class EmulatorWindowAbility extends UIAbility {
   }
 
   onForeground(): void {
+    this.syncLangFromDisk();
     try {
+      const inst: DeviceInstance | undefined = instanceManager.getFreshById(this.context.filesDir, this.instanceId);
+      if (this.mainWindow && inst) {
+        this.mainWindow.setWindowKeepScreenOn(inst.preventSleep === true).catch(() => {});
+      }
       if (daemonClient.isRunning(this.instanceId)) {
         native.daemonSetDisplayVisible(this.instanceId, 0, true);
         native.daemonNotifyWindowActive(this.instanceId, 0, true);
@@ -286,11 +304,14 @@ export default class EmulatorWindowAbility extends UIAbility {
         display.on('change', this.displayChangeListener);
       } catch (_e) {
       }
+      if (inst && inst.preventSleep === true) {
+        win.setWindowKeepScreenOn(true).catch(() => {});
+      }
       try {
         const ws: window.WindowStatusType = win.getWindowStatus();
-        this.localStorage.setOrCreate<number>('emuWindowStatus', ws);
+        this.localStorage.setOrCreate<number>('emuWinStatus', ws);
         win.on('windowStatusChange', (st: window.WindowStatusType) => {
-          this.localStorage.setOrCreate<number>('emuWindowStatus', st);
+          this.localStorage.setOrCreate<number>('emuWinStatus', st);
           if (st === window.WindowStatusType.FLOATING || st === window.WindowStatusType.MAXIMIZE) {
             this.lockEmulatorAspect(win, this.initialPresetW, this.initialPresetH, false);
           }
@@ -326,7 +347,7 @@ export default class EmulatorWindowAbility extends UIAbility {
         });
       } catch (_e) {
       }
-      const title: string = this.localStorage.get<string>('emuInstanceName') ?? 'Android 14 · 默认设备';
+      const title: string = this.localStorage.get<string>('emuInstanceName') ?? tr('Android 14 · 默认设备', 'Android 14 · Default');
       try {
         this.context.setMissionLabel(title).catch(() => {});
       } catch (_e) {

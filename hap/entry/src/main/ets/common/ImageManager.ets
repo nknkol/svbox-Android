@@ -1,6 +1,7 @@
 import { http } from '@kit.NetworkKit';
 import { fileIo } from '@kit.CoreFileKit';
 import native from 'libentry.so';
+import { tr } from './I18n';
 
 export interface ImageItemStatus {
   id: string;
@@ -62,7 +63,8 @@ interface ErrLike {
 }
 
 interface OciMirrorEndpoint {
-  name: string;
+  nameZh: string;
+  nameEn: string;
   registry: string;
   authUrl: string;
   service: string;
@@ -70,19 +72,22 @@ interface OciMirrorEndpoint {
 
 const OCI_MIRRORS: OciMirrorEndpoint[] = [
   {
-    name: '国内高速源 1',
+    nameZh: '国内高速源 1',
+    nameEn: 'CN Mirror 1',
     registry: 'https://docker.m.daocloud.io',
     authUrl: 'https://m.daocloud.io/auth/token',
     service: 'docker.m.daocloud.io',
   },
   {
-    name: '国内高速源 2',
+    nameZh: '国内高速源 2',
+    nameEn: 'CN Mirror 2',
     registry: 'https://docker.1ms.run',
     authUrl: 'https://docker.1ms.run/openapi/v1/auth/token',
     service: 'docker.1ms.run',
   },
   {
-    name: '国际官方源',
+    nameZh: '国际官方源',
+    nameEn: 'Global Official',
     registry: 'https://registry-1.docker.io',
     authUrl: 'https://auth.docker.io/token',
     service: 'registry.docker.io',
@@ -172,7 +177,7 @@ function fileSizeSync(p: string): number {
 }
 
 function formatErrorMsg(e: Object | string | undefined): string {
-  if (e === undefined) return '未知错误';
+  if (e === undefined) return tr('未知错误', 'Unknown error');
   if (typeof e === 'string') return e;
   if (e instanceof Error) {
     return e.message && e.message.length > 0 ? e.message : String(e);
@@ -182,7 +187,7 @@ function formatErrorMsg(e: Object | string | undefined): string {
     return errObj.code !== undefined ? `[${errObj.code}] ${errObj.message}` : errObj.message;
   }
   if (errObj.code !== undefined) {
-    return `错误码 ${errObj.code}`;
+    return tr(`错误码 ${errObj.code}`, `Error ${errObj.code}`);
   }
   try {
     const js: string = JSON.stringify(e);
@@ -467,7 +472,7 @@ class ImageManagerService {
         throw new Error('CANCELLED');
       }
       if (resp.responseCode < 200 || resp.responseCode >= 300) {
-        throw new Error(`服务器返回 HTTP ${resp.responseCode}`);
+        throw new Error(tr(`服务器返回异常 (HTTP ${resp.responseCode})`, `Server returned HTTP ${resp.responseCode}`));
       }
       return typeof resp.result === 'string' ? resp.result : String(resp.result);
     } finally {
@@ -520,7 +525,7 @@ class ImageManagerService {
           onChunkProgress(received, total > received ? total : received);
         }
       } catch (e) {
-        writeErr = `写入磁盘失败：${formatErrorMsg(e)}`;
+        writeErr = tr(`写入文件失败：${formatErrorMsg(e)}`, `Failed to write file: ${formatErrorMsg(e)}`);
       }
     });
 
@@ -570,11 +575,11 @@ class ImageManagerService {
     }
     if (httpCode < 200 || httpCode >= 300) {
       try { fileIo.unlinkSync(partPath); } catch (_e) {}
-      throw new Error(`服务器返回 HTTP ${httpCode}`);
+      throw new Error(tr(`服务器返回异常 (HTTP ${httpCode})`, `Server returned HTTP ${httpCode}`));
     }
     if (received <= 0) {
       try { fileIo.unlinkSync(partPath); } catch (_e) {}
-      throw new Error('下载内容为空');
+      throw new Error(tr('下载内容为空，请重试', 'Downloaded content is empty, please retry'));
     }
     onChunkProgress(received, total > received ? total : received);
     try {
@@ -619,6 +624,7 @@ class ImageManagerService {
           return 'CANCELLED';
         }
         const ep: OciMirrorEndpoint = OCI_MIRRORS[mIdx];
+        const epName: string = tr(ep.nameZh, ep.nameEn);
         try {
           onProgress({
             itemId: itemId,
@@ -626,7 +632,10 @@ class ImageManagerService {
             percent: 0,
             receivedMb: 0,
             totalMb: estBytes / (1024 * 1024),
-            detail: `正在连接${ep.name}获取 ${label} 固件信息...`,
+            detail: tr(
+              `正在连接${epName}获取 ${label} 固件信息...`,
+              `Connecting to ${epName} for ${label} info...`
+            ),
           });
           const tokUrl: string =
             `${ep.authUrl}?service=${ep.service}&scope=repository:${repo}:pull`;
@@ -634,7 +643,7 @@ class ImageManagerService {
           const tokParsed: DockerTokenResp = JSON.parse(tokJson) as DockerTokenResp;
           const token: string = tokParsed.token ?? tokParsed.access_token ?? '';
           if (token.length === 0) {
-            throw new Error('获取下载令牌失败');
+            throw new Error(tr('获取下载授权失败', 'Failed to obtain download token'));
           }
 
           const indexUrl: string = `${ep.registry}/v2/${repo}/manifests/${tag}`;
@@ -655,7 +664,7 @@ class ImageManagerService {
               }
             }
             if (arm64Digest.length === 0) {
-              throw new Error('未找到 ARM64 固件版本');
+              throw new Error(tr('未找到适配本机的 ARM64 固件版本', 'No compatible ARM64 firmware found'));
             }
             const mUrl: string = `${ep.registry}/v2/${repo}/manifests/${arm64Digest}`;
             const mJson: string = await this.httpGetJsonText(mUrl, {
@@ -666,7 +675,7 @@ class ImageManagerService {
             layers = mParsed.layers ?? [];
           }
           if (layers.length === 0 || !layers[0].digest) {
-            throw new Error('固件文件列表为空');
+            throw new Error(tr('固件文件列表为空', 'Firmware file list is empty'));
           }
 
           let sumSize: number = 0;
@@ -698,7 +707,10 @@ class ImageManagerService {
                   percent: pct,
                   receivedMb: cur / (1024 * 1024),
                   totalMb: tot / (1024 * 1024),
-                  detail: `正在下载 ${label} (${ep.name}) ${pct}%`,
+                  detail: tr(
+                    `正在下载 ${label}（${epName}）${pct}%`,
+                    `Downloading ${label} (${epName}) ${pct}%`
+                  ),
                 });
               },
               { 'Authorization': `Bearer ${token}` }
@@ -712,12 +724,15 @@ class ImageManagerService {
           if (this.cancelRequested || msg === 'CANCELLED') {
             return 'CANCELLED';
           }
-          lastMirrorErr = `${ep.name}: ${msg}`;
+          lastMirrorErr = `${epName}: ${msg}`;
         }
       }
 
       if (!downloadedOk) {
-        return `ERR:所有下载节点均失败（${lastMirrorErr}），请检查网络连接或使用本地导入`;
+        return `ERR:${tr(
+          `所有下载节点均连接失败（${lastMirrorErr}），请检查网络或使用本地导入`,
+          `All download mirrors failed (${lastMirrorErr}). Please check your network or import locally.`
+        )}`;
       }
     }
 
@@ -727,7 +742,7 @@ class ImageManagerService {
       percent: 96,
       receivedMb: totalBytes / (1024 * 1024),
       totalMb: totalBytes / (1024 * 1024),
-      detail: `正在解压安装 ${label}（请稍候）...`,
+      detail: tr(`正在解压安装 ${label}，请稍候...`, `Extracting and installing ${label}, please wait...`),
     });
     await native.deleteManagedPathAsync(outDir);
     native.ensureDir(rootfsDir);
@@ -763,8 +778,10 @@ class ImageManagerService {
       receivedMb: totalBytes / (1024 * 1024),
       totalMb: totalBytes / (1024 * 1024),
       detail: usingExternalSeed
-        ? `${label} 已完成本地导入安装`
-        : (keepArchive ? `${label} 已安装就绪（已保留安装包）` : `${label} 已安装就绪`),
+        ? tr(`${label} 已完成本地导入安装`, `${label} imported and installed`)
+        : (keepArchive
+          ? tr(`${label} 已安装就绪（已保留安装包）`, `${label} installed (archive kept)`)
+          : tr(`${label} 已安装就绪`, `${label} installed and ready`)),
     });
     return 'OK';
   }
@@ -776,14 +793,16 @@ class ImageManagerService {
     onProgress: (p: ImageDownloadProgress) => void
   ): Promise<string> {
     if (this.activeItemId.length > 0) {
-      return 'ERR:已有正在进行的下载或导入任务，请稍候';
+      return `ERR:${tr('已有正在进行的下载或导入任务，请稍候', 'Another download or import task is already running')}`;
     }
     if (itemId !== 'redroid14' && itemId !== 'redroid14_3264') {
-      return 'ERR:不支持该固件类型的本地导入';
+      return `ERR:${tr('不支持该固件类型的本地导入', 'Local import is not supported for this firmware')}`;
     }
     this.activeItemId = itemId;
     this.cancelRequested = false;
-    const label: string = itemId === 'redroid14_3264' ? 'Android 14 兼容版（32/64位）' : 'Android 14 标准版（64位）';
+    const label: string = itemId === 'redroid14_3264'
+      ? tr('Android 14 兼容版（32/64 位）', 'Android 14 Compatible (32/64-bit)')
+      : tr('Android 14 标准版（64 位）', 'Android 14 Standard (64-bit)');
     const tmpArchive: string = `${filesDir}/image_cache/_import_${itemId}_${Date.now()}.tar.gz`;
     const outDir: string = `${filesDir}/images/${itemId}`;
     const rootfsDir: string = `${outDir}/rootfs`;
@@ -795,13 +814,13 @@ class ImageManagerService {
         percent: 10,
         receivedMb: 0,
         totalMb: 0,
-        detail: `正在读取本地固件包 (${label})...`,
+        detail: tr(`正在读取本地固件包（${label}）...`, `Reading local firmware package (${label})...`),
       });
       copyFileSync(srcUri, tmpArchive);
       const szMb: number = fileSizeSync(tmpArchive) / (1024 * 1024);
       if (szMb < 10) {
         try { fileIo.unlinkSync(tmpArchive); } catch (_e) {}
-        return 'ERR:所选文件体积过小，不是有效的 Android 系统固件包';
+        return `ERR:${tr('所选文件体积过小，不是有效的 Android 系统固件包', 'Selected file is too small to be a valid Android firmware package')}`;
       }
       onProgress({
         itemId: itemId,
@@ -809,7 +828,7 @@ class ImageManagerService {
         percent: 55,
         receivedMb: szMb,
         totalMb: szMb,
-        detail: `正在解压安装 ${label} (${szMb.toFixed(0)} MB)...`,
+        detail: tr(`正在解压安装 ${label}（${szMb.toFixed(0)} MB）...`, `Extracting and installing ${label} (${szMb.toFixed(0)} MB)...`),
       });
       await native.deleteManagedPathAsync(outDir);
       native.ensureDir(rootfsDir);
@@ -820,11 +839,11 @@ class ImageManagerService {
       }
       if (!pathExistsSync(`${rootfsDir}/system/build.prop`)) {
         await native.deleteManagedPathAsync(outDir);
-        return 'ERR:解压后未检测到有效 Android 系统文件，请确认固件包格式正确';
+        return `ERR:${tr('解压后未检测到有效 Android 系统文件，请确认固件包格式正确', 'No valid Android system files found after extraction. Please verify the package.')}`;
       }
       if (itemId === 'redroid14_3264' && !pathExistsSync(`${rootfsDir}/system/bin/app_process32`)) {
         await native.deleteManagedPathAsync(outDir);
-        return 'ERR:所选固件包不包含 32 位运行组件，请选择标准版导入或使用 32/64 位固件包';
+        return `ERR:${tr('所选固件包不包含 32 位运行组件，请选择标准版导入或使用 32/64 位固件包', 'This package does not include 32-bit components. Import it as Standard (64-bit) or use a 32/64-bit package.')}`;
       }
       writeTextFileSync(`${outDir}/.ready`, `imported=${Date.now()}\n`);
       onProgress({
@@ -833,12 +852,12 @@ class ImageManagerService {
         percent: 100,
         receivedMb: szMb,
         totalMb: szMb,
-        detail: `${label} 本地导入完成`,
+        detail: tr(`${label} 本地导入完成`, `${label} local import completed`),
       });
       return 'OK';
     } catch (e) {
       try { fileIo.unlinkSync(tmpArchive); } catch (_e2) {}
-      return `ERR:本地导入失败：${formatErrorMsg(e)}`;
+      return `ERR:${tr(`本地导入失败：${formatErrorMsg(e)}`, `Local import failed: ${formatErrorMsg(e)}`)}`;
     } finally {
       this.activeItemId = '';
     }
@@ -852,7 +871,7 @@ class ImageManagerService {
     onProgress: (p: ImageDownloadProgress) => void
   ): Promise<string> {
     if (this.activeItemId.length > 0) {
-      return 'ERR:已有正在进行的下载任务，请稍候或先取消';
+      return `ERR:${tr('已有正在进行的下载任务，请稍候或先取消', 'A download task is already in progress. Please wait or cancel it first.')}`;
     }
     this.activeItemId = itemId;
     this.cancelRequested = false;
@@ -865,7 +884,7 @@ class ImageManagerService {
           REDROID14_64_TAG,
           REDROID14_64_EST_BYTES,
           'redroid14_64only_layer0.tar.gz',
-          'Android 14 标准版（64 位）',
+          tr('Android 14 标准版（64 位）', 'Android 14 Standard (64-bit)'),
           filesDir,
           '',
           keepArchive,
@@ -880,7 +899,7 @@ class ImageManagerService {
           REDROID14_3264_TAG,
           REDROID14_3264_EST_BYTES,
           'redroid14_3264_layer0.tar.gz',
-          'Android 14 兼容版（32/64 位）',
+          tr('Android 14 兼容版（32/64 位）', 'Android 14 Compatible (32/64-bit)'),
           filesDir,
           `${androidDir}/rootfs14_3264.tar.gz`,
           keepArchive,
@@ -899,7 +918,7 @@ class ImageManagerService {
             percent: 0,
             receivedMb: 0,
             totalMb: AOSP14_PLAY_EST_BYTES / (1024 * 1024),
-            detail: '正在连接 Google 官方镜像仓库 (dl.google.com)...',
+            detail: tr('正在连接 Google 官方固件服务器...', 'Connecting to Google official firmware server...'),
           });
           await this.downloadFileStreaming(
             AOSP14_PLAY_URL,
@@ -913,7 +932,7 @@ class ImageManagerService {
                 percent: pct,
                 receivedMb: rec / (1024 * 1024),
                 totalMb: tot / (1024 * 1024),
-                detail: `正在下载官方镜像 ${pct}%`,
+                detail: tr(`正在下载 Google 官方固件 ${pct}%`, `Downloading Google official firmware ${pct}%`),
               });
             }
           );
@@ -925,7 +944,7 @@ class ImageManagerService {
           percent: 97,
           receivedMb: AOSP14_PLAY_EST_BYTES / (1024 * 1024),
           totalMb: AOSP14_PLAY_EST_BYTES / (1024 * 1024),
-          detail: '正在使用 64 位流式解压器解压官方镜像 (约 3 GB)...',
+          detail: tr('正在高速解压官方固件（约 3 GB，请稍候）...', 'Extracting official firmware (~3 GB, please wait)...'),
         });
         await native.deleteManagedPathAsync(outDir);
         native.ensureDir(outDir);
@@ -944,7 +963,9 @@ class ImageManagerService {
           percent: 100,
           receivedMb: AOSP14_PLAY_EST_BYTES / (1024 * 1024),
           totalMb: AOSP14_PLAY_EST_BYTES / (1024 * 1024),
-          detail: keepArchive ? '下载与解压完成（已保留安装包）' : '下载与解压完成（已自动清理安装包）',
+          detail: keepArchive
+            ? tr('下载与解压完成（已保留安装包）', 'Download and extraction complete (archive kept)')
+            : tr('下载与解压完成（已自动清理安装包）', 'Download and extraction complete (archive cleaned)'),
         });
         return 'OK';
       }
@@ -963,7 +984,7 @@ class ImageManagerService {
               percent: 25,
               receivedMb: 0,
               totalMb: MINDTHEGAPPS14_EST_BYTES / (1024 * 1024),
-              detail: '检测到本地已有安装包，正在载入解压...',
+              detail: tr('检测到本地安装包，正在准备安装...', 'Found local package, preparing to install...'),
             });
             useZip = repoZip;
             reusedRepoZip = true;
@@ -974,7 +995,7 @@ class ImageManagerService {
               percent: 0,
               receivedMb: 0,
               totalMb: MINDTHEGAPPS14_EST_BYTES / (1024 * 1024),
-              detail: '正在下载 MindTheGapps 14 ARM64...',
+              detail: tr('正在下载 Google 服务组件包...', 'Downloading Google Services package...'),
             });
             await this.downloadFileStreaming(
               MINDTHEGAPPS14_URL,
@@ -988,7 +1009,7 @@ class ImageManagerService {
                   percent: pct,
                   receivedMb: rec / (1024 * 1024),
                   totalMb: tot / (1024 * 1024),
-                  detail: `正在下载完整 GMS 包 ${pct}%`,
+                  detail: tr(`正在下载 Google 服务组件 ${pct}%`, `Downloading Google Services ${pct}%`),
                 });
               }
             );
@@ -1003,7 +1024,7 @@ class ImageManagerService {
           percent: 96,
           receivedMb: MINDTHEGAPPS14_EST_BYTES / (1024 * 1024),
           totalMb: MINDTHEGAPPS14_EST_BYTES / (1024 * 1024),
-          detail: '正在解压并装配 gms_layer14 只读扩展层...',
+          detail: tr('正在安装并配置 Google 服务扩展组件...', 'Installing and configuring Google Services components...'),
         });
         await native.deleteManagedPathAsync(stageDir);
         native.ensureDir(stageDir);
@@ -1024,7 +1045,9 @@ class ImageManagerService {
           percent: 100,
           receivedMb: MINDTHEGAPPS14_EST_BYTES / (1024 * 1024),
           totalMb: MINDTHEGAPPS14_EST_BYTES / (1024 * 1024),
-          detail: keepArchive ? '完整 GMS 扩展层已就绪（已保留安装包）' : '完整 GMS 扩展层已就绪（已清理安装包）',
+          detail: keepArchive
+            ? tr('Google 服务组件已安装就绪（已保留安装包）', 'Google Services installed (archive kept)')
+            : tr('Google 服务组件已安装就绪（已清理安装包）', 'Google Services installed (archive cleaned)'),
         });
         return 'OK';
       }
@@ -1057,7 +1080,10 @@ class ImageManagerService {
                   percent: pct,
                   receivedMb: overallRec / (1024 * 1024),
                   totalMb: overallTot / (1024 * 1024),
-                  detail: `正在下载 microG (${i + 1}/${MICROG_APKS.length}) ${pct}%`,
+                  detail: tr(
+                    `正在下载 microG (${i + 1}/${MICROG_APKS.length}) ${pct}%`,
+                    `Downloading microG (${i + 1}/${MICROG_APKS.length}) ${pct}%`
+                  ),
                 });
               }
             );
@@ -1071,7 +1097,7 @@ class ImageManagerService {
           percent: 98,
           receivedMb: totalEst / (1024 * 1024),
           totalMb: totalEst / (1024 * 1024),
-          detail: '正在装配轻量 microG 扩展层...',
+          detail: tr('正在安装轻量 microG 服务组件...', 'Installing lightweight microG components...'),
         });
         await native.deleteManagedPathAsync(outDir);
         for (let i: number = 0; i < MICROG_APKS.length; i++) {
@@ -1090,12 +1116,14 @@ class ImageManagerService {
           percent: 100,
           receivedMb: totalEst / (1024 * 1024),
           totalMb: totalEst / (1024 * 1024),
-          detail: keepArchive ? 'microG 扩展层已就绪（已保留安装包）' : 'microG 扩展层已就绪（已清理安装包）',
+          detail: keepArchive
+            ? tr('microG 服务组件已安装就绪（已保留安装包）', 'microG installed (archive kept)')
+            : tr('microG 服务组件已安装就绪（已清理安装包）', 'microG installed (archive cleaned)'),
         });
         return 'OK';
       }
 
-      return 'ERR:未知镜像 ID';
+      return `ERR:${tr('不支持的固件类型', 'Unsupported firmware type')}`;
     } catch (e) {
       const msg: string = formatErrorMsg(e);
       if (msg.indexOf('CANCELLED') >= 0 || this.cancelRequested) {
@@ -1105,7 +1133,7 @@ class ImageManagerService {
           percent: 0,
           receivedMb: 0,
           totalMb: 0,
-          detail: '已取消下载',
+          detail: tr('已取消下载', 'Download cancelled'),
         });
         return 'CANCELLED';
       }
@@ -1115,7 +1143,7 @@ class ImageManagerService {
         percent: 0,
         receivedMb: 0,
         totalMb: 0,
-        detail: `下载失败：${msg}`,
+        detail: tr(`下载失败：${msg}`, `Download failed: ${msg}`),
       });
       return `ERR:${msg}`;
     } finally {

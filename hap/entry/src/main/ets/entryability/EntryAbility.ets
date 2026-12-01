@@ -5,6 +5,8 @@ import { image } from '@kit.ImageKit';
 import native from 'libentry.so';
 import { applyImmersiveDecor, updateDecorButtonTheme } from '../common/WindowHelper';
 import { isPcDevice } from '../common/DeviceProfile';
+import { initAppLang } from '../common/I18n';
+import { GlobalSettings, instanceManager } from '../model/InstanceModel';
 
 const TAG = 'SvboxAndroid';
 
@@ -260,6 +262,12 @@ export default class EntryAbility extends UIAbility {
     const isDark: boolean = this.context.config.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     AppStorage.setOrCreate<boolean>('isDarkMode', isDark);
     try {
+      const gs: GlobalSettings = instanceManager.getGlobalSettings(this.context.filesDir);
+      initAppLang(gs.language);
+    } catch (_e) {
+      initAppLang('auto');
+    }
+    try {
       const reaped: number = native.reapOrphans(this.context.filesDir);
       if (reaped > 0) {
         hilog.warn(0x0000, TAG, 'EntryAbility onCreate: reaped %{public}d orphan container processes', reaped);
@@ -273,6 +281,11 @@ export default class EntryAbility extends UIAbility {
     const isDark: boolean = newConfig.colorMode === ConfigurationConstant.ColorMode.COLOR_MODE_DARK;
     AppStorage.setOrCreate<boolean>('isDarkMode', isDark);
     updateDecorButtonTheme(this.mainWindow, isDark);
+    try {
+      const gs: GlobalSettings = instanceManager.getGlobalSettings(this.context.filesDir);
+      initAppLang(gs.language);
+    } catch (_e) {
+    }
   }
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
