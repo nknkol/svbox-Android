@@ -122,46 +122,72 @@ export class StatusBarTray {
     }
   }
 
-  openMainWindow(openNav?: string): void {
+  openMainWindow(openNav?: string, openSettings: boolean = false): void {
     if (this.context === null) return;
+    const ctx: common.UIAbilityContext = this.context;
     if (openNav && openNav.length > 0) {
       AppStorage.setOrCreate<string>('requestedNav', openNav);
       AppStorage.setOrCreate<number>('requestedNavSeq', (AppStorage.get<number>('requestedNavSeq') ?? 0) + 1);
     }
+    const triggerSettings = (): void => {
+      if (openSettings) {
+        setTimeout((): void => {
+          AppStorage.setOrCreate<number>(
+            'openGlobalSettingsSeq',
+            (AppStorage.get<number>('openGlobalSettingsSeq') ?? 0) + 1
+          );
+        }, 80);
+      }
+    };
     const want: Want = {
-      bundleName: this.context.abilityInfo.bundleName,
+      bundleName: ctx.abilityInfo.bundleName,
       moduleName: 'entry',
       abilityName: 'EntryAbility',
       parameters: openNav ? { 'openNav': openNav, 'fromTray': true } : { 'fromTray': true },
     };
-    const options: StartOptions = {
-      processMode: contextConstant.ProcessMode.ATTACH_TO_STATUS_BAR_ITEM,
-      startupVisibility: contextConstant.StartupVisibility.STARTUP_SHOW,
-    };
-    this.context.startAbility(want, options).catch((e: BusinessError): void => {
-      if (e.code === 16000068) {
+    // showAbility() is the official counterpart to hideAbility() when minimized to tray.
+    // Afterwards also raise via startAbility(want) (without ATTACH_TO_STATUS_BAR_ITEM)
+    // in case the window was already visible behind other desktop windows.
+    ctx.showAbility().then((): void => {
+      hilog.info(0x0000, TAG, 'Main window restored via showAbility()');
+      ctx.startAbility(want).catch(() => {});
+      triggerSettings();
+    }).catch((e: BusinessError): void => {
+      hilog.warn(0x0000, TAG, 'showAbility failed: code=%{public}d msg=%{public}s, trying startAbility',
+        e.code ?? -1, e.message ?? String(e));
+      ctx.startAbility(want).then((): void => {
+        triggerSettings();
+      }).catch((e2: BusinessError): void => {
+        hilog.warn(0x0000, TAG, 'startAbility fallback failed: code=%{public}d msg=%{public}s',
+          e2.code ?? -1, e2.message ?? String(e2));
         const win: window.Window | undefined = AppStorage.get<window.Window>('mainWindowRef');
         if (win) {
-          win.showWindow().catch(() => {});
-          return;
+          win.showWindow().then((): void => {
+            triggerSettings();
+          }).catch(() => {});
         }
-      }
-      hilog.warn(0x0000, TAG, 'openMainWindow failed: code=%{public}d msg=%{public}s',
-        e.code ?? -1, e.message ?? String(e));
+      });
     });
   }
 
   quitApplication(): void {
     hilog.warn(0x0000, TAG, 'Quit requested from PC system tray');
     AppStorage.setOrCreate<boolean>('trayQuitting', true);
+    const ctx: common.UIAbilityContext | null = this.context;
     this.remove();
     try {
       native.daemonFastKillAll();
       native.fastKillContainer();
     } catch (_e) {
     }
-    if (this.context !== null) {
-      this.context.terminateSelf().catch(() => {});
+    if (ctx !== null) {
+      ctx.terminateSelf().catch(() => {});
+      setTimeout((): void => {
+        try {
+          ctx.getApplicationContext().killAllProcesses(true).catch(() => {});
+        } catch (_e) {
+        }
+      }, 120);
     }
   }
 
@@ -305,8 +331,7 @@ export class StatusBarTray {
       return;
     }
     if (cmd.cmd === 'open_settings') {
-      this.openMainWindow('devices');
-      AppStorage.setOrCreate<number>('openGlobalSettingsSeq', (AppStorage.get<number>('openGlobalSettingsSeq') ?? 0) + 1);
+      this.openMainWindow('devices', true);
       return;
     }
     if (cmd.cmd === 'quit') {
@@ -356,7 +381,11 @@ export class StatusBarTray {
           'resolutionKey': inst.resolutionKey,
         },
       };
-      this.context.startAbility(want).catch(() => {});
+      this.context.startAbility(want).catch((e: BusinessError): void => {
+        hilog.warn(0x0000, TAG, 'open_device startAbility failed: code=%{public}d msg=%{public}s',
+          e.code ?? -1, e.message ?? String(e));
+        this.openMainWindow('devices');
+      });
       return;
     }
     if (cmd.cmd === 'open_app' && cmd.targetId.length > 0) {
@@ -372,7 +401,10 @@ export class StatusBarTray {
           'androidLabel': cmd.extra.length > 0 ? cmd.extra : cmd.targetId,
         },
       };
-      this.context.startAbility(want).catch(() => {});
+      this.context.startAbility(want).catch((e: BusinessError): void => {
+        hilog.warn(0x0000, TAG, 'open_app startAbility failed: code=%{public}d msg=%{public}s',
+          e.code ?? -1, e.message ?? String(e));
+      });
     }
   }
 
@@ -451,8 +483,7 @@ export class StatusBarTray {
     if (code === MENU_OPEN) {
       this.openMainWindow();
     } else if (code === MENU_SETTINGS) {
-      this.openMainWindow('devices');
-      AppStorage.setOrCreate<number>('openGlobalSettingsSeq', (AppStorage.get<number>('openGlobalSettingsSeq') ?? 0) + 1);
+      this.openMainWindow('devices', true);
     } else if (code === MENU_STOP_ALL) {
       this.stopAllRunning();
     }
