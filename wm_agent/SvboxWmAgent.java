@@ -208,6 +208,15 @@ public class SvboxWmAgent {
             sysBarWatchThread.setDaemon(true);
             sysBarWatchThread.start();
 
+            Thread pkgWatchThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    packageWatchLoop();
+                }
+            }, "svbox-pkg-watch");
+            pkgWatchThread.setDaemon(true);
+            pkgWatchThread.start();
+
             log("SvboxWmAgent ready: ctrl=" + ctrlSockPath + " present=" + presentSockPath);
             looperCls.getMethod("loop").invoke(null);
         } catch (Throwable t) {
@@ -231,25 +240,12 @@ public class SvboxWmAgent {
 
     private boolean refreshServicesOnce() {
         synchronized (serviceInitLock) {
-            if (systemContext == null) {
-                try {
-                    Class<?> atCls = Class.forName("android.app.ActivityThread");
-                    Object at = atCls.getMethod("currentActivityThread").invoke(null);
-                    if (at == null) {
-                        at = atCls.getMethod("systemMain").invoke(null);
-                    }
-                    if (at != null) {
-                        systemContext = atCls.getMethod("getSystemContext").invoke(at);
-                    }
-                } catch (Throwable t) {
-                    log("ActivityThread.systemMain warning: " + t);
-                }
-            }
-
+            boolean hasPkgSvc = false;
             try {
                 Class<?> smCls = Class.forName("android.os.ServiceManager");
                 Method getSvc = smCls.getMethod("getService", String.class);
 
+                hasPkgSvc = (getSvc.invoke(null, "package") != null);
                 if (!isProxyAlive(displayMgr)) {
                     displayMgr = asInterface("android.hardware.display.IDisplayManager$Stub",
                             getSvc.invoke(null, "display"));
@@ -290,6 +286,24 @@ public class SvboxWmAgent {
                 log("ServiceManager lookup warning: " + t);
             }
 
+            // CRITICAL: Only call ActivityThread.systemMain() AFTER ServiceManager has
+            // registered "package", "activity", and "display" — otherwise ActivityThread
+            // caches a null sPackageManager permanently!
+            if (systemContext == null && hasPkgSvc && am != null && displayMgr != null) {
+                try {
+                    Class<?> atCls = Class.forName("android.app.ActivityThread");
+                    Object at = atCls.getMethod("currentActivityThread").invoke(null);
+                    if (at == null) {
+                        at = atCls.getMethod("systemMain").invoke(null);
+                    }
+                    if (at != null) {
+                        systemContext = atCls.getMethod("getSystemContext").invoke(at);
+                    }
+                } catch (Throwable t) {
+                    log("ActivityThread.systemMain warning: " + t);
+                }
+            }
+
             if (atm != null && !taskListenerRegistered) {
                 registerTaskListener();
             }
@@ -309,29 +323,72 @@ public class SvboxWmAgent {
         refreshServicesOnce();
     }
 
+    private boolean isSystemFullyBooted() {
+        // Check that BOTH:
+        // 1) User 0 is unlocked (queryIntentActivities(MAIN/LAUNCHER, 0) returns >1 app;
+        //    during Direct Boot before User 0 unlocks, it only returns Settings [size <= 1]), AND
+        // 2) AMS.systemReady() has completed (either sys.boot_completed == "1" OR
+        //    ATM already has at least one live root task, i.e., Launcher3 started on display 0).
+        // Avoids UserManager.isUserUnlocked() which can throw SecurityException under SHELL_UID.
+        if (systemContext == null || atm == null) return false;
+        try {
+            Class<?> spCls = Class.forName("android.os.SystemProperties");
+            String v = (String) spCls.getMethod("get", String.class, String.class)
+                    .invoke(null, "sys.boot_completed", "0");
+            if ("1".equals(v)) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Object pm = systemContext.getClass().getMethod("getPackageManager").invoke(systemContext);
+            if (pm == null) return false;
+            Class<?> intentCls = Class.forName("android.content.Intent");
+            Object qi = intentCls.getConstructor(String.class).newInstance("android.intent.action.MAIN");
+            intentCls.getMethod("addCategory", String.class).invoke(qi, "android.intent.category.LAUNCHER");
+            @SuppressWarnings("unchecked")
+            List<Object> infos = (List<Object>) pm.getClass()
+                    .getMethod("queryIntentActivities", intentCls, int.class)
+                    .invoke(pm, qi, 0);
+            if (infos == null || infos.size() < 2) {
+                return false;
+            }
+            @SuppressWarnings("unchecked")
+            List<Object> tasks = (List<Object>) atm.getClass()
+                    .getMethod("getAllRootTaskInfos").invoke(atm);
+            return tasks != null && !tasks.isEmpty();
+        } catch (Throwable t) {
+            log("isSystemFullyBooted check warning: " + t);
+            return false;
+        }
+    }
+
     private void initServices() throws Exception {
         File dir = new File(iconsDir);
         if (!dir.exists()) {
             dir.mkdirs();
         }
 
-        // Wait for system_server to finish registering core Binder services before
-        // opening the control socket / answering PING, preventing boot-race NPEs
-        // when cold boot exceeds the initial startup delay.
-        final int maxAttempts = 180; // 180 * 250ms = 45s
+        // Wait for system_server to finish registering core Binder services AND unlock
+        // User 0 / complete AMS.systemReady() before opening the control socket / answering
+        // PING, preventing both null-DisplayManager NPEs and Direct-Boot 1-app wipeouts.
+        final int maxAttempts = 200; // 200 * 250ms = 50s
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
-            if (refreshServicesOnce()) {
-                log("All core Android services ready (attempt=" + (attempt + 1) + ")");
+            boolean svcsOk = refreshServicesOnce();
+            boolean bootOk = svcsOk && isSystemFullyBooted();
+            if (svcsOk && bootOk) {
+                log("All core Android services & User 0 ready (attempt=" + (attempt + 1) + ")");
                 return;
             }
             if ((attempt % 10) == 0) {
-                log("Waiting for Android services (attempt=" + (attempt + 1)
+                log("Waiting for Android services/boot (attempt=" + (attempt + 1)
                         + " display=" + (displayMgr != null)
                         + " atm=" + (atm != null)
                         + " am=" + (am != null)
                         + " input=" + (inputMgr != null)
                         + " window=" + (windowMgr != null)
-                        + " ctx=" + (systemContext != null) + ")");
+                        + " ctx=" + (systemContext != null)
+                        + " bootReady=" + bootOk + ")");
             }
             try {
                 Thread.sleep(250);
@@ -339,10 +396,10 @@ public class SvboxWmAgent {
                 break;
             }
         }
-        log("Proceeding after service wait timeout: display=" + (displayMgr != null)
+        log("Proceeding after service/boot wait timeout: display=" + (displayMgr != null)
                 + " atm=" + (atm != null) + " am=" + (am != null)
                 + " input=" + (inputMgr != null) + " window=" + (windowMgr != null)
-                + " ctx=" + (systemContext != null));
+                + " ctx=" + (systemContext != null) + " bootReady=" + isSystemFullyBooted());
     }
 
     private static Object asInterface(String stubClassName, Object binder) throws Exception {
@@ -675,7 +732,7 @@ public class SvboxWmAgent {
                 if (displayMgr == null || atm == null || inputMgr == null) {
                     refreshServicesOnce();
                 }
-                if (displayMgr == null || atm == null) {
+                if (displayMgr == null || atm == null || !isSystemFullyBooted()) {
                     return "{\"ok\":false,\"error\":\"services_not_ready\"}";
                 }
                 return "{\"ok\":true,\"pong\":true}";
@@ -789,8 +846,12 @@ public class SvboxWmAgent {
             }
             return "{\"ok\":false,\"error\":\"unknown command\"}";
         } catch (Throwable t) {
-            log("Command failed [" + line + "]: " + t);
-            return "{\"ok\":false,\"error\":" + jsonStr(String.valueOf(t)) + "}";
+            Throwable cause = t;
+            if (t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null) {
+                cause = t.getCause();
+            }
+            log("Command failed [" + line + "]: " + cause);
+            return "{\"ok\":false,\"error\":" + jsonStr(String.valueOf(cause)) + "}";
         }
     }
 
@@ -2439,8 +2500,64 @@ public class SvboxWmAgent {
         if (touchedApk) {
             System.gc();
         }
-        sb.append("]}");
+        sb.append("],\"bootCompleted\":").append(isSystemFullyBooted() ? "true" : "false").append("}");
         return sb.toString();
+    }
+
+    private void packageWatchLoop() {
+        String lastSig = null;
+        while (true) {
+            try {
+                Thread.sleep(1500);
+                if (systemContext == null) continue;
+                Object pm = systemContext.getClass().getMethod("getPackageManager").invoke(systemContext);
+                if (pm == null) continue;
+                Class<?> intentCls = Class.forName("android.content.Intent");
+                Object qi = intentCls.getConstructor(String.class).newInstance("android.intent.action.MAIN");
+                intentCls.getMethod("addCategory", String.class).invoke(qi, "android.intent.category.LAUNCHER");
+                @SuppressWarnings("unchecked")
+                List<Object> infos = (List<Object>) pm.getClass()
+                        .getMethod("queryIntentActivities", intentCls, int.class)
+                        .invoke(pm, qi, 0);
+                if (infos == null) continue;
+                List<String> keys = new ArrayList<String>(infos.size());
+                for (Object ri : infos) {
+                    Object ai = getFieldObj(ri, "activityInfo");
+                    if (ai == null) continue;
+                    Object pkgObj = getFieldObj(ai, "packageName");
+                    Object nameObj = getFieldObj(ai, "name");
+                    String pkg = pkgObj instanceof String ? (String) pkgObj : null;
+                    String name = nameObj instanceof String ? (String) nameObj : null;
+                    if (pkg == null || pkg.isEmpty()) continue;
+                    long mtime = 0L;
+                    try {
+                        Object pInfo = pm.getClass().getMethod("getPackageInfo", String.class, int.class)
+                                .invoke(pm, pkg, 0);
+                        if (pInfo != null) {
+                            Object mtObj = getFieldObj(pInfo, "lastUpdateTime");
+                            if (mtObj instanceof Long) {
+                                mtime = ((Long) mtObj).longValue();
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    keys.add(pkg + "/" + (name != null ? name : "") + "@" + mtime);
+                }
+                Collections.sort(keys);
+                StringBuilder sigSb = new StringBuilder(keys.size() * 40);
+                for (String k : keys) {
+                    sigSb.append(k).append('\n');
+                }
+                String sig = sigSb.toString();
+                if (lastSig == null) {
+                    lastSig = sig;
+                } else if (!sig.equals(lastSig)) {
+                    lastSig = sig;
+                    log("Launcher package list changed (count=" + keys.size() + "), broadcasting APPS_CHANGED");
+                    broadcastEvent("{\"event\":\"APPS_CHANGED\",\"count\":" + keys.size() + "}");
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private String cmdTrimMemory() {
