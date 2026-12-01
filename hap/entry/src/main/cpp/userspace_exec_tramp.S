@@ -98,8 +98,9 @@ userspace_exec_tramp_start:
 
     /* ------------------------------------------------------------
      * Phase 4: mprotect() each segment page range + I-cache flush
-     *          Wraps PROT_EXEC mprotect in HarmonyOS PR_HM_JIT window
-     *          with retry loop for concurrent app-UID processes.
+     *          Fast path tries direct mprotect first (succeeds with
+     *          ALLOW_WRITABLE_CODE_MEMORY without calling PR_HM_JIT).
+     *          Falls back to PR_HM_JIT window + retry loop only on failure.
      * ------------------------------------------------------------ */
     ldr     x20, [x19, #80]     /* prot_ptr */
     ldr     x21, [x19, #88]     /* prot_count */
@@ -109,10 +110,17 @@ userspace_exec_tramp_start:
     ldr     x26, [x20, #16]     /* x26 = prot */
     add     x20, x20, #24
 
-    mov     x27, #32            /* retry budget for PR_HM_JIT race */
-.Lmprot_retry:
+    mov     x0, x24
+    mov     x1, x25
+    mov     x2, x26
+    mov     x8, #226            /* __NR_mprotect */
+    svc     #0
+    cbz     x0, .Lmprot_ok
     tst     x26, #4             /* PROT_EXEC? */
-    b.eq    .Lmprot_call
+    b.eq    .Lfail_mprot
+
+    mov     x27, #32            /* fallback retry budget for PR_HM_JIT race */
+.Lmprot_retry:
     movz    x0, #0x6974
     movk    x0, #0x006a, lsl #16 /* PR_HM_JIT = 0x6a6974 */
     mov     x1, #0
@@ -121,7 +129,7 @@ userspace_exec_tramp_start:
     mov     x4, #0
     mov     x8, #167            /* __NR_prctl */
     svc     #0
-.Lmprot_call:
+
     mov     x0, x24
     mov     x1, x25
     mov     x2, x26
@@ -129,8 +137,6 @@ userspace_exec_tramp_start:
     svc     #0
     mov     x28, x0             /* save mprotect return code */
 
-    tst     x26, #4             /* PROT_EXEC? */
-    b.eq    .Lmprot_check
     movz    x0, #0x6974
     movk    x0, #0x006a, lsl #16
     mov     x1, #0
@@ -139,10 +145,8 @@ userspace_exec_tramp_start:
     mov     x4, #0
     mov     x8, #167            /* __NR_prctl */
     svc     #0
-.Lmprot_check:
+
     cbz     x28, .Lmprot_ok
-    tst     x26, #4
-    b.eq    .Lfail_mprot
     subs    x27, x27, #1
     b.eq    .Lfail_mprot
     mov     x8, #124            /* __NR_sched_yield */

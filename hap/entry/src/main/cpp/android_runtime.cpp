@@ -4663,6 +4663,37 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             " mode=" + mode + " gpu=" + gpuModeSnap + " syscall=" + syscallModeSnap +
             " svbox=" + svboxPath_ + " binderd=" + binderd + " rootfs=" + rootfs_ +
             " gpuGuest=" + gpuGuestDir_ + " shareHost=" + shareHostDir_);
+    {
+        // Empirical probe of anonymous executable memory WITHOUT calling prctl(PR_HM_JIT)
+        int rwxErr = 0, rxErr = 0, execOk = 0;
+        void* pRwx = mmap(nullptr, 4096, PROT_READ | PROT_WRITE | PROT_EXEC,
+                          MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (pRwx == MAP_FAILED) {
+            rwxErr = errno;
+        } else {
+            munmap(pRwx, 4096);
+        }
+        void* pRx = mmap(nullptr, 4096, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (pRx == MAP_FAILED) {
+            rxErr = errno;
+        } else {
+            uint32_t retInsn = 0xd65f03c0u; // aarch64: ret
+            std::memcpy(pRx, &retInsn, sizeof(retInsn));
+            __builtin___clear_cache(static_cast<char*>(pRx),
+                                    static_cast<char*>(pRx) + 4);
+            if (mprotect(pRx, 4096, PROT_READ | PROT_EXEC) != 0) {
+                rxErr = errno;
+            } else {
+                reinterpret_cast<void (*)()>(pRx)();
+                execOk = 1;
+            }
+            munmap(pRx, 4096);
+        }
+        OH_LOG_WARN(LOG_APP,
+                    "AnonExecProbe (no PR_HM_JIT): mmap_rwx_err=%{public}d mprotect_rx_err=%{public}d exec_ok=%{public}d",
+                    rwxErr, rxErr, execOk);
+    }
     SchedQos::NotifyForegroundBurst(true);
     const std::string rootfsTar = androidDir_ + "/rootfs14.tar";
     if (rootfs_ == sandboxFiles_ + "/rootfs14" &&
