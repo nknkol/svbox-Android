@@ -98,6 +98,7 @@ public class SvboxWmAgent {
     private volatile Object atm;
     private volatile Object am;
     private volatile Object clipboardMgr;
+    private volatile Object artdKeepAlive;
     private volatile boolean taskListenerRegistered = false;
     private final Object serviceInitLock = new Object();
 
@@ -217,6 +218,15 @@ public class SvboxWmAgent {
             pkgWatchThread.setDaemon(true);
             pkgWatchThread.start();
 
+            Thread dexoptThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    dexoptUncompiledThirdPartyAppsOnce();
+                }
+            }, "svbox-dexopt-warmup");
+            dexoptThread.setDaemon(true);
+            dexoptThread.start();
+
             log("SvboxWmAgent ready: ctrl=" + ctrlSockPath + " present=" + presentSockPath);
             looperCls.getMethod("loop").invoke(null);
         } catch (Throwable t) {
@@ -282,6 +292,21 @@ public class SvboxWmAgent {
                         log("IClipboard init warning: " + t);
                     }
                 }
+                // Keep a strong IBinder reference to artd so its AServiceManager_registerLazyService
+                // sees clientCount >= 1 and never self-terminates on idle between pm install / dexopt jobs.
+                try {
+                    boolean artdAlive = false;
+                    if (artdKeepAlive != null) {
+                        Object alive = artdKeepAlive.getClass().getMethod("isBinderAlive").invoke(artdKeepAlive);
+                        artdAlive = (alive instanceof Boolean && ((Boolean) alive).booleanValue());
+                    }
+                    if (!artdAlive) {
+                        Object artdBinder = getSvc.invoke(null, "artd");
+                        if (artdBinder != null) {
+                            artdKeepAlive = artdBinder;
+                        }
+                    }
+                } catch (Throwable ignored) {}
             } catch (Throwable t) {
                 log("ServiceManager lookup warning: " + t);
             }
@@ -881,10 +906,13 @@ public class SvboxWmAgent {
             return "{\"ok\":false,\"error\":\"AImageReader getWindow failed\"}";
         }
 
+        // Note: intentionally omit VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT (128).
+        // HarmonyOS owns the host window orientation (2400x1576 landscape / 1576x2400 portrait)
+        // via RESIZE_DISPLAY; letting Android rotate a VirtualDisplay sideways (ROTATION_270)
+        // for portrait-locked Activities causes 90-degree rotated display and mismatched touch.
         int flags = getStaticInt("android.hardware.display.DisplayManager", "VIRTUAL_DISPLAY_FLAG_PUBLIC", 1)
                 | getStaticInt("android.hardware.display.DisplayManager", "VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY", 8)
                 | getStaticInt("android.hardware.display.DisplayManager", "VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH", 64)
-                | getStaticInt("android.hardware.display.DisplayManager", "VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT", 128)
                 | getStaticInt("android.hardware.display.DisplayManager", "VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL", 256)
                 | getStaticInt("android.hardware.display.DisplayManager", "VIRTUAL_DISPLAY_FLAG_TRUSTED", 1024);
 
@@ -952,7 +980,9 @@ public class SvboxWmAgent {
             log("addUniqueIdAssociation(" + inputPort + " -> " + actualUniqueId + ") warning: " + t);
         }
 
-        // Disable system decorations (nav/status bar) on single-app display so HarmonyOS title bar owns chrome
+        // Disable system decorations (nav/status bar) on single-app display so HarmonyOS title bar owns chrome,
+        // and lock VirtualDisplay orientation strictly upright (ROTATION_0) so portrait/landscape Activities
+        // render upright with 1:1 touch coordinates matching the host window.
         try {
             Object wm = asInterface("android.view.IWindowManager$Stub",
                     Class.forName("android.os.ServiceManager").getMethod("getService", String.class)
@@ -966,6 +996,7 @@ public class SvboxWmAgent {
                     wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class)
                             .invoke(wm, androidDisplayId, 0 /* DISPLAY_IME_POLICY_LOCAL */);
                 } catch (Throwable ignored) {}
+                lockVirtualDisplayUpright(wm, androidDisplayId);
             }
         } catch (Throwable ignored) {}
 
@@ -994,6 +1025,95 @@ public class SvboxWmAgent {
                 + ",\"displayId\":" + androidDisplayId
                 + ",\"uniqueId\":" + jsonStr(actualUniqueId)
                 + ",\"width\":" + w + ",\"height\":" + h + ",\"dpi\":" + dpi + "}";
+    }
+
+    private void lockVirtualDisplayUpright(Object wm, int androidDisplayId) {
+        if (wm == null || androidDisplayId <= 0) return;
+        try {
+            // FIXED_TO_USER_ROTATION_ENABLED = 2: prevent Android from rotating a VirtualDisplay
+            // sideways (ROTATION_90/270) when a portrait-locked app runs in a landscape window.
+            wm.getClass().getMethod("setFixedToUserRotation", int.class, int.class)
+                    .invoke(wm, androidDisplayId, 2);
+        } catch (Throwable ignored) {}
+        try {
+            wm.getClass().getMethod("freezeDisplayRotation", int.class, int.class)
+                    .invoke(wm, androidDisplayId, 0 /* Surface.ROTATION_0 */);
+        } catch (Throwable ignored) {}
+        try {
+            wm.getClass().getMethod("setIgnoreOrientationRequest", int.class, boolean.class)
+                    .invoke(wm, androidDisplayId, true);
+        } catch (Throwable ignored) {}
+    }
+
+    private void dexoptUncompiledThirdPartyAppsOnce() {
+        try {
+            // Wait until boot settles and User 0 is fully unlocked so dexopt never competes with boot.
+            for (int i = 0; i < 60; i++) {
+                if (isSystemFullyBooted() && systemContext != null) break;
+                Thread.sleep(500);
+            }
+            if (!isSystemFullyBooted() || systemContext == null) return;
+            Thread.sleep(6000);
+
+            // Ensure artd binder reference is held before triggering compile jobs
+            refreshServicesOnce();
+            Object pm = systemContext.getClass().getMethod("getPackageManager").invoke(systemContext);
+            if (pm == null) return;
+            @SuppressWarnings("unchecked")
+            List<Object> apps = (List<Object>) pm.getClass()
+                    .getMethod("getInstalledApplications", int.class).invoke(pm, 0);
+            if (apps == null) return;
+
+            for (Object ai : apps) {
+                int flags = ((Integer) ai.getClass().getField("flags").get(ai)).intValue();
+                if ((flags & 1 /* FLAG_SYSTEM */) != 0) continue;
+                String pkg = (String) ai.getClass().getField("packageName").get(ai);
+                String srcDir = (String) ai.getClass().getField("sourceDir").get(ai);
+                if (pkg == null || srcDir == null) continue;
+                File apkFile = new File(srcDir);
+                File pkgDir = apkFile.getParentFile();
+                if (pkgDir == null) continue;
+                File oat64 = new File(new File(pkgDir, "oat"), "arm64");
+                File oat32 = new File(new File(pkgDir, "oat"), "arm");
+                boolean hasCompiled = false;
+                for (File d : new File[] { oat64, oat32 }) {
+                    File[] fs = d.listFiles();
+                    if (fs != null) {
+                        for (File f : fs) {
+                            if ((f.getName().endsWith(".odex") || f.getName().endsWith(".vdex")) && f.length() > 4096) {
+                                hasCompiled = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (hasCompiled) break;
+                }
+                if (hasCompiled) continue;
+
+                log("Background dexopt (verify) for uncompiled 3rd-party app: " + pkg);
+                Process p = null;
+                try {
+                    p = new ProcessBuilder("/system/bin/cmd", "package", "compile", "-m", "verify", pkg)
+                            .redirectErrorStream(true).start();
+                    java.io.InputStream is = p.getInputStream();
+                    byte[] drain = new byte[1024];
+                    while (is.read(drain) >= 0) {}
+                    int rc = p.waitFor();
+                    log("Background dexopt finished for " + pkg + " rc=" + rc);
+                } catch (Throwable t) {
+                    log("Background dexopt error for " + pkg + ": " + t);
+                } finally {
+                    if (p != null) {
+                        try { p.getInputStream().close(); } catch (Throwable ignored) {}
+                        try { p.getOutputStream().close(); } catch (Throwable ignored) {}
+                        try { p.getErrorStream().close(); } catch (Throwable ignored) {}
+                        p.destroy();
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            log("dexoptUncompiledThirdPartyAppsOnce warning: " + t);
+        }
     }
 
     private void runOnMainSync(final Runnable r) {
@@ -1444,6 +1564,12 @@ public class SvboxWmAgent {
                     .invoke(displayMgr, ds.callback, w, h, dpi);
             displayMgr.getClass().getMethod("setVirtualDisplaySurface", cbIface, Surface.class)
                     .invoke(displayMgr, ds.callback, newSurface);
+            try {
+                Object wm = windowMgr != null ? windowMgr : asInterface("android.view.IWindowManager$Stub",
+                        Class.forName("android.os.ServiceManager").getMethod("getService", String.class)
+                                .invoke(null, "window"));
+                lockVirtualDisplayUpright(wm, ds.androidDisplayId);
+            } catch (Throwable ignored) {}
 
             long oldReader = ds.readerHandle;
             Surface oldSurface = ds.surface;

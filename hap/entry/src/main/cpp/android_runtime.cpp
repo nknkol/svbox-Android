@@ -3233,6 +3233,12 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     if (bootThread_.joinable()) {
         bootThread_.join();
     }
+    if (artdThread_.joinable()) {
+        artdThread_.join();
+    }
+    if (swcodecThread_.joinable()) {
+        swcodecThread_.join();
+    }
     if (lmkdThread_.joinable()) {
         lmkdThread_.join();
     }
@@ -4556,6 +4562,11 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "dalvik.vm.madvise.artfile.size=33554432\n"
         "dalvik.vm.madvise.odexfile.size=16777216\n"
         "dalvik.vm.madvise.vdexfile.size=16777216\n"
+        "dalvik.vm.dex2oat-threads=4\n"
+        "dalvik.vm.boot-dex2oat-threads=4\n"
+        "dalvik.vm.background-dex2oat-threads=4\n"
+        "pm.dexopt.install=speed-profile\n"
+        "pm.dexopt.first-boot=verify\n"
         "pm.dexopt.bg-dexopt=verify\n";
 
     std::string abiProps;
@@ -4931,7 +4942,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                                        std::to_string(slot) + ".idc";
             WriteFile(secIdc,
                 "touch.deviceType = touchScreen\n"
-                "touch.orientationAware = 0\n"
+                "touch.orientationAware = 1\n"
                 "device.internal = 0\n");
             chmod(secIdc.c_str(), 0644);
         }
@@ -5409,9 +5420,45 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                      adbdFd >= 0 ? std::vector<int>{ adbdFd } : std::vector<int>{});
             SleepCancelableMs(30);
         }
-        // Android 14 ART Service daemon (artd) for PackageManager / dexopt / pm install
+        // Android 14 ART Service daemon (artd) for PackageManager / dexopt / pm install.
+        // artd uses AServiceManager_registerLazyService and self-exits when idle if no client holds
+        // a binder reference; supervise it so it stays available until SvboxWmAgent pins "artd".
         if (FileExists(rootfs_ + "/system/apex/com.android.art/bin/artd")) {
-            launchPaced("artd", { "-e", sfLdPath, "apex/com.android.art/bin/artd" });
+            pid_t artdPid = runSvbox("artd", { "-e", sfLdPath, "apex/com.android.art/bin/artd" });
+            SleepCancelableMs(8);
+            if (artdThread_.joinable()) {
+                artdThread_.join();
+            }
+            artdThread_ = std::thread([this, artdPid, sfLdPath, logDir]() {
+                pid_t curPid = artdPid;
+                int respawns = 0;
+                while (running_.load() && curPid > 0) {
+                    if (!SleepCancelableMs(500)) break;
+                    if (!running_.load()) break;
+                    int st = 0;
+                    pid_t r = waitpid(curPid, &st, WNOHANG);
+                    if (r == curPid || (r < 0 && errno == ECHILD)) {
+                        if (!running_.load()) break;
+                        if (respawns >= 20) {
+                            OH_LOG_WARN(LOG_APP, "artd exited too many times (%d); stopping supervisor", respawns);
+                            break;
+                        }
+                        ++respawns;
+                        if (!SleepCancelableMs(1000)) break;
+                        if (!running_.load()) break;
+                        std::vector<std::string> argv = BaseSvboxArgs();
+                        argv.push_back("-e");
+                        argv.push_back(sfLdPath);
+                        argv.push_back("--");
+                        argv.push_back("apex/com.android.art/bin/artd");
+                        curPid = Spawn(argv, true, logDir + "/artd.log");
+                        if (curPid <= 0) {
+                            OH_LOG_ERROR(LOG_APP, "artd respawn failed");
+                            break;
+                        }
+                    }
+                }
+            });
         }
         // Android 14 software Codec2 HAL (android.hardware.media.c2@1.0::IComponentStore/software).
         // Prevents StorageManagerService's MediaCodecList init from deadlocking its Handler thread
@@ -5501,17 +5548,18 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         }
         ForgetOwnerDbTree(dataBase_ + "/owner.db", { sockDir, propDir });
 
-        std::vector<std::string> zygCmd;
-        if (syscallModeSnap == "adaptive") {
-            zygCmd.push_back("--no-inline-patch");
-        }
-        zygCmd.insert(zygCmd.end(), {
+        // Note: BaseSvboxArgs() already enforces --no-inline-patch-prefix /data & /data_mirror
+        // in adaptive/hybrid mode (keeping 3rd-party app .so integrity untouched) and global
+        // --no-inline-patch in pure_seccomp mode. Do NOT force global --no-inline-patch onto
+        // zygote64 in adaptive mode, or every system libc/libart/libbinder syscall in every app
+        // takes a slow kernel SIGSYS trap (e.g. making Bilibili cold start 2-3x slower).
+        std::vector<std::string> zygCmd = {
             "-e", "ANDROID_SOCKET_zygote=" + std::to_string(zfd),
             "-e", "ANDROID_SOCKET_usap_pool_primary=" + std::to_string(ufd),
             "system/bin/app_process64",
             "-Xzygote", "/system/bin",
             "--zygote", "--start-system-server", "--socket-name=zygote"
-        });
+        };
         pid_t zygPid = runSvbox("zygote64", zygCmd, true, { zfd, ufd });
         zygotePid_.store(zygPid);
         if (has32Bit_ && z32fd >= 0 && u32fd >= 0) {
@@ -5905,6 +5953,9 @@ std::string AndroidRuntime::Stop() {
     }
     if (bootThread_.joinable()) {
         bootThread_.join();
+    }
+    if (artdThread_.joinable()) {
+        artdThread_.join();
     }
     if (swcodecThread_.joinable()) {
         swcodecThread_.join();
