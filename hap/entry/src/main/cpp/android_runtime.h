@@ -167,6 +167,8 @@ private:
     void LogdwLoop(std::string sockPath, std::string outPath);
     void DnsProxyLoop(int listenFd);
     void WmEventLoop(std::string sockPath);
+    pid_t SpawnWmAgentProcess(const std::string& logDir);
+    bool TryRespawnWmAgentIfDead();
     void StartHostCtrlServer();
     void StopHostCtrlServer();
     void HostCtrlLoop();
@@ -260,6 +262,10 @@ private:
     std::string rootfs_;
 
     std::atomic<bool> wmAgentReady_{false};
+    std::atomic<pid_t> wmAgentPid_{-1};
+    std::atomic<int> wmAgentRespawns_{0};
+    std::string wmAgentLogDir_;
+    std::mutex wmAgentRespawnMu_;
     std::atomic<pid_t> bootanimPid_{-1};
     std::atomic<pid_t> zygotePid_{-1};
     std::atomic<pid_t> zygote32Pid_{-1};
