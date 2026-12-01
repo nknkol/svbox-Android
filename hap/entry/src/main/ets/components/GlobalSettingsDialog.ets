@@ -19,7 +19,18 @@ import {
   isSystemFreeformWindow
 } from '../common/DeviceProfile';
 import { getAppLang, initAppLang, normalizeLangPref, tr } from '../common/I18n';
-import { ensurePublicDownloadAccess, resolveBestBackupDir } from '../common/UserDirHelper';
+import {
+  ensurePublicDownloadAccess,
+  PersistedMountEntry,
+  pickAndPersistFolder,
+  requestDesktopDirPermission,
+  requestDocumentsDirPermission,
+  requestDownloadDirPermission,
+  requestWriteImagePermission,
+  resolveBestBackupDir,
+  revokePersistedFolder,
+  supportsPublicDirObtain
+} from '../common/UserDirHelper';
 import { defaultGlobalSettings, DeviceInstance, GlobalSettings } from '../model/InstanceModel';
 
 @Component
@@ -50,6 +61,13 @@ export struct GlobalSettingsSheet {
   @State private bridgeNotifications: boolean = true;
   @State private wallResolutionKey: string = '960x540';
   @State private wallColumns: number = 0;
+  @State private minimizeToTrayOnClose: boolean = true;
+  @State private passthroughDownload: boolean = false;
+  @State private passthroughDocuments: boolean = false;
+  @State private passthroughDesktop: boolean = false;
+  @State private autoSyncGallery: boolean = false;
+  @State private enableSafBridge: boolean = true;
+  @State private customMounts: PersistedMountEntry[] = [];
   @State private sysAutoStartupState: string = 'unknown';
   @State private dirStatusHint: string = '';
   @State private dirStatusIsError: boolean = false;
@@ -65,6 +83,17 @@ export struct GlobalSettingsSheet {
   @State private savedBridgeNotifications: boolean = true;
   @State private savedWallResolutionKey: string = '960x540';
   @State private savedWallColumns: number = 0;
+  @State private savedMinimizeToTrayOnClose: boolean = true;
+  @State private savedPassthroughDownload: boolean = false;
+  @State private savedPassthroughDocuments: boolean = false;
+  @State private savedPassthroughDesktop: boolean = false;
+  @State private savedAutoSyncGallery: boolean = false;
+  @State private savedEnableSafBridge: boolean = true;
+  @State private savedCustomMountsSig: string = '';
+
+  private computeMountsSig(list: PersistedMountEntry[]): string {
+    return list.map((m: PersistedMountEntry): string => `${m.id}:${m.hostPath}:${m.enabled ? 1 : 0}`).join('|');
+  }
 
   aboutToAppear(): void {
     const def: GlobalSettings = defaultGlobalSettings();
@@ -81,6 +110,13 @@ export struct GlobalSettingsSheet {
     this.bridgeNotifications = src.bridgeNotifications !== false;
     this.wallResolutionKey = src.wallResolutionKey && src.wallResolutionKey.length > 0 ? src.wallResolutionKey : '960x540';
     this.wallColumns = src.wallColumns ?? 0;
+    this.minimizeToTrayOnClose = src.minimizeToTrayOnClose !== false;
+    this.passthroughDownload = src.passthroughDownload === true;
+    this.passthroughDocuments = src.passthroughDocuments === true;
+    this.passthroughDesktop = src.passthroughDesktop === true;
+    this.autoSyncGallery = src.autoSyncGallery === true;
+    this.enableSafBridge = src.enableSafBridge !== false;
+    this.customMounts = Array.isArray(src.customMounts) ? src.customMounts.slice() : [];
 
     this.savedLanguage = this.draftLanguage;
     this.savedAutoBootDefault = src.autoBootDefault;
@@ -92,6 +128,13 @@ export struct GlobalSettingsSheet {
     this.savedBridgeNotifications = this.bridgeNotifications;
     this.savedWallResolutionKey = this.wallResolutionKey;
     this.savedWallColumns = this.wallColumns;
+    this.savedMinimizeToTrayOnClose = this.minimizeToTrayOnClose;
+    this.savedPassthroughDownload = this.passthroughDownload;
+    this.savedPassthroughDocuments = this.passthroughDocuments;
+    this.savedPassthroughDesktop = this.passthroughDesktop;
+    this.savedAutoSyncGallery = this.autoSyncGallery;
+    this.savedEnableSafBridge = this.enableSafBridge;
+    this.savedCustomMountsSig = this.computeMountsSig(this.customMounts);
     this.hostCap = getHostCapability(this.filesDir);
     try {
       autoStartupManager.getAutoStartupStatusForSelf().then((enabled: boolean) => {
@@ -167,7 +210,14 @@ export struct GlobalSettingsSheet {
       this.autoStartFusionOnLaunch !== this.savedAutoStartFusionOnLaunch ||
       this.bridgeNotifications !== this.savedBridgeNotifications ||
       this.wallResolutionKey !== this.savedWallResolutionKey ||
-      this.wallColumns !== this.savedWallColumns;
+      this.wallColumns !== this.savedWallColumns ||
+      this.minimizeToTrayOnClose !== this.savedMinimizeToTrayOnClose ||
+      this.passthroughDownload !== this.savedPassthroughDownload ||
+      this.passthroughDocuments !== this.savedPassthroughDocuments ||
+      this.passthroughDesktop !== this.savedPassthroughDesktop ||
+      this.autoSyncGallery !== this.savedAutoSyncGallery ||
+      this.enableSafBridge !== this.savedEnableSafBridge ||
+      this.computeMountsSig(this.customMounts) !== this.savedCustomMountsSig;
   }
 
   private isModifiedFromDefault(): boolean {
@@ -181,7 +231,14 @@ export struct GlobalSettingsSheet {
       this.autoStartFusionOnLaunch !== def.autoStartFusionOnLaunch ||
       this.bridgeNotifications !== def.bridgeNotifications ||
       this.wallResolutionKey !== def.wallResolutionKey ||
-      this.wallColumns !== def.wallColumns;
+      this.wallColumns !== def.wallColumns ||
+      this.minimizeToTrayOnClose !== (def.minimizeToTrayOnClose !== false) ||
+      this.passthroughDownload !== (def.passthroughDownload === true) ||
+      this.passthroughDocuments !== (def.passthroughDocuments === true) ||
+      this.passthroughDesktop !== (def.passthroughDesktop === true) ||
+      this.autoSyncGallery !== (def.autoSyncGallery === true) ||
+      this.enableSafBridge !== (def.enableSafBridge !== false) ||
+      this.customMounts.length > 0;
   }
 
   private animateSelect(fn: () => void): void {
@@ -217,6 +274,13 @@ export struct GlobalSettingsSheet {
       this.bridgeNotifications = def.bridgeNotifications;
       this.wallResolutionKey = def.wallResolutionKey;
       this.wallColumns = def.wallColumns;
+      this.minimizeToTrayOnClose = def.minimizeToTrayOnClose !== false;
+      this.passthroughDownload = false;
+      this.passthroughDocuments = false;
+      this.passthroughDesktop = false;
+      this.autoSyncGallery = false;
+      this.enableSafBridge = true;
+      this.customMounts = [];
       if (!this.isCurrentFusionRunning()) {
         this.fusionDeviceId = def.fusionDeviceId;
       }
@@ -246,6 +310,13 @@ export struct GlobalSettingsSheet {
       wallResolutionKey: this.wallResolutionKey,
       wallColumns: this.wallColumns,
       language: nextLang,
+      minimizeToTrayOnClose: this.minimizeToTrayOnClose,
+      passthroughDownload: this.passthroughDownload,
+      passthroughDocuments: this.passthroughDocuments,
+      passthroughDesktop: this.passthroughDesktop,
+      autoSyncGallery: this.autoSyncGallery,
+      enableSafBridge: this.enableSafBridge,
+      customMounts: this.customMounts.slice(),
     };
     initAppLang(nextLang);
     this.animateSelect(() => {
@@ -260,6 +331,13 @@ export struct GlobalSettingsSheet {
       this.savedBridgeNotifications = next.bridgeNotifications;
       this.savedWallResolutionKey = next.wallResolutionKey;
       this.savedWallColumns = next.wallColumns;
+      this.savedMinimizeToTrayOnClose = this.minimizeToTrayOnClose;
+      this.savedPassthroughDownload = this.passthroughDownload;
+      this.savedPassthroughDocuments = this.passthroughDocuments;
+      this.savedPassthroughDesktop = this.passthroughDesktop;
+      this.savedAutoSyncGallery = this.autoSyncGallery;
+      this.savedEnableSafBridge = this.enableSafBridge;
+      this.savedCustomMountsSig = this.computeMountsSig(this.customMounts);
     });
     this.onSave(next);
   }
@@ -891,6 +969,286 @@ export struct GlobalSettingsSheet {
             .border({ width: 0.6, color: $r('sys.color.comp_divider') })
             .alignItems(HorizontalAlign.Start)
           }
+
+          // 4b. PC System Tray & File Integration (Passthrough, Bridge, Gallery Sync & Custom Mounts)
+          if (getDeviceFormFactor() === 'pc') {
+            Column({ space: Spacing.MD }) {
+              Text(tr('系统托盘', 'System Tray', this.appLang))
+                .fontSize(FontSize.BODY_MD)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_secondary'))
+
+              Row({ space: Spacing.MD }) {
+                Column({ space: Spacing.XS }) {
+                  Text(tr('关闭主窗口时最小化到系统托盘', 'Minimize to System Tray on Close', this.appLang))
+                    .fontSize(FontSize.BODY_LG)
+                    .fontColor($r('sys.color.font_primary'))
+                  Text(tr(
+                    '保留后台运行中的 Android 设备与融合窗口，可在状态栏托盘右键或点「彻底退出」结束',
+                    'Keep running Android devices in the background; quit completely from the system tray',
+                    this.appLang
+                  ))
+                    .fontSize(FontSize.MICRO)
+                    .fontColor($r('sys.color.font_tertiary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: this.minimizeToTrayOnClose })
+                  .selectedColor($r('sys.color.brand'))
+                  .onChange((isOn: boolean) => {
+                    this.animateSelect(() => { this.minimizeToTrayOnClose = isOn; });
+                  })
+              }
+              .width('100%')
+            }
+            .width('100%')
+            .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
+            .borderRadius(Radius.CARD)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+            .alignItems(HorizontalAlign.Start)
+          }
+
+          Column({ space: Spacing.MD }) {
+            Text(tr('文件互通、直通与目录挂载', 'File Bridge, Passthrough & Mounts', this.appLang))
+              .fontSize(FontSize.BODY_MD)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_secondary'))
+
+            Row({ space: Spacing.MD }) {
+              Column({ space: Spacing.XS }) {
+                Text(tr('文件与图库选择器桥接 (SAF)', 'File & Photo Picker Bridge (SAF)', this.appLang))
+                  .fontSize(FontSize.BODY_LG)
+                  .fontColor($r('sys.color.font_primary'))
+                Text(tr(
+                  'Android 应用调用系统选文件、选图或另存为时，直接拉起鸿蒙原生文件/相册选择器',
+                  'Route Android system file/photo picker requests directly to HarmonyOS native pickers',
+                  this.appLang
+                ))
+                  .fontSize(FontSize.MICRO)
+                  .fontColor($r('sys.color.font_tertiary'))
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.enableSafBridge })
+                .selectedColor($r('sys.color.brand'))
+                .onChange((isOn: boolean) => {
+                  this.animateSelect(() => { this.enableSafBridge = isOn; });
+                })
+            }
+            .width('100%')
+
+            Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+
+            Row({ space: Spacing.MD }) {
+              Column({ space: Spacing.XS }) {
+                Text(tr('截图与图片自动同步至鸿蒙相册', 'Auto-Sync Screenshots & Photos to Gallery', this.appLang))
+                  .fontSize(FontSize.BODY_LG)
+                  .fontColor($r('sys.color.font_primary'))
+                Text(tr(
+                  '自动将 Android 截图与相机目录新增的图片/视频写入鸿蒙图库',
+                  'Automatically save new Android screenshots and DCIM media into HarmonyOS Gallery',
+                  this.appLang
+                ))
+                  .fontSize(FontSize.MICRO)
+                  .fontColor($r('sys.color.font_tertiary'))
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Toggle({ type: ToggleType.Switch, isOn: this.autoSyncGallery })
+                .selectedColor($r('sys.color.brand'))
+                .onChange(async (isOn: boolean) => {
+                  if (isOn) {
+                    const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+                    if (ctx) {
+                      await requestWriteImagePermission(ctx);
+                    }
+                  }
+                  this.animateSelect(() => { this.autoSyncGallery = isOn; });
+                })
+            }
+            .width('100%')
+
+            if (supportsPublicDirObtain()) {
+              Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+
+              Row({ space: Spacing.MD }) {
+                Column({ space: Spacing.XS }) {
+                  Text(tr('直通鸿蒙「下载」文件夹', 'Passthrough HarmonyOS Download Folder', this.appLang))
+                    .fontSize(FontSize.BODY_LG)
+                    .fontColor($r('sys.color.font_primary'))
+                  Text('/sdcard/Download/HarmonyDownload')
+                    .fontSize(FontSize.MICRO)
+                    .fontColor($r('sys.color.font_tertiary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: this.passthroughDownload })
+                  .selectedColor($r('sys.color.brand'))
+                  .onChange(async (isOn: boolean) => {
+                    if (isOn) {
+                      const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+                      if (ctx) await requestDownloadDirPermission(ctx);
+                    }
+                    this.animateSelect(() => { this.passthroughDownload = isOn; });
+                  })
+              }
+              .width('100%')
+
+              Row({ space: Spacing.MD }) {
+                Column({ space: Spacing.XS }) {
+                  Text(tr('直通鸿蒙「文档」文件夹', 'Passthrough HarmonyOS Documents Folder', this.appLang))
+                    .fontSize(FontSize.BODY_LG)
+                    .fontColor($r('sys.color.font_primary'))
+                  Text('/sdcard/Documents/HarmonyDocuments')
+                    .fontSize(FontSize.MICRO)
+                    .fontColor($r('sys.color.font_tertiary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: this.passthroughDocuments })
+                  .selectedColor($r('sys.color.brand'))
+                  .onChange(async (isOn: boolean) => {
+                    if (isOn) {
+                      const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+                      if (ctx) await requestDocumentsDirPermission(ctx);
+                    }
+                    this.animateSelect(() => { this.passthroughDocuments = isOn; });
+                  })
+              }
+              .width('100%')
+
+              Row({ space: Spacing.MD }) {
+                Column({ space: Spacing.XS }) {
+                  Text(tr('直通鸿蒙「桌面」文件夹', 'Passthrough HarmonyOS Desktop Folder', this.appLang))
+                    .fontSize(FontSize.BODY_LG)
+                    .fontColor($r('sys.color.font_primary'))
+                  Text('/sdcard/HarmonyDesktop')
+                    .fontSize(FontSize.MICRO)
+                    .fontColor($r('sys.color.font_tertiary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Toggle({ type: ToggleType.Switch, isOn: this.passthroughDesktop })
+                  .selectedColor($r('sys.color.brand'))
+                  .onChange(async (isOn: boolean) => {
+                    if (isOn) {
+                      const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+                      if (ctx) await requestDesktopDirPermission(ctx);
+                    }
+                    this.animateSelect(() => { this.passthroughDesktop = isOn; });
+                  })
+              }
+              .width('100%')
+            }
+
+            Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+
+            Row({ space: Spacing.MD }) {
+              Column({ space: Spacing.XS }) {
+                Text(tr('自定义持久化目录挂载', 'Custom Persisted Folder Mounts', this.appLang))
+                  .fontSize(FontSize.BODY_LG)
+                  .fontColor($r('sys.color.font_primary'))
+                Text(tr(
+                  '选取鸿蒙任意文件夹挂载至 /sdcard/HarmonyMounts/<目录名>（重启应用自动保持授权）',
+                  'Mount any HarmonyOS folder into /sdcard/HarmonyMounts/<name> (persists across restarts)',
+                  this.appLang
+                ))
+                  .fontSize(FontSize.MICRO)
+                  .fontColor($r('sys.color.font_tertiary'))
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+
+              Button(tr('+ 添加目录', '+ Add Folder', this.appLang), { type: ButtonType.Capsule })
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_emphasize'))
+                .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(async () => {
+                  const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+                  if (!ctx) return;
+                  const entry: PersistedMountEntry | undefined = await pickAndPersistFolder(ctx);
+                  if (!entry) return;
+                  const dup: boolean = this.customMounts.some((m: PersistedMountEntry): boolean => m.hostPath === entry.hostPath);
+                  if (dup) {
+                    this.onToast(tr('该目录已在挂载列表中', 'Folder is already mounted', this.appLang));
+                    return;
+                  }
+                  this.customMounts = this.customMounts.concat([entry]);
+                  this.onToast(tr(`已添加挂载：${entry.name}（保存并重启设备生效）`, `Added mount: ${entry.name} (save & restart device to apply)`, this.appLang));
+                })
+            }
+            .width('100%')
+
+            if (this.customMounts.length > 0) {
+              Column({ space: Spacing.XS }) {
+                ForEach(
+                  this.customMounts,
+                  (mnt: PersistedMountEntry) => {
+                    Row({ space: Spacing.SM }) {
+                      Column({ space: 2 }) {
+                        Text(`${mnt.name}  →  /sdcard/HarmonyMounts/${mnt.guestSubdir}`)
+                          .fontSize(FontSize.CAPTION)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor($r('sys.color.font_primary'))
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        Text(mnt.hostPath)
+                          .fontSize(FontSize.MICRO)
+                          .fontColor($r('sys.color.font_tertiary'))
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      }
+                      .layoutWeight(1)
+                      .alignItems(HorizontalAlign.Start)
+
+                      Button(tr('移除', 'Remove', this.appLang), { type: ButtonType.Capsule })
+                        .height(26)
+                        .padding({ left: Spacing.SM, right: Spacing.SM })
+                        .fontSize(FontSize.MICRO)
+                        .fontColor($r('sys.color.warning'))
+                        .backgroundColor($r('sys.color.comp_background_tertiary'))
+                        .onClick(() => {
+                          revokePersistedFolder(mnt.uri).catch(() => {});
+                          this.customMounts = this.customMounts.filter((x: PersistedMountEntry): boolean => x.id !== mnt.id);
+                        })
+                    }
+                    .width('100%')
+                    .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.SM, bottom: Spacing.SM })
+                    .borderRadius(Radius.MD)
+                    .backgroundColor($r('sys.color.background_secondary'))
+                    .alignItems(VerticalAlign.Center)
+                  },
+                  (mnt: PersistedMountEntry): string => mnt.id
+                )
+              }
+              .width('100%')
+            }
+
+            Text(tr(
+              '提示：直通与自定义挂载目录的变更在保存并重启对应 Android 设备后生效。',
+              'Note: Passthrough and custom folder mount changes take effect after saving and restarting the device.',
+              this.appLang
+            ))
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_tertiary'))
+          }
+          .width('100%')
+          .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
+          .borderRadius(Radius.CARD)
+          .backgroundColor($r('sys.color.comp_background_primary'))
+          .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+          .alignItems(HorizontalAlign.Start)
 
           // 5. Backup Directory
           Column({ space: Spacing.MD }) {

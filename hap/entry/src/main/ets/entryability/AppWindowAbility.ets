@@ -6,6 +6,7 @@ import { AndroidAppItem, AppWindowPref, appWindowPrefs, loadCachedAppList } from
 import { daemonClient } from '../common/DaemonClient';
 import { getDeviceFormFactor, isPcDevice } from '../common/DeviceProfile';
 import { hostImeManager } from '../common/HostImeController';
+import { registerActiveBridgeContext } from '../common/ShareAndSafBridge';
 import { initAppLang } from '../common/I18n';
 import { DeviceInstance, GlobalSettings, instanceManager } from '../model/InstanceModel';
 import {
@@ -136,6 +137,7 @@ export default class AppWindowAbility extends UIAbility {
   }
 
   onForeground(): void {
+    registerActiveBridgeContext(this.context);
     this.syncLangFromDisk();
     try {
       const inst: DeviceInstance | undefined = instanceManager.getFreshById(this.context.filesDir, this.instanceId);
@@ -169,6 +171,7 @@ export default class AppWindowAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
+    registerActiveBridgeContext(this.context);
     try {
       const win: window.Window = windowStage.getMainWindowSync();
       this.mainWindow = win;

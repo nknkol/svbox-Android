@@ -6,7 +6,13 @@ import native from 'libentry.so';
 import { applyImmersiveDecor, updateDecorButtonTheme } from '../common/WindowHelper';
 import { isPcDevice } from '../common/DeviceProfile';
 import { initAppLang } from '../common/I18n';
-import { requestPublicDirPermissions } from '../common/UserDirHelper';
+import { StatusBarTray } from '../common/StatusBarTray';
+import { activatePersistedFolders, requestClipboardPermission, requestPublicDirPermissions } from '../common/UserDirHelper';
+import {
+  handleIncomingHarmonyShare,
+  registerActiveBridgeContext,
+  registerPrimaryBridgeContext
+} from '../common/ShareAndSafBridge';
 import { GlobalSettings, instanceManager } from '../model/InstanceModel';
 
 const TAG = 'SvboxAndroid';
@@ -56,6 +62,10 @@ export default class EntryAbility extends UIAbility {
   }
 
   private applyWant(want: Want, isNewWant: boolean): void {
+    if (want && want.action === 'ohos.want.action.sendData') {
+      handleIncomingHarmonyShare(this.context, this.context.filesDir, want).catch(() => {});
+      return;
+    }
     const rawAuto: Object | undefined = want.parameters ? want.parameters['autoStart'] : undefined;
     const rawUiMode: Object | undefined = want.parameters ? want.parameters['uiMode'] : undefined;
     const rawGpu: Object | undefined = want.parameters ? want.parameters['gpuMode'] : undefined;
@@ -243,6 +253,7 @@ export default class EntryAbility extends UIAbility {
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, TAG, 'EntryAbility onCreate');
+    registerPrimaryBridgeContext(this.context);
     AppStorage.setOrCreate<string>('sandboxTempDir', this.context.tempDir);
     AppStorage.setOrCreate<string>('sandboxFilesDir', this.context.filesDir);
     AppStorage.setOrCreate<number>('launchSeq', 0);
@@ -295,6 +306,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    registerActiveBridgeContext(this.context);
     AppStorage.setOrCreate<boolean>('entryForeground', true);
   }
 
@@ -303,7 +315,8 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
-    hilog.warn(0x0000, TAG, 'EntryAbility onDestroy -> fast-killing all container daemons cleanly');
+    hilog.warn(0x0000, TAG, 'EntryAbility onDestroy -> removing tray & fast-killing all container daemons cleanly');
+    StatusBarTray.instance().remove();
     try {
       native.daemonFastKillAll();
       native.fastKillContainer();
@@ -318,6 +331,7 @@ export default class EntryAbility extends UIAbility {
   onWindowStageCreate(windowStage: window.WindowStage): void {
     try {
       this.mainWindow = windowStage.getMainWindowSync();
+      AppStorage.setOrCreate<window.Window>('mainWindowRef', this.mainWindow);
       this.mainWindow.on('windowEvent', (ev: window.WindowEventType) => {
         if (ev === window.WindowEventType.WINDOW_ACTIVE) {
           AppStorage.setOrCreate<boolean>('entryForeground', true);
@@ -328,12 +342,42 @@ export default class EntryAbility extends UIAbility {
     } catch (e) {
       hilog.error(0x0000, TAG, 'getMainWindowSync failed: %{public}s', String(e));
     }
+    try {
+      windowStage.on('windowStageClose', (): boolean => {
+        const quitting: boolean = AppStorage.get<boolean>('trayQuitting') === true;
+        if (quitting || !StatusBarTray.instance().isRegistered()) {
+          return false;
+        }
+        try {
+          const gs: GlobalSettings = instanceManager.getGlobalSettings(this.context.filesDir);
+          if (gs.minimizeToTrayOnClose === false) {
+            return false;
+          }
+        } catch (_e) {
+        }
+        this.context.hideAbility().catch(() => {});
+        return true;
+      });
+    } catch (e) {
+      hilog.warn(0x0000, TAG, 'windowStageClose hook skipped: %{public}s', String(e));
+    }
     windowStage.loadContent('pages/Index', (err) => {
       if (err.code) {
         hilog.error(0x0000, TAG, 'Failed to load Index: %{public}s', JSON.stringify(err));
         return;
       }
       requestPublicDirPermissions(this.context).catch(() => {});
+      if (isPcDevice()) {
+        requestClipboardPermission(this.context).catch(() => {});
+        StatusBarTray.instance().ensureRegistered(this.context).catch(() => {});
+      }
+      try {
+        const gs: GlobalSettings = instanceManager.getGlobalSettings(this.context.filesDir);
+        if (gs.customMounts && gs.customMounts.length > 0) {
+          activatePersistedFolders(gs.customMounts).catch(() => {});
+        }
+      } catch (_e) {
+      }
       if (this.mainWindow) {
         if (!isPcDevice()) {
           this.mainWindow.setWindowLayoutFullScreen(true).catch(() => {});

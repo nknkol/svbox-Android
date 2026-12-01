@@ -13,6 +13,7 @@ import {
   updateDecorButtonTheme
 } from '../common/WindowHelper';
 import { hostImeManager } from '../common/HostImeController';
+import { registerActiveBridgeContext } from '../common/ShareAndSafBridge';
 import { initAppLang, tr } from '../common/I18n';
 import { DeviceInstance, GlobalSettings, instanceManager, normalizeCloseAction } from '../model/InstanceModel';
 
@@ -232,6 +233,7 @@ export default class EmulatorWindowAbility extends UIAbility {
   }
 
   onForeground(): void {
+    registerActiveBridgeContext(this.context);
     this.syncLangFromDisk();
     try {
       const inst: DeviceInstance | undefined = instanceManager.getFreshById(this.context.filesDir, this.instanceId);
@@ -260,6 +262,7 @@ export default class EmulatorWindowAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
+    registerActiveBridgeContext(this.context);
     try {
       const win: window.Window = windowStage.getMainWindowSync();
       this.mainWindow = win;

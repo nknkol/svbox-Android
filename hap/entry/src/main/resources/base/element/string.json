@@ -3,8 +3,12 @@
     { "name": "module_desc", "value": "Android Space Runtime" },
     { "name": "EntryAbility_desc", "value": "Android Space" },
     { "name": "EntryAbility_label", "value": "Android 空间" },
+    { "name": "tray_panel_desc", "value": "Android Space System Tray Panel" },
     { "name": "perm_internet", "value": "Provide network access for Android apps" },
+    { "name": "perm_pasteboard", "value": "Sync clipboard text between HarmonyOS and Android apps" },
     { "name": "perm_download_dir", "value": "Share files with Android apps and store device backups in Download" },
-    { "name": "perm_documents_dir", "value": "Import and export Android backups and packages in Documents" }
+    { "name": "perm_documents_dir", "value": "Share documents and import/export backups in Documents" },
+    { "name": "perm_desktop_dir", "value": "Optionally share Desktop files with Android apps" },
+    { "name": "perm_write_imagevideo", "value": "Save Android screenshots and downloaded photos to HarmonyOS Gallery" }
   ]
 }

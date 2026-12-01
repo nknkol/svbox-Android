@@ -29,6 +29,8 @@ import {
   Spacing
 } from '../common/DesignTokens';
 import {
+  applyAndroidClipboardToHost,
+  dispatchAppOrientationEvent,
   dispatchSystemBarEvent,
   pollSharedWmEvents,
   registerCrossAppLaunchHandler
@@ -74,6 +76,15 @@ import { imageManager } from '../common/ImageManager';
 import { daemonClient, DaemonRuntimeStatus } from '../common/DaemonClient';
 import { backgroundKeepAlive } from '../common/BackgroundKeepAlive';
 import { notificationBridge } from '../common/NotificationBridge';
+import { gallerySyncManager } from '../common/GallerySyncHelper';
+import { importMultipleFilesToDir, pickPhotosToDir } from '../common/UserDirHelper';
+import {
+  handleHostPickEvent,
+  handleHostSaveEvent,
+  handleHostShareEvent,
+  syncSafBridgeForAllRunning,
+  syncSafBridgeForInstance
+} from '../common/ShareAndSafBridge';
 
 const TAG: string = 'SvboxMain';
 const NAV_RAIL_ITEM_H: number = 58;
@@ -107,6 +118,8 @@ struct Index {
   @StorageProp('standaloneInstanceIds') standaloneInstanceIds: string[] = [];
   @StorageProp('requestedNavSeq') @Watch('onRequestedNavSeq') requestedNavSeq: number = 0;
   @StorageProp('requestedWallStartSeq') @Watch('onRequestedWallStartSeq') requestedWallStartSeq: number = 0;
+  @StorageProp('openGlobalSettingsSeq') @Watch('onOpenGlobalSettingsSeq') openGlobalSettingsSeq: number = 0;
+  @StorageProp('incomingShareToastSeq') @Watch('onIncomingShareToastSeq') incomingShareToastSeq: number = 0;
   @StorageProp('appLang') appLang: string = getAppLang();
 
   // Navigation & View Mode
@@ -181,6 +194,7 @@ struct Index {
   private renameDialogCtrl: CustomDialogController | null = null;
 
   private pollTimer: number = -1;
+  private gallerySyncTick: number = 0;
   private lastLaunchSeq: number = 0;
   private appsFetchedOnce: boolean = false;
   private pendingAppsRefresh: boolean = false;
@@ -488,6 +502,69 @@ struct Index {
 
   private onRequestedWallStartSeq(): void {
     this.handleRequestedWallStart();
+  }
+
+  private onOpenGlobalSettingsSeq(): void {
+    if (this.openGlobalSettingsSeq > 0) {
+      this.openGlobalSettingsSheet();
+    }
+  }
+
+  private onIncomingShareToastSeq(): void {
+    const msg: string = AppStorage.get<string>('incomingShareToast') ?? '';
+    if (msg.length > 0) {
+      this.showToast(msg);
+    }
+  }
+
+  private async importFilesToDevice(inst: DeviceInstance): Promise<void> {
+    try {
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const dstDir: string = `${this.getSandboxFilesDir()}/${inst.dataSubdir}/data/media/0/Download/HarmonyShare`;
+      const imported: string[] = await importMultipleFilesToDir(ctx, dstDir, 12);
+      if (imported.length === 0) return;
+      if (this.isInstanceRunning(inst)) {
+        const tmpOut: string = `${this.getSandboxTempDir()}/scan_${Date.now()}.txt`;
+        let cmds: string = '';
+        for (let i: number = 0; i < imported.length; i++) {
+          const safe: string = imported[i].replace(/"/g, '');
+          cmds += `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file:///sdcard/Download/HarmonyShare/${safe}" >/dev/null 2>&1; `;
+        }
+        native.daemonRunGuestCmdAsync(inst.id, cmds, tmpOut).catch(() => {});
+      }
+      this.showToast(tr(
+        `已导入 ${imported.length} 个文件至 Download/HarmonyShare`,
+        `Imported ${imported.length} file(s) to Download/HarmonyShare`,
+        this.appLang
+      ));
+    } catch (e) {
+      hilog.warn(0x0000, TAG, 'importFilesToDevice warn: %{public}s', String(e));
+    }
+  }
+
+  private async importPhotosToDevice(inst: DeviceInstance): Promise<void> {
+    try {
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const dstDir: string = `${this.getSandboxFilesDir()}/${inst.dataSubdir}/data/media/0/Pictures/HarmonyShare`;
+      const imported: string[] = await pickPhotosToDir(ctx, dstDir, 12);
+      if (imported.length === 0) return;
+      if (this.isInstanceRunning(inst)) {
+        const tmpOut: string = `${this.getSandboxTempDir()}/scan_${Date.now()}.txt`;
+        let cmds: string = '';
+        for (let i: number = 0; i < imported.length; i++) {
+          const safe: string = imported[i].replace(/"/g, '');
+          cmds += `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file:///sdcard/Pictures/HarmonyShare/${safe}" >/dev/null 2>&1; `;
+        }
+        native.daemonRunGuestCmdAsync(inst.id, cmds, tmpOut).catch(() => {});
+      }
+      this.showToast(tr(
+        `已导入 ${imported.length} 项媒体至 Pictures/HarmonyShare`,
+        `Imported ${imported.length} photo/video(s) to Pictures/HarmonyShare`,
+        this.appLang
+      ));
+    } catch (e) {
+      hilog.warn(0x0000, TAG, 'importPhotosToDevice warn: %{public}s', String(e));
+    }
   }
 
   private getFusionInstance(): DeviceInstance | undefined {
@@ -802,6 +879,33 @@ struct Index {
       const entryFg: boolean = AppStorage.get<boolean>('entryForeground') ?? true;
       this.refreshRunningInstances();
 
+      // Ensure Android SAF/PhotoPicker bridge state matches GlobalSettings once wmAgentReady
+      const safEnabled: boolean = this.globalSettings.enableSafBridge !== false;
+      for (let i: number = 0; i < this.daemonStatuses.length; i++) {
+        if (this.daemonStatuses[i].running && this.daemonStatuses[i].wmAgentReady) {
+          syncSafBridgeForInstance(this.daemonStatuses[i].instanceId, safEnabled);
+        }
+      }
+
+      // Periodic one-way gallery sync (Android Screenshots/DCIM -> HarmonyOS Gallery, opt-in)
+      this.gallerySyncTick += 1;
+      if (this.gallerySyncTick % 8 === 0 && this.globalSettings.autoSyncGallery === true && this.runningInstances.length > 0) {
+        const subdirs: string[] = [];
+        for (let i: number = 0; i < this.runningInstances.length; i++) {
+          const rInst: DeviceInstance | undefined = this.getInstanceById(this.runningInstances[i].instanceId);
+          if (rInst && rInst.dataSubdir.length > 0) {
+            subdirs.push(rInst.dataSubdir);
+          }
+        }
+        if (subdirs.length > 0) {
+          try {
+            const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+            gallerySyncManager.scanAndSyncOnce(ctx, this.getSandboxFilesDir(), subdirs).catch(() => {});
+          } catch (_e) {
+          }
+        }
+      }
+
       // Track primary/fusion daemon status for top telemetry bar, Apps page, and Notification Bridge
       const fusionId: string = this.globalSettings.fusionDeviceId;
       const focusId: string = (fusionId && fusionId.length > 0 && daemonClient.isRunning(fusionId))
@@ -1095,6 +1199,32 @@ struct Index {
               Boolean(ev['lightNavBar']),
               ev['navBarVisible'] !== false
             );
+          }
+        } else if (kind === 'CLIPBOARD_CHANGED') {
+          const b64: string = String(ev['b64'] ?? '');
+          if (b64.length > 0) {
+            applyAndroidClipboardToHost(b64);
+          }
+        } else if (kind === 'APP_ORIENTATION_CHANGED') {
+          const slot: number = Number(ev['slot'] ?? -1);
+          const ori: number = Number(ev['orientation'] ?? -1);
+          if (slot >= 1 && !isNaN(ori)) {
+            dispatchAppOrientationEvent(slot, ori);
+          }
+        } else if (kind === 'HOST_SHARE') {
+          const b64: string = String(ev['b64'] ?? '');
+          if (b64.length > 0) {
+            handleHostShareEvent(fusionId, b64);
+          }
+        } else if (kind === 'HOST_PICK_FILE') {
+          const b64: string = String(ev['b64'] ?? '');
+          if (b64.length > 0) {
+            handleHostPickEvent(fusionId, b64);
+          }
+        } else if (kind === 'HOST_SAVE_FILE') {
+          const b64: string = String(ev['b64'] ?? '');
+          if (b64.length > 0) {
+            handleHostSaveEvent(fusionId, b64);
           }
         } else if (kind === 'APPS_CHANGED') {
           this.refreshApps(true);
@@ -2164,6 +2294,7 @@ struct Index {
         this.globalSettings = next;
         notificationBridge.setEnabled(next.bridgeNotifications !== false);
         instanceManager.saveGlobalSettings(this.getSandboxFilesDir(), next);
+        syncSafBridgeForAllRunning(next.enableSafBridge !== false);
         this.reloadInstances(true);
         this.showToast(tr('全局设置已保存', 'Global settings saved', this.appLang));
       },
@@ -2275,7 +2406,9 @@ struct Index {
             embeddedTab: true,
             onSave: (next: GlobalSettings) => {
               this.globalSettings = next;
+              notificationBridge.setEnabled(next.bridgeNotifications !== false);
               instanceManager.saveGlobalSettings(this.getSandboxFilesDir(), next);
+              syncSafBridgeForAllRunning(next.enableSafBridge !== false);
               this.reloadInstances(true);
               this.showToast(tr('全局设置已保存', 'Global settings saved', this.appLang));
             },
@@ -2363,6 +2496,10 @@ struct Index {
             this.openEmulatorWindow(inst);
           })
       }
+      MenuItem({ content: tr('导入文件到 Android...', 'Import Files to Android...', this.appLang) })
+        .onClick(() => { this.importFilesToDevice(inst); })
+      MenuItem({ content: tr('导入相册图片/视频...', 'Import Photos / Videos...', this.appLang) })
+        .onClick(() => { this.importPhotosToDevice(inst); })
       MenuItem({ content: tr('磁盘清理', 'Clean Cache', this.appLang) })
         .enabled(!this.isInstanceRunning(inst))
         .onClick(() => { this.cleanDeviceDisk(inst); })

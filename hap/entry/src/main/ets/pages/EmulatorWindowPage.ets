@@ -37,6 +37,7 @@ import { getSlotWindow, snapWindowToStageAspect, WindowSnapResult } from '../com
 import { daemonClient, DaemonRuntimeStatus, daemonXComponentId } from '../common/DaemonClient';
 import { DeviceInstance, instanceManager } from '../model/InstanceModel';
 import { getAppLang, localizeRuntimeStatus, tr } from '../common/I18n';
+import { importMultipleFilesToDir, pickPhotosToDir } from '../common/UserDirHelper';
 
 const TAG: string = 'SvboxEmuPage';
 
@@ -681,6 +682,10 @@ struct EmulatorWindowPage {
             this.showMacroPanel = !this.showMacroPanel;
           })
       }
+      MenuItem({ content: tr('导入文件到设备...', 'Import Files to Device...', this.appLang) })
+        .onClick(() => { this.handleImportFiles(); })
+      MenuItem({ content: tr('导入相册图片/视频...', 'Import Photos / Videos...', this.appLang) })
+        .onClick(() => { this.handleImportPhotos(); })
       MenuItem({ content: tr('音量加', 'Volume Up', this.appLang) })
         .onClick(() => { native.daemonSendNavKey(this.targetId(), 'vol_up', 0); })
       MenuItem({ content: tr('音量减', 'Volume Down', this.appLang) })
@@ -733,6 +738,61 @@ struct EmulatorWindowPage {
     const ok: boolean = await pasteHostClipboardToAndroid(0, this.targetId());
     if (!ok) {
       this.showToast(tr('剪贴板为空或未读取到文本', 'Clipboard is empty or has no text', this.appLang));
+    }
+  }
+
+  private resolveTargetDataSubdir(): string {
+    const inst: DeviceInstance | undefined = instanceManager.getById(this.getFilesDir(), this.targetId());
+    return inst && inst.dataSubdir.length > 0 ? inst.dataSubdir : 'data';
+  }
+
+  private async handleImportFiles(): Promise<void> {
+    try {
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const dstDir: string = `${this.getFilesDir()}/${this.resolveTargetDataSubdir()}/data/media/0/Download/HarmonyShare`;
+      const imported: string[] = await importMultipleFilesToDir(ctx, dstDir, 12);
+      if (imported.length === 0) return;
+      if (this.running) {
+        const tmpOut: string = `${this.sandboxTempDir.length > 0 ? this.sandboxTempDir : '/data/storage/el2/base/haps/entry/temp'}/scan_${Date.now()}.txt`;
+        let cmds: string = '';
+        for (let i: number = 0; i < imported.length; i++) {
+          const safe: string = imported[i].replace(/"/g, '');
+          cmds += `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file:///sdcard/Download/HarmonyShare/${safe}" >/dev/null 2>&1; `;
+        }
+        native.daemonRunGuestCmdAsync(this.targetId(), cmds, tmpOut).catch(() => {});
+      }
+      this.showToast(tr(
+        `已导入 ${imported.length} 个文件至 Download/HarmonyShare`,
+        `Imported ${imported.length} file(s) to Download/HarmonyShare`,
+        this.appLang
+      ));
+    } catch (e) {
+      hilog.warn(0x0000, TAG, 'handleImportFiles warn: %{public}s', String(e));
+    }
+  }
+
+  private async handleImportPhotos(): Promise<void> {
+    try {
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const dstDir: string = `${this.getFilesDir()}/${this.resolveTargetDataSubdir()}/data/media/0/Pictures/HarmonyShare`;
+      const imported: string[] = await pickPhotosToDir(ctx, dstDir, 12);
+      if (imported.length === 0) return;
+      if (this.running) {
+        const tmpOut: string = `${this.sandboxTempDir.length > 0 ? this.sandboxTempDir : '/data/storage/el2/base/haps/entry/temp'}/scan_${Date.now()}.txt`;
+        let cmds: string = '';
+        for (let i: number = 0; i < imported.length; i++) {
+          const safe: string = imported[i].replace(/"/g, '');
+          cmds += `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file:///sdcard/Pictures/HarmonyShare/${safe}" >/dev/null 2>&1; `;
+        }
+        native.daemonRunGuestCmdAsync(this.targetId(), cmds, tmpOut).catch(() => {});
+      }
+      this.showToast(tr(
+        `已导入 ${imported.length} 项媒体至 Pictures/HarmonyShare`,
+        `Imported ${imported.length} photo/video(s) to Pictures/HarmonyShare`,
+        this.appLang
+      ));
+    } catch (e) {
+      hilog.warn(0x0000, TAG, 'handleImportPhotos warn: %{public}s', String(e));
     }
   }
 

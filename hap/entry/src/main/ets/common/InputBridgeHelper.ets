@@ -5,6 +5,11 @@ import { hilog } from '@kit.PerformanceAnalysisKit';
 import native from 'libentry.so';
 import { daemonClient } from './DaemonClient';
 import { notificationBridge } from './NotificationBridge';
+import {
+  handleHostPickEvent,
+  handleHostSaveEvent,
+  handleHostShareEvent
+} from './ShareAndSafBridge';
 
 const TAG: string = 'SvboxInputBridge';
 
@@ -319,6 +324,21 @@ export function pollSharedWmEvents(
         const handler: CrossAppLaunchHandler | undefined = gCrossAppLaunchHandler ?? fallbackCrossApp;
         if (pkg.length > 0 && handler) {
           handler(pkg, comp, label, taskId);
+        }
+      } else if (evName === 'HOST_SHARE') {
+        const b64: string = String(ev['b64'] ?? '');
+        if (b64.length > 0) {
+          handleHostShareEvent(id, b64);
+        }
+      } else if (evName === 'HOST_PICK_FILE') {
+        const b64: string = String(ev['b64'] ?? '');
+        if (b64.length > 0) {
+          handleHostPickEvent(id, b64);
+        }
+      } else if (evName === 'HOST_SAVE_FILE') {
+        const b64: string = String(ev['b64'] ?? '');
+        if (b64.length > 0) {
+          handleHostSaveEvent(id, b64);
         }
       }
     }
