@@ -182,6 +182,8 @@ struct HostState {
     int wakeFd = -1;
     std::mutex readyMu;
     std::vector<int> readyFds;
+    std::mutex directChanMu;
+    std::vector<RenderChannelPtr> directChannels;
     std::thread serverThread;
 
     std::string presentSockPath;
@@ -422,7 +424,7 @@ void ServerLoop() {
                 for (;;) {
                     int cfd = accept4(st.listenFd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
                     if (cfd < 0) break;
-                    const int bufBytes = 2 * 1024 * 1024;
+                    const int bufBytes = 4 * 1024 * 1024;
                     (void)setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &bufBytes, sizeof(bufBytes));
                     (void)setsockopt(cfd, SOL_SOCKET, SO_RCVBUF, &bufBytes, sizeof(bufBytes));
                     auto cc = std::make_unique<ClientConn>();
@@ -502,41 +504,50 @@ void ServerLoop() {
                                 break;
                             }
                             st.activeChannels.fetch_add(1);
-                            auto wakeFlag = c.wakeQueued;
+                            // Zero-hop direct socket handoff: remove fd from gfx-epoll and let
+                            // RenderThread read/write this AF_UNIX socket directly (eliminates
+                            // gfx-epoll wakeup, intermediate malloc, double memcpy, and single-
+                            // thread epoll serialization across multi-threaded Vulkan/GLES apps).
                             int connFd = fd;
-                            {
-                                std::lock_guard<std::mutex> dlk(c.directTx->mu);
-                                c.directTx->fd = connFd;
-                                c.directTx->closed = false;
-                                c.directTx->hasPendingTx = !c.txQueue.empty();
+                            epoll_ctl(epfd, EPOLL_CTL_DEL, connFd, nullptr);
+                            int fl = fcntl(connFd, F_GETFL, 0);
+                            if (fl >= 0) fcntl(connFd, F_SETFL, fl & ~O_NONBLOCK);
+                            if (restLen > 0) {
+                                RenderChannel::Buffer initPkt;
+                                initPkt.resize_noinit(restLen);
+                                std::memcpy(initPkt.data(), rest, restLen);
+                                (void)c.channel->tryWrite(std::move(initPkt));
                             }
-                            auto dtx = c.directTx;
                             c.channel->setDirectWriteCallback(
-                                [dtx](const char* buf, size_t sz) -> size_t {
-                                    std::lock_guard<std::mutex> dlk(dtx->mu);
-                                    if (dtx->closed || dtx->hasPendingTx || dtx->fd < 0) {
-                                        return 0;
-                                    }
+                                [connFd](const char* buf, size_t sz) -> size_t {
                                     size_t sent = 0;
                                     while (sent < sz) {
-                                        ssize_t w = send(dtx->fd, buf + sent, sz - sent,
-                                                         MSG_NOSIGNAL | MSG_DONTWAIT);
+                                        ssize_t w = send(connFd, buf + sent, sz - sent, MSG_NOSIGNAL);
                                         if (w > 0) {
                                             sent += static_cast<size_t>(w);
                                             continue;
                                         }
                                         if (w < 0 && errno == EINTR) continue;
-                                        dtx->hasPendingTx = true;
                                         break;
                                     }
                                     return sent;
                                 });
-                            c.channel->setEventCallback([&st, wakeFlag, connFd](RenderChannel::State) {
-                                QueueReadyFd(st, wakeFlag, connFd);
+                            c.channel->setEventCallback([&st](RenderChannel::State state) {
+                                if (static_cast<int>(state) & static_cast<int>(RenderChannel::State::Stopped)) {
+                                    WakeEpoll(st);
+                                }
                             });
-                            c.channel->setWantedEvents(RenderChannel::State::CanRead);
-                            data = rest;
-                            len = restLen;
+                            c.channel->setDirectReadFd(connFd, [&st]() {
+                                st.activeChannels.fetch_sub(1);
+                            });
+                            {
+                                std::lock_guard<std::mutex> dlk(st.directChanMu);
+                                st.directChannels.push_back(std::move(c.channel));
+                            }
+                            conns.erase(fd);
+                            // Skip post-loop alive/closeConn handling; RenderChannelImpl owns connFd now.
+                            alive = true;
+                            break;
                         } else if (svc == "GLProcessPipe") {
                             c.kind = ConnKind::ProcessPipe;
                             c.puid = st.nextPuid.fetch_add(1);
@@ -623,6 +634,29 @@ void ServerLoop() {
             for (int dfd : deadFds) {
                 closeConn(dfd);
             }
+            // Reap any direct-socket RenderChannels whose RenderThread has stopped.
+            std::vector<RenderChannelPtr> stoppedDirect;
+            {
+                std::lock_guard<std::mutex> dlk(st.directChanMu);
+                auto& v = st.directChannels;
+                for (auto it = v.begin(); it != v.end();) {
+                    if (!(*it) || (static_cast<int>((*it)->state()) &
+                                   static_cast<int>(RenderChannel::State::Stopped))) {
+                        stoppedDirect.push_back(std::move(*it));
+                        it = v.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+            if (!stoppedDirect.empty()) {
+                st.reapingChannels.fetch_add(static_cast<int>(stoppedDirect.size()), std::memory_order_acq_rel);
+                std::thread([dead = std::move(stoppedDirect), &st]() mutable {
+                    size_t cnt = dead.size();
+                    dead.clear();
+                    st.reapingChannels.fetch_sub(static_cast<int>(cnt), std::memory_order_acq_rel);
+                }).detach();
+            }
         }
     }
 
@@ -630,6 +664,17 @@ void ServerLoop() {
     allFds.reserve(conns.size());
     for (auto& kv : conns) allFds.push_back(kv.first);
     for (int fd : allFds) closeConn(fd);
+    {
+        std::vector<RenderChannelPtr> remainingDirect;
+        {
+            std::lock_guard<std::mutex> dlk(st.directChanMu);
+            remainingDirect.swap(st.directChannels);
+        }
+        for (auto& ch : remainingDirect) {
+            if (ch) ch->stop();
+        }
+        remainingDirect.clear();
+    }
     close(epfd);
 }
 
@@ -826,6 +871,7 @@ int svbox_gfx_init(int32_t width, int32_t height, int mode, const char* sockPath
     gfxstream::host::FeatureSet features;
     features.GlesDynamicVersion.enabled = true;
     features.NativeTextureDecompression.enabled = true;
+    features.GlProgramBinaryLinkStatus.enabled = true;
     features.RefCountPipe.enabled = true;
     features.NoDelayCloseColorBuffer.enabled = true;
     features.HostComposition.enabled = true;
@@ -849,6 +895,7 @@ int svbox_gfx_init(int32_t width, int32_t height, int mode, const char* sockPath
         features.VulkanIgnoredHandles.enabled = true;
         features.VulkanQueueSubmitWithCommands.enabled = true;
         features.VulkanBatchedDescriptorSetUpdate.enabled = true;
+        features.VulkanShaderFloat16Int8.enabled = true;
         features.VulkanNativeSwapchain.enabled = true;
     }
 

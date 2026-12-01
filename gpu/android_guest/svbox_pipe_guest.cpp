@@ -139,7 +139,7 @@ QEMU_PIPE_HANDLE qemu_pipe_open_ns(const char* ns, const char* pipeName, int /*f
     }
 
     // Increase socket buffers for high-throughput GL/Vulkan command & texture streaming.
-    const int bufBytes = 2 * 1024 * 1024;
+    const int bufBytes = 4 * 1024 * 1024;
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bufBytes, sizeof(bufBytes));
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bufBytes, sizeof(bufBytes));
 
