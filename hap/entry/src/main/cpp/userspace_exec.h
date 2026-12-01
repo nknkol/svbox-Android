@@ -9,7 +9,7 @@ extern "C" {
  * Execute a static AArch64 ET_EXEC ELF binary completely in userspace without
  * calling execve(2). Intended for HarmonyOS sandboxed environments where HNP
  * is unavailable and file-backed execve(2) is denied (EACCES/EPERM), while
- * fork(2) and anonymous executable memory (EXEMPT_ANONYMOUS_EXECUTABLE_MEMORY)
+ * fork(2) and anonymous executable memory (ALLOW_WRITABLE_CODE_MEMORY)
  * are permitted.
  *
  * Must be called in a single-threaded forked child process.

@@ -714,14 +714,19 @@ extern "C" int UserspaceExecStaticElf(const char* elfPath,
         return -1;
     }
     MemCpy(trampMem, userspace_exec_tramp_start, trampSize);
-    long mpRc = -1;
-    for (int attempt = 0; attempt < 32; ++attempt) {
-        RawSyscall(kNrPrctl, kPrHmJit, 0, 0, 0, 0);
-        mpRc = RawSyscall(kNrMprotect, static_cast<long>(trampBase),
-                          static_cast<long>(kPageSize), PROT_READ | PROT_EXEC);
-        RawSyscall(kNrPrctl, kPrHmJit, 0, 1, 0, 0);
-        if (mpRc == 0) break;
-        RawSyscall(kNrSchedYield);
+    // Fast path: try direct mprotect first (succeeds directly with
+    // ALLOW_WRITABLE_CODE_MEMORY without touching PR_HM_JIT).
+    long mpRc = RawSyscall(kNrMprotect, static_cast<long>(trampBase),
+                           static_cast<long>(kPageSize), PROT_READ | PROT_EXEC);
+    if (mpRc != 0) {
+        for (int attempt = 0; attempt < 32; ++attempt) {
+            RawSyscall(kNrPrctl, kPrHmJit, 0, 0, 0, 0);
+            mpRc = RawSyscall(kNrMprotect, static_cast<long>(trampBase),
+                              static_cast<long>(kPageSize), PROT_READ | PROT_EXEC);
+            RawSyscall(kNrPrctl, kPrHmJit, 0, 1, 0, 0);
+            if (mpRc == 0) break;
+            RawSyscall(kNrSchedYield);
+        }
     }
     if (mpRc != 0) {
         RawSyscall(kNrMunmap, static_cast<long>(trampBase), static_cast<long>(kPageSize));
