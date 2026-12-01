@@ -5540,37 +5540,33 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 int zst = 0;
                 pid_t wr = waitpid(zygPid, &zst, WNOHANG);
                 if (wr == zygPid || (kill(zygPid, 0) != 0 && errno == ESRCH)) {
-                    std::string zLog;
-                    {
-                        std::ifstream zf(logDir + "/zygote64.log");
-                        if (zf) {
-                            std::string content((std::istreambuf_iterator<char>(zf)),
-                                                 std::istreambuf_iterator<char>());
-                            zLog = content.size() > 600 ? content.substr(content.size() - 600) : content;
-                        }
-                    }
                     std::string lcLog;
                     {
                         std::ifstream lf(logDir + "/logcat.txt");
                         std::string ln;
                         std::vector<std::string> hits;
+                        int contextAfter = 0;
                         while (std::getline(lf, ln)) {
-                            if (ln.find("zygote") != std::string::npos ||
-                                ln.find("Zygote") != std::string::npos ||
-                                ln.find("FATAL") != std::string::npos ||
-                                ln.find("abort") != std::string::npos ||
-                                ln.find("Check failed") != std::string::npos ||
-                                ln.find("CANNOT LINK") != std::string::npos) {
+                            bool match = (ln.find("FATAL EXCEPTION") != std::string::npos ||
+                                          ln.find("ZygoteFailure") != std::string::npos ||
+                                          ln.find("CANNOT LINK") != std::string::npos ||
+                                          ln.find("System zygote died") != std::string::npos ||
+                                          ln.find("Check failed") != std::string::npos);
+                            if (match) {
+                                contextAfter = 6;
+                            }
+                            if (match || contextAfter > 0) {
                                 hits.push_back(ln);
-                                if (hits.size() > 10) hits.erase(hits.begin());
+                                if (hits.size() > 14) hits.erase(hits.begin());
+                                if (!match && contextAfter > 0) contextAfter--;
                             }
                         }
                         for (const auto& h : hits) {
                             lcLog += h + " | ";
                         }
                     }
-                    OH_LOG_ERROR(LOG_APP, "Zygote64 (pid=%{public}d) exited unexpectedly during boot (status=0x%{public}x, retry=%{public}d) zlog=%{public}s logcat=%{public}s",
-                                 static_cast<int>(zygPid), zst, zygRetries, zLog.c_str(), lcLog.c_str());
+                    OH_LOG_ERROR(LOG_APP, "Zygote64 (pid=%{public}d) exited unexpectedly during boot (status=0x%{public}x, retry=%{public}d) logcat=%{public}s",
+                                 static_cast<int>(zygPid), zst, zygRetries, lcLog.c_str());
                     if (zygRetries < 2 && running_.load() && zfd >= 0 && ufd >= 0) {
                         zygRetries++;
                         if (!SleepCancelableMs(400)) return true;
@@ -5580,7 +5576,6 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                             if (tok == "--") { hasDoubleDash = true; break; }
                         }
                         if (!hasDoubleDash) {
-                            // Insert "--" right before the guest binary path ("system/bin/app_process64")
                             for (const auto& tok : zygCmd) {
                                 if (tok == "system/bin/app_process64") {
                                     retryArgv.push_back("--");
@@ -5590,7 +5585,9 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                         } else {
                             retryArgv.insert(retryArgv.end(), zygCmd.begin(), zygCmd.end());
                         }
-                        pid_t nextZyg = Spawn(retryArgv, false, logDir + "/zygote64.log", { zfd, ufd });
+                        // CRITICAL: nullStdio=true ("") so Zygote's ForkCommon FD whitelist
+                        // only sees /dev/null on fds 0/1/2 (an open log file triggers ZygoteFailure).
+                        pid_t nextZyg = Spawn(retryArgv, true, "", { zfd, ufd });
                         if (nextZyg > 0) {
                             zygPid = nextZyg;
                             zygotePid_.store(nextZyg);
