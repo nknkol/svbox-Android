@@ -116,8 +116,8 @@ struct EmulatorWindowPage {
   private manualRotating: boolean = false;
   private notifiedZygoteErr: boolean = false;
   private ctrlVTracker: CtrlVKeyTracker = new CtrlVKeyTracker();
-  private svboxPath: string = '/storage/Users/currentUser/Workspace/svbox/build/svbox';
-  private androidDir: string = '/storage/Users/currentUser/Workspace/svbox-Android';
+  private svboxPath: string = '';
+  private androidDir: string = '';
 
   private showToast(msg: string): void {
     try {

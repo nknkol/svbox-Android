@@ -1,5 +1,5 @@
 import native, { HostCapabilityInfo } from 'libentry.so';
-import { autoStartupManager } from '@kit.AbilityKit';
+import { autoStartupManager, common } from '@kit.AbilityKit';
 import { LengthUnit } from '@kit.ArkUI';
 import {
   ControlSize,
@@ -19,6 +19,7 @@ import {
   isSystemFreeformWindow
 } from '../common/DeviceProfile';
 import { getAppLang, initAppLang, normalizeLangPref, tr } from '../common/I18n';
+import { ensurePublicDownloadAccess, resolveBestBackupDir } from '../common/UserDirHelper';
 import { defaultGlobalSettings, DeviceInstance, GlobalSettings } from '../model/InstanceModel';
 
 @Component
@@ -978,6 +979,56 @@ export struct GlobalSettingsSheet {
                   .transition(Motion.pillPopTransition())
               }
             }
+
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              Button(tr('授权下载目录', 'Authorize Download Folder', this.appLang), { type: ButtonType.Capsule })
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_emphasize'))
+                .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(async () => {
+                  const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+                  if (!ctx) return;
+                  const dlBase: string = await ensurePublicDownloadAccess(ctx);
+                  if (dlBase.length > 0) {
+                    const target: string = dlBase.endsWith('org.svbox.android')
+                      ? `${dlBase}/backups`
+                      : `${dlBase}/svbox-backups`;
+                    native.ensureDir(target);
+                    this.backupDir = target;
+                    this.dirStatusIsError = false;
+                    this.dirStatusHint = tr('已授权公共下载目录', 'Public Download folder authorized', this.appLang);
+                  } else {
+                    const fallback: string = resolveBestBackupDir(this.filesDir, '');
+                    this.backupDir = fallback;
+                    this.dirStatusIsError = false;
+                    this.dirStatusHint = tr('已切换至应用安全目录', 'Switched to app sandbox directory', this.appLang);
+                  }
+                })
+
+              Button(tr('使用应用沙盒目录', 'Use App Sandbox', this.appLang), { type: ButtonType.Capsule })
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_primary'))
+                .backgroundColor($r('sys.color.comp_background_tertiary'))
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  const sb: string = this.filesDir.length > 0 ? `${this.filesDir}/backups` : '/data/storage/el2/base/haps/entry/files/backups';
+                  native.ensureDir(sb);
+                  this.backupDir = sb;
+                  this.dirStatusIsError = false;
+                  this.dirStatusHint = tr('已切换至应用沙盒目录', 'Switched to app sandbox directory', this.appLang);
+                })
+            }
+            .width('100%')
           }
           .width('100%')
           .padding(this.isCompact() ? Spacing.MD : Spacing.LG)

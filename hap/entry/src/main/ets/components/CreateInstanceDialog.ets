@@ -298,7 +298,7 @@ struct ImageDownloadCard {
 @Component
 export struct CreateInstanceSheet {
   filesDir: string = '';
-  androidDir: string = '/storage/Users/currentUser/Workspace/svbox-Android';
+  androidDir: string = '';
   compactLayout: boolean = false;
   onConfirm: (opts: CreateInstanceOptions) => void = (): void => {};
   onCancel: () => void = (): void => {};

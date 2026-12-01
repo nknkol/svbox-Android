@@ -34,7 +34,7 @@ function emptyFwStatus(id: string, supports32Bit: boolean): ImageItemStatus {
 @Component
 export struct FirmwareManagerSheet {
   filesDir: string = '';
-  androidDir: string = '/storage/Users/currentUser/Workspace/svbox-Android';
+  androidDir: string = '';
   @Prop highlightItemId: string = '';
   @Prop promptDeviceName: string = '';
   onClose: () => void = (): void => {};

@@ -4,6 +4,7 @@
     { "name": "EntryAbility_desc", "value": "Android 空间" },
     { "name": "EntryAbility_label", "value": "Android 空间" },
     { "name": "perm_internet", "value": "为 Android 应用提供网络连接" },
-    { "name": "perm_user_file", "value": "用于导入和备份 Android 应用、系统镜像与共享文件" }
+    { "name": "perm_download_dir", "value": "用于与 Android 共享下载文件及保存设备备份" },
+    { "name": "perm_documents_dir", "value": "用于在文档目录导入或导出备份与应用安装包" }
   ]
 }

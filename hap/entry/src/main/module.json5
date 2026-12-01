@@ -21,13 +21,13 @@
         "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" }
       },
       {
-        "name": "ohos.permission.READ_WRITE_USER_FILE",
-        "reason": "$string:perm_user_file",
+        "name": "ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY",
+        "reason": "$string:perm_download_dir",
         "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" }
       },
       {
-        "name": "ohos.permission.ACCESS_USER_FULL_DISK",
-        "reason": "$string:perm_user_file",
+        "name": "ohos.permission.READ_WRITE_DOCUMENTS_DIRECTORY",
+        "reason": "$string:perm_documents_dir",
         "usedScene": { "abilities": ["EntryAbility"], "when": "inuse" }
       },
       {

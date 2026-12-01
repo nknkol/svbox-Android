@@ -187,8 +187,8 @@ struct Index {
   private pendingAppsForceIcons: boolean = false;
   private lastAppsRefreshMs: number = 0;
   private appsRetryTimer: number = -1;
-  private svboxPath: string = '/storage/Users/currentUser/Workspace/svbox/build/svbox';
-  private androidDir: string = '/storage/Users/currentUser/Workspace/svbox-Android';
+  private svboxPath: string = '';
+  private androidDir: string = '';
 
   private runAnimated(curve: ICurve, duration: number, fn: () => void): void {
     try {

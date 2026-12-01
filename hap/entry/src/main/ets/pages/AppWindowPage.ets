@@ -132,8 +132,8 @@ struct AppWindowPage {
   private lastSampledArgb: number = 0;
   private curAppMeta: AndroidAppItem | undefined = undefined;
   private ctrlVTracker: CtrlVKeyTracker = new CtrlVKeyTracker();
-  private svboxPath: string = '/storage/Users/currentUser/Workspace/svbox/build/svbox';
-  private androidDir: string = '/storage/Users/currentUser/Workspace/svbox-Android';
+  private svboxPath: string = '';
+  private androidDir: string = '';
 
   private lookupAppMeta(): AndroidAppItem | undefined {
     let cached: AndroidAppItem[] | undefined = AppStorage.get<AndroidAppItem[]>('androidApps');

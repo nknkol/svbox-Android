@@ -6,6 +6,7 @@ import native from 'libentry.so';
 import { applyImmersiveDecor, updateDecorButtonTheme } from '../common/WindowHelper';
 import { isPcDevice } from '../common/DeviceProfile';
 import { initAppLang } from '../common/I18n';
+import { requestPublicDirPermissions } from '../common/UserDirHelper';
 import { GlobalSettings, instanceManager } from '../model/InstanceModel';
 
 const TAG = 'SvboxAndroid';
@@ -332,6 +333,7 @@ export default class EntryAbility extends UIAbility {
         hilog.error(0x0000, TAG, 'Failed to load Index: %{public}s', JSON.stringify(err));
         return;
       }
+      requestPublicDirPermissions(this.context).catch(() => {});
       if (this.mainWindow) {
         if (!isPcDevice()) {
           this.mainWindow.setWindowLayoutFullScreen(true).catch(() => {});

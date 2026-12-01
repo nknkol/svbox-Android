@@ -3215,9 +3215,30 @@ std::string AndroidRuntime::DataSubdir() const {
     return dataSubdir_;
 }
 
+static std::string ResolveWritableShareDir(const std::string& sandboxFiles) {
+    auto tryDir = [](const std::string& p) -> bool {
+        if (p.empty()) return false;
+        MkdirP(p);
+        return access(p.c_str(), W_OK | X_OK) == 0;
+    };
+    if (access("/storage/Users/currentUser/Download", W_OK | X_OK) == 0 &&
+        tryDir("/storage/Users/currentUser/Download/svbox-share")) {
+        return "/storage/Users/currentUser/Download/svbox-share";
+    }
+    if (access("/storage/Users/currentUser/Download/org.svbox.android", W_OK | X_OK) == 0 &&
+        tryDir("/storage/Users/currentUser/Download/org.svbox.android/share")) {
+        return "/storage/Users/currentUser/Download/org.svbox.android/share";
+    }
+    const std::string fallback = sandboxFiles.empty()
+        ? "/data/storage/el2/base/haps/entry/files/share"
+        : (sandboxFiles + "/share");
+    MkdirP(fallback);
+    return fallback;
+}
+
 std::string AndroidRuntime::ShareHostDir() const {
     std::lock_guard<std::mutex> lk(mu_);
-    return shareHostDir_.empty() ? "/storage/Users/currentUser/Download/svbox-share" : shareHostDir_;
+    return shareHostDir_.empty() ? ResolveWritableShareDir("") : shareHostDir_;
 }
 
 std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
@@ -3425,9 +3446,7 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     sharedAppsLayerDir_ = (useSharedApps_.load() && SharedAppPool::HasSharedApps(sandboxFiles))
         ? SharedAppPool::LayerRoot(sandboxFiles) : "";
     adbPort_.store(ProbeFreeTcpPort(adbPort_.load()));
-    shareHostDir_ = FileExists("/storage/Users/currentUser/Download")
-        ? "/storage/Users/currentUser/Download/svbox-share"
-        : (sandboxFiles + "/share");
+    shareHostDir_ = ResolveWritableShareDir(sandboxFiles);
     svboxPath_ = resolvedSvbox;
     qemuArmPath_ = resolvedQemuArm;
     arm32BinfmtFlags_ = "H0";
@@ -7593,7 +7612,7 @@ AndroidRuntime::Arm32TranslatorInfo AndroidRuntime::GetArm32TranslatorInfo(const
 
     const std::string transDir = filesDir.empty() ? "" : (filesDir + "/translators");
     const std::string sharedDir = shareHostDir_.empty()
-        ? "/storage/Users/currentUser/Download/svbox-share"
+        ? ResolveWritableShareDir(filesDir)
         : shareHostDir_;
     static const char* kNames[] = { "tango_translator", "ubt_a32a64" };
 
@@ -7742,7 +7761,7 @@ std::string AndroidRuntime::InstallArm32TranslatorSync(const std::string& filesD
 std::string AndroidRuntime::RemoveArm32TranslatorSync(const std::string& filesDir) const {
     const std::string transDir = filesDir.empty() ? "" : (filesDir + "/translators");
     const std::string sharedDir = shareHostDir_.empty()
-        ? "/storage/Users/currentUser/Download/svbox-share"
+        ? ResolveWritableShareDir(filesDir)
         : shareHostDir_;
     static const char* kNames[] = { "tango_translator", "ubt_a32a64" };
     for (const char* name : kNames) {
