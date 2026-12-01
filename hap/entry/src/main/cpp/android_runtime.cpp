@@ -5426,14 +5426,18 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 }
                 return false;
             };
-            // Wait ~8s for system_server + PackageManager + DisplayManager to come online, then start wm_agent
-            for (int i = 0; i < 16 && running_.load(); ++i) {
+            // Brief 3s head-start for servicemanager + zygote64, then spawn SvboxWmAgent immediately.
+            // SvboxWmAgent itself waits until DisplayManager/ATM/AM/InputManager/WindowManager/systemContext
+            // are all registered before answering PING with {"ok":true}, eliminating the old fixed-8s
+            // boot race where slow cold boots left displayMgr == null permanently.
+            for (int i = 0; i < 6 && running_.load(); ++i) {
                 if (!SleepCancelableMs(500)) return;
                 if (i >= 2 && checkZygoteDead()) return;
             }
             if (!running_.load()) return;
 
-            if (running_.load()) {
+            auto runPostBootSettings = [&]() {
+                if (!running_.load()) return;
                 std::string initCmd =
                     "settings put global activity_manager_constants max_cached_processes=" +
                     std::to_string(maxCachedProcs) + "; "
@@ -5468,7 +5472,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                     setArgv.push_back(initCmd);
                     Spawn(setArgv, true);
                 }
-            }
+            };
 
             if (hasWmAgent) {
                 std::vector<std::string> wmArgv = BaseSvboxArgs();
@@ -5496,7 +5500,8 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 wmArgv.push_back("/ipc/icons");
                 Spawn(wmArgv, false, logDir + "/wm_agent.log");
 
-                for (int i = 0; i < 80 && running_.load(); ++i) {
+                // Wait up to 60s (240 * 250ms) for SvboxWmAgent + system_server core services
+                for (int i = 0; i < 240 && running_.load(); ++i) {
                     if ((i % 4) == 0 && checkZygoteDead()) return;
                     if (FileExists(wmSockCopy)) {
                         std::string resp = WmRpc("PING", 2000);
@@ -5509,22 +5514,20 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                                     wmEventThread_ = std::thread(&AndroidRuntime::WmEventLoop, this, wmSockCopy);
                                 }
                             }
-                            // Ensure WSA-style SvboxHostIme is enabled & active once IMMS is ready
-                            {
-                                std::vector<std::string> imeArgv = BaseSvboxArgs();
-                                imeArgv.push_back("--");
-                                imeArgv.push_back("system/bin/sh");
-                                imeArgv.push_back("-c");
-                                imeArgv.push_back(
-                                    "ime enable org.svbox.ime/.SvboxHostImeService >/dev/null 2>&1 || true; "
-                                    "ime set org.svbox.ime/.SvboxHostImeService >/dev/null 2>&1 || true");
-                                Spawn(imeArgv, true);
-                            }
+                            // Run post-boot settings / pm / IME activation once system_server is
+                            // confirmed online so none of them silently fail during slow cold boot.
+                            runPostBootSettings();
                             break;
                         }
                     }
                     if (!SleepCancelableMs(250)) return;
                 }
+            } else {
+                for (int i = 0; i < 10 && running_.load(); ++i) {
+                    if (!SleepCancelableMs(500)) return;
+                    if (checkZygoteDead()) return;
+                }
+                runPostBootSettings();
             }
 
             // Reap bootanimation once system_server & wm_agent are online (~54 MB PSS + EGL buffers freed).

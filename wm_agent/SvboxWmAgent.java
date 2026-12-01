@@ -91,13 +91,15 @@ public class SvboxWmAgent {
     private final String presentSockPath;
     private final String iconsDir;
 
-    private Object systemContext;
-    private Object displayMgr;
-    private Object inputMgr;
-    private Object windowMgr;
-    private Object atm;
-    private Object am;
-    private Object clipboardMgr;
+    private volatile Object systemContext;
+    private volatile Object displayMgr;
+    private volatile Object inputMgr;
+    private volatile Object windowMgr;
+    private volatile Object atm;
+    private volatile Object am;
+    private volatile Object clipboardMgr;
+    private volatile boolean taskListenerRegistered = false;
+    private final Object serviceInitLock = new Object();
 
     private final Object slotLock = new Object();
     private final Object resizeLock = new Object();
@@ -139,7 +141,9 @@ public class SvboxWmAgent {
             } catch (Throwable ignored) {}
 
             initServices();
-            registerTaskListener();
+            if (!taskListenerRegistered) {
+                registerTaskListener();
+            }
 
             Thread serverThread = new Thread(new Runnable() {
                 @Override
@@ -213,44 +217,132 @@ public class SvboxWmAgent {
         }
     }
 
+    private static boolean isProxyAlive(Object svc) {
+        if (svc == null) return false;
+        try {
+            Object binder = svc.getClass().getMethod("asBinder").invoke(svc);
+            if (binder == null) return false;
+            Object alive = binder.getClass().getMethod("isBinderAlive").invoke(binder);
+            return alive instanceof Boolean && ((Boolean) alive).booleanValue();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private boolean refreshServicesOnce() {
+        synchronized (serviceInitLock) {
+            if (systemContext == null) {
+                try {
+                    Class<?> atCls = Class.forName("android.app.ActivityThread");
+                    Object at = atCls.getMethod("currentActivityThread").invoke(null);
+                    if (at == null) {
+                        at = atCls.getMethod("systemMain").invoke(null);
+                    }
+                    if (at != null) {
+                        systemContext = atCls.getMethod("getSystemContext").invoke(at);
+                    }
+                } catch (Throwable t) {
+                    log("ActivityThread.systemMain warning: " + t);
+                }
+            }
+
+            try {
+                Class<?> smCls = Class.forName("android.os.ServiceManager");
+                Method getSvc = smCls.getMethod("getService", String.class);
+
+                if (!isProxyAlive(displayMgr)) {
+                    displayMgr = asInterface("android.hardware.display.IDisplayManager$Stub",
+                            getSvc.invoke(null, "display"));
+                }
+                if (!isProxyAlive(inputMgr)) {
+                    inputMgr = asInterface("android.hardware.input.IInputManager$Stub",
+                            getSvc.invoke(null, "input"));
+                }
+                if (!isProxyAlive(windowMgr)) {
+                    try {
+                        windowMgr = asInterface("android.view.IWindowManager$Stub",
+                                getSvc.invoke(null, "window"));
+                    } catch (Throwable t) {
+                        log("IWindowManager init warning: " + t);
+                    }
+                }
+                if (!isProxyAlive(atm)) {
+                    Object newAtm = asInterface("android.app.IActivityTaskManager$Stub",
+                            getSvc.invoke(null, "activity_task"));
+                    if (newAtm != atm) {
+                        atm = newAtm;
+                        taskListenerRegistered = false;
+                    }
+                }
+                if (!isProxyAlive(am)) {
+                    am = asInterface("android.app.IActivityManager$Stub",
+                            getSvc.invoke(null, "activity"));
+                }
+                if (!isProxyAlive(clipboardMgr)) {
+                    try {
+                        clipboardMgr = asInterface("android.content.IClipboard$Stub",
+                                getSvc.invoke(null, "clipboard"));
+                    } catch (Throwable t) {
+                        log("IClipboard init warning: " + t);
+                    }
+                }
+            } catch (Throwable t) {
+                log("ServiceManager lookup warning: " + t);
+            }
+
+            if (atm != null && !taskListenerRegistered) {
+                registerTaskListener();
+            }
+
+            return displayMgr != null && atm != null && am != null
+                    && inputMgr != null && windowMgr != null && systemContext != null;
+        }
+    }
+
+    private void ensureCoreServices() {
+        if (displayMgr != null && atm != null && am != null
+                && inputMgr != null && windowMgr != null && clipboardMgr != null
+                && systemContext != null && taskListenerRegistered
+                && isProxyAlive(displayMgr) && isProxyAlive(atm)) {
+            return;
+        }
+        refreshServicesOnce();
+    }
+
     private void initServices() throws Exception {
-        // Initialize ActivityThread system context for PackageManager / Drawable / Bitmap
-        try {
-            Class<?> atCls = Class.forName("android.app.ActivityThread");
-            Object at = atCls.getMethod("systemMain").invoke(null);
-            systemContext = atCls.getMethod("getSystemContext").invoke(at);
-        } catch (Throwable t) {
-            log("ActivityThread.systemMain warning: " + t);
-        }
-
-        Class<?> smCls = Class.forName("android.os.ServiceManager");
-        Method getSvc = smCls.getMethod("getService", String.class);
-
-        displayMgr = asInterface("android.hardware.display.IDisplayManager$Stub",
-                getSvc.invoke(null, "display"));
-        inputMgr = asInterface("android.hardware.input.IInputManager$Stub",
-                getSvc.invoke(null, "input"));
-        try {
-            windowMgr = asInterface("android.view.IWindowManager$Stub",
-                    getSvc.invoke(null, "window"));
-        } catch (Throwable t) {
-            log("IWindowManager init warning: " + t);
-        }
-        atm = asInterface("android.app.IActivityTaskManager$Stub",
-                getSvc.invoke(null, "activity_task"));
-        am = asInterface("android.app.IActivityManager$Stub",
-                getSvc.invoke(null, "activity"));
-        try {
-            clipboardMgr = asInterface("android.content.IClipboard$Stub",
-                    getSvc.invoke(null, "clipboard"));
-        } catch (Throwable t) {
-            log("IClipboard init warning: " + t);
-        }
-
         File dir = new File(iconsDir);
         if (!dir.exists()) {
             dir.mkdirs();
         }
+
+        // Wait for system_server to finish registering core Binder services before
+        // opening the control socket / answering PING, preventing boot-race NPEs
+        // when cold boot exceeds the initial startup delay.
+        final int maxAttempts = 180; // 180 * 250ms = 45s
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            if (refreshServicesOnce()) {
+                log("All core Android services ready (attempt=" + (attempt + 1) + ")");
+                return;
+            }
+            if ((attempt % 10) == 0) {
+                log("Waiting for Android services (attempt=" + (attempt + 1)
+                        + " display=" + (displayMgr != null)
+                        + " atm=" + (atm != null)
+                        + " am=" + (am != null)
+                        + " input=" + (inputMgr != null)
+                        + " window=" + (windowMgr != null)
+                        + " ctx=" + (systemContext != null) + ")");
+            }
+            try {
+                Thread.sleep(250);
+            } catch (InterruptedException ignored) {
+                break;
+            }
+        }
+        log("Proceeding after service wait timeout: display=" + (displayMgr != null)
+                + " atm=" + (atm != null) + " am=" + (am != null)
+                + " input=" + (inputMgr != null) + " window=" + (windowMgr != null)
+                + " ctx=" + (systemContext != null));
     }
 
     private static Object asInterface(String stubClassName, Object binder) throws Exception {
@@ -314,6 +406,7 @@ public class SvboxWmAgent {
             };
             Class<?> itlCls = Class.forName("android.app.ITaskStackListener");
             atm.getClass().getMethod("registerTaskStackListener", itlCls).invoke(atm, listener);
+            taskListenerRegistered = true;
             log("Registered ITaskStackListener");
         } catch (Throwable t) {
             log("registerTaskStackListener warning: " + t);
@@ -579,8 +672,16 @@ public class SvboxWmAgent {
             String[] parts = line.split("\\s+");
             String cmd = parts[0];
             if ("PING".equals(cmd)) {
+                if (displayMgr == null || atm == null || inputMgr == null) {
+                    refreshServicesOnce();
+                }
+                if (displayMgr == null || atm == null) {
+                    return "{\"ok\":false,\"error\":\"services_not_ready\"}";
+                }
                 return "{\"ok\":true,\"pong\":true}";
-            } else if ("LIST_APPS".equals(cmd)) {
+            }
+            ensureCoreServices();
+            if ("LIST_APPS".equals(cmd)) {
                 boolean forceIcons = parts.length > 1 && "1".equals(parts[1]);
                 return cmdListApps(forceIcons);
             } else if ("CREATE_DISPLAY".equals(cmd) && parts.length >= 5) {
@@ -695,6 +796,12 @@ public class SvboxWmAgent {
 
     private String cmdCreateDisplay(int slot, int w, int h, int dpi, int fps, String pkg) throws Exception {
         if (slot < 1 || slot > 8) return "{\"ok\":false,\"error\":\"invalid slot\"}";
+        if (displayMgr == null) {
+            refreshServicesOnce();
+            if (displayMgr == null) {
+                return "{\"ok\":false,\"error\":\"DisplayManager not ready\"}";
+            }
+        }
         if (w < 240) w = 240;
         if (h < 240) h = 240;
         if (dpi < 120) dpi = 240;
@@ -926,6 +1033,10 @@ public class SvboxWmAgent {
                     }
                     Object dm = systemContext.getClass().getMethod("getSystemService", String.class)
                             .invoke(systemContext, "display");
+                    if (dm == null) {
+                        resultOut[0] = "{\"ok\":false,\"error\":\"display service unavailable\"}";
+                        return;
+                    }
                     Object display = dm.getClass().getMethod("getDisplay", int.class)
                             .invoke(dm, ds.androidDisplayId);
                     if (display == null) {
@@ -935,8 +1046,16 @@ public class SvboxWmAgent {
                     Class<?> dispCls = Class.forName("android.view.Display");
                     Object dispCtx = systemContext.getClass().getMethod("createDisplayContext", dispCls)
                             .invoke(systemContext, display);
+                    if (dispCtx == null) {
+                        resultOut[0] = "{\"ok\":false,\"error\":\"createDisplayContext returned null\"}";
+                        return;
+                    }
                     Object wm = dispCtx.getClass().getMethod("getSystemService", String.class)
                             .invoke(dispCtx, "window");
+                    if (wm == null) {
+                        resultOut[0] = "{\"ok\":false,\"error\":\"window service unavailable\"}";
+                        return;
+                    }
                     ds.barWm = wm;
                     if (ds.barOwnerToken == null) {
                         ds.barOwnerToken = Class.forName("android.os.Binder").getConstructor().newInstance();
@@ -1166,6 +1285,12 @@ public class SvboxWmAgent {
                         + ",\"width\":" + w + ",\"height\":" + h + ",\"dpi\":" + dpi + ",\"unchanged\":true}";
             }
 
+            if (displayMgr == null) {
+                refreshServicesOnce();
+                if (displayMgr == null) {
+                    return "{\"ok\":false,\"error\":\"DisplayManager not ready\"}";
+                }
+            }
             long newReader = nativeCreateReader(slot, w, h, presentSockPath);
             if (newReader == 0) {
                 return "{\"ok\":false,\"error\":\"new AImageReader failed\"}";
@@ -1237,6 +1362,10 @@ public class SvboxWmAgent {
     }
 
     private boolean moveTaskCleanly(final int taskId, final int targetSlot, final int targetDisplayId, String reason) throws Exception {
+        if (atm == null) {
+            refreshServicesOnce();
+            if (atm == null) return false;
+        }
         Object info = findRootTaskInfo(taskId);
         if (info == null || getIntField(info, "numActivities", 0) <= 0) {
             log("moveTaskCleanly(" + reason + "): task=" + taskId + " vanished before move");
@@ -1335,6 +1464,10 @@ public class SvboxWmAgent {
     }
 
     private int startActivityOnDisplay(String pkg, String comp, int displayId) throws Exception {
+        if (atm == null) {
+            refreshServicesOnce();
+            if (atm == null) return -1;
+        }
         Class<?> intentCls = Class.forName("android.content.Intent");
         Object intent = intentCls.getConstructor(String.class).newInstance("android.intent.action.MAIN");
         intentCls.getMethod("addCategory", String.class).invoke(intent, "android.intent.category.LAUNCHER");
@@ -1478,6 +1611,10 @@ public class SvboxWmAgent {
     }
 
     private String cmdPopOutEmulator(int targetSlot) throws Exception {
+        if (atm == null) {
+            refreshServicesOnce();
+            if (atm == null) return "{\"ok\":false,\"error\":\"ActivityTaskManager not ready\"}";
+        }
         int targetDisplayId;
         DisplaySlot ds;
         synchronized (slotLock) {
@@ -1513,6 +1650,10 @@ public class SvboxWmAgent {
     }
 
     private String cmdPullBackToEmulator(int fromSlot) throws Exception {
+        if (atm == null) {
+            refreshServicesOnce();
+            if (atm == null) return "{\"ok\":false,\"error\":\"ActivityTaskManager not ready\"}";
+        }
         DisplaySlot ds;
         synchronized (slotLock) {
             ds = slotsByIdx.get(fromSlot);
@@ -1539,6 +1680,10 @@ public class SvboxWmAgent {
     }
 
     private String cmdFocusDisplay(int slot) throws Exception {
+        if (atm == null) {
+            refreshServicesOnce();
+            if (atm == null) return "{\"ok\":false,\"error\":\"ActivityTaskManager not ready\"}";
+        }
         int displayId = 0;
         if (slot > 0) {
             synchronized (slotLock) {
@@ -1567,6 +1712,12 @@ public class SvboxWmAgent {
     }
 
     private void injectSingleKey(int displayId, int keyCode, int metaState) throws Exception {
+        if (inputMgr == null) {
+            refreshServicesOnce();
+            if (inputMgr == null) {
+                throw new IllegalStateException("InputManager not ready");
+            }
+        }
         long now = ((Long) Class.forName("android.os.SystemClock")
                 .getMethod("uptimeMillis").invoke(null)).longValue();
         Class<?> keCls = Class.forName("android.view.KeyEvent");
@@ -1689,7 +1840,7 @@ public class SvboxWmAgent {
                 Class<?> kcmCls = Class.forName("android.view.KeyCharacterMap");
                 Object kcm = kcmCls.getMethod("load", int.class).invoke(null, -1 /* VIRTUAL_KEYBOARD */);
                 Object[] events = (Object[]) kcmCls.getMethod("getEvents", char[].class).invoke(kcm, (Object) text.toCharArray());
-                if (events != null && events.length > 0) {
+                if (events != null && events.length > 0 && inputMgr != null) {
                     Class<?> ieCls = Class.forName("android.view.InputEvent");
                     Method setDisp = ieCls.getMethod("setDisplayId", int.class);
                     Method inject = inputMgr.getClass().getMethod("injectInputEvent", ieCls, int.class);
@@ -2018,10 +2169,17 @@ public class SvboxWmAgent {
     }
 
     private void clipboardWatchLoop() {
+        int retryTick = 0;
         while (true) {
             try {
                 Thread.sleep(450);
-                if (eventFds.isEmpty() || clipboardMgr == null) continue;
+                if (clipboardMgr == null) {
+                    if ((retryTick++ % 10) == 0) {
+                        refreshServicesOnce();
+                    }
+                    continue;
+                }
+                if (eventFds.isEmpty()) continue;
                 String cur = getAndroidClipboardText();
                 if (cur == null || cur.isEmpty()) continue;
                 boolean changed = false;
@@ -2053,7 +2211,7 @@ public class SvboxWmAgent {
             }
         }
         int removed = 0;
-        if (displayId > 0) {
+        if (displayId > 0 && atm != null) {
             @SuppressWarnings("unchecked")
             List<Object> tasks = (List<Object>) atm.getClass()
                     .getMethod("getAllRootTaskInfosOnDisplay", int.class).invoke(atm, displayId);
@@ -2071,6 +2229,10 @@ public class SvboxWmAgent {
     }
 
     private String cmdGetTasks(int slot) throws Exception {
+        if (atm == null) {
+            refreshServicesOnce();
+            if (atm == null) return "{\"ok\":false,\"error\":\"ActivityTaskManager not ready\"}";
+        }
         int displayId = -1;
         if (slot == 0) {
             displayId = 0;
