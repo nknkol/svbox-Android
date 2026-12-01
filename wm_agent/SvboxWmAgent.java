@@ -1045,6 +1045,38 @@ public class SvboxWmAgent {
         } catch (Throwable ignored) {}
     }
 
+    private final java.util.concurrent.atomic.AtomicBoolean dexoptPassRunning =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean dexoptPassPending =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private void triggerDexoptPassAsync(final long delayMs) {
+        if (!dexoptPassRunning.compareAndSet(false, true)) {
+            dexoptPassPending.set(true);
+            return;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (delayMs > 0) Thread.sleep(delayMs);
+                    do {
+                        dexoptPassPending.set(false);
+                        runDexoptThirdPartyAppsPass();
+                    } while (dexoptPassPending.get());
+                } catch (Throwable ignored) {
+                } finally {
+                    dexoptPassRunning.set(false);
+                    if (dexoptPassPending.getAndSet(false)) {
+                        triggerDexoptPassAsync(2000);
+                    }
+                }
+            }
+        }, "svbox-dexopt-pass");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private void dexoptUncompiledThirdPartyAppsOnce() {
         try {
             // Wait until boot settles and User 0 is fully unlocked so dexopt never competes with boot.
@@ -1053,8 +1085,15 @@ public class SvboxWmAgent {
                 Thread.sleep(500);
             }
             if (!isSystemFullyBooted() || systemContext == null) return;
-            Thread.sleep(6000);
+            triggerDexoptPassAsync(6000);
+        } catch (Throwable t) {
+            log("dexoptUncompiledThirdPartyAppsOnce warning: " + t);
+        }
+    }
 
+    private void runDexoptThirdPartyAppsPass() {
+        try {
+            if (!isSystemFullyBooted() || systemContext == null) return;
             // Ensure artd binder reference is held before triggering compile jobs
             refreshServicesOnce();
             Object pm = systemContext.getClass().getMethod("getPackageManager").invoke(systemContext);
@@ -1076,24 +1115,30 @@ public class SvboxWmAgent {
                 File oat64 = new File(new File(pkgDir, "oat"), "arm64");
                 File oat32 = new File(new File(pkgDir, "oat"), "arm");
                 boolean hasCompiled = false;
+                boolean hasAppImage = false;
                 for (File d : new File[] { oat64, oat32 }) {
                     File[] fs = d.listFiles();
                     if (fs != null) {
                         for (File f : fs) {
-                            if ((f.getName().endsWith(".odex") || f.getName().endsWith(".vdex")) && f.length() > 4096) {
+                            String name = f.getName();
+                            if ((name.endsWith(".odex") || name.endsWith(".vdex")) && f.length() > 4096) {
                                 hasCompiled = true;
-                                break;
+                            }
+                            if (name.endsWith(".art") && f.length() > 4096) {
+                                hasAppImage = true;
                             }
                         }
                     }
-                    if (hasCompiled) break;
                 }
-                if (hasCompiled) continue;
+                File curProf = new File("/data/misc/profiles/cur/0/" + pkg + "/primary.prof");
+                boolean hasNewProfile = !hasAppImage && curProf.isFile() && curProf.length() > 0;
+                if (hasCompiled && !hasNewProfile) continue;
 
-                log("Background dexopt (verify) for uncompiled 3rd-party app: " + pkg);
+                log("Background dexopt (speed-profile) for 3rd-party app: " + pkg
+                        + " (compiled=" + hasCompiled + " profileBytes=" + (curProf.isFile() ? curProf.length() : 0) + ")");
                 Process p = null;
                 try {
-                    p = new ProcessBuilder("/system/bin/cmd", "package", "compile", "-m", "verify", pkg)
+                    p = new ProcessBuilder("/system/bin/cmd", "package", "compile", "-m", "speed-profile", pkg)
                             .redirectErrorStream(true).start();
                     java.io.InputStream is = p.getInputStream();
                     byte[] drain = new byte[1024];
@@ -1112,7 +1157,7 @@ public class SvboxWmAgent {
                 }
             }
         } catch (Throwable t) {
-            log("dexoptUncompiledThirdPartyAppsOnce warning: " + t);
+            log("runDexoptThirdPartyAppsPass warning: " + t);
         }
     }
 
@@ -2764,6 +2809,7 @@ public class SvboxWmAgent {
                     lastSig = sig;
                     log("Launcher package list changed (count=" + keys.size() + "), broadcasting APPS_CHANGED");
                     broadcastEvent("{\"event\":\"APPS_CHANGED\",\"count\":" + keys.size() + "}");
+                    triggerDexoptPassAsync(2500);
                 }
             } catch (Throwable ignored) {
             }

@@ -4153,6 +4153,18 @@ void AndroidRuntime::LogdwLoop(std::string sockPath, std::string outPath) {
                 << std::string(msg, msgLen) << "\n";
             out.flush();
         }
+        if (prio >= 6 && tagLen > 0) {
+            if ((tagLen == 4 && std::memcmp(tag, "artd", 4) == 0) ||
+                (tagLen >= 7 && std::memcmp(tag, "dex2oat", 7) == 0) ||
+                (tagLen == 10 && std::memcmp(tag, "ArtService", 10) == 0) ||
+                (tagLen == 8 && std::memcmp(tag, "art_exec", 8) == 0) ||
+                (tagLen == 7 && std::memcmp(tag, "profman", 7) == 0)) {
+                std::string tStr(tag, tagLen);
+                std::string mStr(msg, std::min<size_t>(msgLen, 360));
+                OH_LOG_WARN(LOG_APP, "[logcat %{public}c/%{public}s] %{public}s",
+                            pc, tStr.c_str(), mStr.c_str());
+            }
+        }
     }
     close(fd);
 }
@@ -4565,9 +4577,20 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "dalvik.vm.dex2oat-threads=4\n"
         "dalvik.vm.boot-dex2oat-threads=4\n"
         "dalvik.vm.background-dex2oat-threads=4\n"
+        "dalvik.vm.dex2oat-Xms=64m\n"
+        "dalvik.vm.dex2oat-Xmx=512m\n"
+        "dalvik.vm.dex2oat-resolve-startup-strings=true\n"
+        "dalvik.vm.dex2oat-minidebuginfo=false\n"
         "pm.dexopt.install=speed-profile\n"
+        "pm.dexopt.install-fast=speed-profile\n"
+        "pm.dexopt.install-bulk=speed-profile\n"
+        "pm.dexopt.install-bulk-downgraded=verify\n"
+        "pm.dexopt.install-bulk-secondary=verify\n"
+        "pm.dexopt.install-bulk-secondary-downgraded=verify\n"
         "pm.dexopt.first-boot=verify\n"
-        "pm.dexopt.bg-dexopt=verify\n";
+        "pm.dexopt.post-boot=verify\n"
+        "pm.dexopt.bg-dexopt=speed-profile\n"
+        "pm.dexopt.cmdline=speed-profile\n";
 
     std::string abiProps;
     if (has32Bit_) {
