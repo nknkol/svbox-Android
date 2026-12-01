@@ -871,7 +871,13 @@ int svbox_gfx_init(int32_t width, int32_t height, int mode, const char* sockPath
     gfxstream::host::FeatureSet features;
     features.GlesDynamicVersion.enabled = true;
     features.NativeTextureDecompression.enabled = true;
-    features.GlProgramBinaryLinkStatus.enabled = true;
+    // goldfish-opengl-r's GL2Encoder::s_glProgramBinary() forwards the binary
+    // to host without updating m_shared's ProgramData or link status. If host
+    // advertises GlProgramBinaryLinkStatus, Skia/HWUI treats cached shaders
+    // loaded via glProgramBinary() as linked (GL_TRUE), skips glLinkProgram(),
+    // and then every subsequent glGetUniformLocation() fails inside GL2Encoder
+    // with GL_INVALID_OPERATION (0x502), rendering UI elements completely blank.
+    features.GlProgramBinaryLinkStatus.enabled = false;
     features.RefCountPipe.enabled = true;
     features.NoDelayCloseColorBuffer.enabled = true;
     features.HostComposition.enabled = true;

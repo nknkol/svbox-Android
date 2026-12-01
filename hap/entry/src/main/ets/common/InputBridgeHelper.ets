@@ -19,11 +19,13 @@ export type SystemBarChangedHandler = (
   lightNavBar: boolean,
   navBarVisible: boolean
 ) => void;
+export type AppOrientationChangedHandler = (androidOrientation: number) => void;
 
 let gLastSyncedClip: string = '';
 let gLastCtrlVPasteMs: number = 0;
 let gCrossAppLaunchHandler: CrossAppLaunchHandler | undefined = undefined;
 const gSystemBarHandlers: Map<number, SystemBarChangedHandler> = new Map<number, SystemBarChangedHandler>();
+const gAppOrientationHandlers: Map<number, AppOrientationChangedHandler> = new Map<number, AppOrientationChangedHandler>();
 
 export function registerSystemBarHandler(slot: number, handler: SystemBarChangedHandler): void {
   if (slot >= 1) {
@@ -33,6 +35,23 @@ export function registerSystemBarHandler(slot: number, handler: SystemBarChanged
 
 export function unregisterSystemBarHandler(slot: number): void {
   gSystemBarHandlers.delete(slot);
+}
+
+export function registerAppOrientationHandler(slot: number, handler: AppOrientationChangedHandler): void {
+  if (slot >= 1) {
+    gAppOrientationHandlers.set(slot, handler);
+  }
+}
+
+export function unregisterAppOrientationHandler(slot: number): void {
+  gAppOrientationHandlers.delete(slot);
+}
+
+export function dispatchAppOrientationEvent(slot: number, androidOrientation: number): void {
+  const fn: AppOrientationChangedHandler | undefined = gAppOrientationHandlers.get(slot);
+  if (fn) {
+    fn(androidOrientation);
+  }
 }
 
 export function dispatchSystemBarEvent(
@@ -285,6 +304,12 @@ export function pollSharedWmEvents(
             Boolean(ev['lightNavBar']),
             ev['navBarVisible'] !== false
           );
+        }
+      } else if (evName === 'APP_ORIENTATION_CHANGED') {
+        const slot: number = Number(ev['slot'] ?? -1);
+        const ori: number = Number(ev['orientation'] ?? -1);
+        if (slot >= 1 && !isNaN(ori)) {
+          dispatchAppOrientationEvent(slot, ori);
         }
       } else if (evName === 'CROSS_APP_LAUNCH') {
         const pkg: string = String(ev['packageName'] ?? ev['pkg'] ?? '');

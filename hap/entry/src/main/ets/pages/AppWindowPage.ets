@@ -18,7 +18,9 @@ import {
   pasteFromCtrlV,
   pasteHostClipboardToAndroid,
   pollSharedWmEvents,
+  registerAppOrientationHandler,
   registerSystemBarHandler,
+  unregisterAppOrientationHandler,
   unregisterSystemBarHandler
 } from '../common/InputBridgeHelper';
 import { hostImeManager } from '../common/HostImeController';
@@ -42,6 +44,7 @@ import {
   getAbilityWindow,
   getSlotWindow,
   isColorDark,
+  mapAndroidOrientationToOhos,
   registerSlotWindow,
   snapWindowToStageAspect,
   updateDecorButtonTheme,
@@ -104,6 +107,11 @@ struct AppWindowPage {
   private hasNativeBarAttrs: boolean = false;
   private lastSentInsetTopPx: number = -1;
   private lastSentInsetBotPx: number = -1;
+  private cachedSafeTopVp: number = 0;
+  private cachedSafeBottomVp: number = 0;
+  private lastAppliedSystemBarVis: boolean = true;
+  private sysBarEnableTimer: number = -1;
+  private lastAppliedOhosOri: number = -1;
 
   private bootPollTimer: number = -1;
   private resizeDebounceTimer: number = -1;
@@ -177,7 +185,10 @@ struct AppWindowPage {
     const pref: AppWindowPref = appWindowPrefs.getPref(
       this.sandboxFilesDir, this.androidPkg, this.curAppMeta, globalHz
     );
-    this.winMode = pref.mode;
+    // On Tablet/Mobile Fusion mode, HarmonyOS window orientation itself follows the Android app's
+    // requested orientation, so always fill the host window 100% edge-to-edge ('adaptive') with
+    // zero pillarbox/letterbox black bars.
+    this.winMode = isPcDevice() ? pref.mode : 'adaptive';
     this.presetKey = pref.presetKey;
     this.curHz = pref.refreshRate;
     if (this.winMode === 'adaptive') {
@@ -247,6 +258,9 @@ struct AppWindowPage {
       ): void => {
         this.applyNativeSystemBarAttrs(lightStatusBar, statusBarVisible, lightNavBar);
       });
+      registerAppOrientationHandler(this.displaySlot, (androidOri: number): void => {
+        this.applyAppRequestedOrientation(androidOri);
+      });
       if (supportsPcKeymap()) {
         const kmDir: string = this.sandboxFilesDir.length > 0
           ? this.sandboxFilesDir : '/data/storage/el2/base/haps/entry/files';
@@ -263,6 +277,26 @@ struct AppWindowPage {
     // In true OS fullscreen on PC, system decor buttons auto-hide so canvas can fill 100%
     if (this.winStatusType === window.WindowStatusType.FULL_SCREEN) return false;
     return true;
+  }
+
+  private applyAppRequestedOrientation(androidOri: number): void {
+    if (isPcDevice()) return;
+    // In Tablet Split-Screen or Floating Window, let HarmonyOS own window geometry freely
+    if (this.winStatusType === window.WindowStatusType.FLOATING ||
+        this.winStatusType === window.WindowStatusType.SPLIT_SCREEN) {
+      return;
+    }
+    const targetOri: window.Orientation = mapAndroidOrientationToOhos(androidOri);
+    if (targetOri === this.lastAppliedOhosOri) return;
+    const win: window.Window | undefined = getSlotWindow(this.displaySlot) ?? getAbilityWindow(this.winToken);
+    if (!win) return;
+    this.lastAppliedOhosOri = targetOri;
+    try {
+      hilog.info(0x0000, TAG, 'Sync tablet orientation slot=%{public}d androidOri=%{public}d -> ohosOri=%{public}d',
+        this.displaySlot, androidOri, targetOri);
+      win.setPreferredOrientation(targetOri).catch(() => {});
+    } catch (_e) {
+    }
   }
 
   private applyNativeSystemBarAttrs(lightStatusBar: boolean, statusBarVisible: boolean, lightNavBar: boolean): void {
@@ -291,8 +325,27 @@ struct AppWindowPage {
           statusBarContentColor: lightStatusBar ? '#000000' : '#FFFFFF',
           navigationBarContentColor: lightNavBar ? '#000000' : '#FFFFFF',
         }).catch(() => {});
-        win.setWindowSystemBarEnable(statusBarVisible ? ['status', 'navigation'] : []).catch(() => {});
       } catch (_e) {
+      }
+      // Debounce system bar show/hide and skip redundant toggles so transient splash/activity
+      // transitions never flicker HarmonyOS's status bar or 3-dot window handle.
+      if (statusBarVisible !== this.lastAppliedSystemBarVis) {
+        if (this.sysBarEnableTimer !== -1) {
+          clearTimeout(this.sysBarEnableTimer);
+          this.sysBarEnableTimer = -1;
+        }
+        const wantVis: boolean = statusBarVisible;
+        this.sysBarEnableTimer = setTimeout(() => {
+          this.sysBarEnableTimer = -1;
+          if (wantVis === this.lastAppliedSystemBarVis) return;
+          const w: window.Window | undefined = getSlotWindow(this.displaySlot) ?? getAbilityWindow(this.winToken);
+          if (!w) return;
+          this.lastAppliedSystemBarVis = wantVis;
+          try {
+            w.setWindowSystemBarEnable(wantVis ? ['status', 'navigation'] : []).catch(() => {});
+          } catch (_e) {
+          }
+        }, 180);
       }
     }
   }
@@ -301,6 +354,8 @@ struct AppWindowPage {
     let rawTopPx: number = 0;
     let rawBotPx: number = 0;
     let physH: number = this.winPxH > 200 ? this.winPxH : 1280;
+    if (this.safeTopVp > 0) this.cachedSafeTopVp = this.safeTopVp;
+    if (this.safeBottomVp > 0) this.cachedSafeBottomVp = this.safeBottomVp;
     try {
       const uiCtx = this.getUIContext();
       const surfVpH: number = this.winMode === 'adaptive' ? this.stageVpH : this.computeFitHeight();
@@ -313,12 +368,19 @@ struct AppWindowPage {
         rawTopPx = Math.round(uiCtx.vp2px(38));
         rawBotPx = 0;
       } else {
-        rawTopPx = Math.round(uiCtx.vp2px(this.safeTopVp));
-        rawBotPx = Math.round(uiCtx.vp2px(this.safeBottomVp));
+        // Keep the last non-zero host safeTopVp alive on Tablet/Mobile even when HarmonyOS hides
+        // its own status bar via setWindowSystemBarEnable([]); otherwise SET_INSETS 0 0 destroys
+        // SvboxStatusInsets and causes Android to report statusBarVisible=true again (600ms flicker loop).
+        const effTopVp: number = this.safeTopVp > 0 ? this.safeTopVp : this.cachedSafeTopVp;
+        const effBotVp: number = this.safeBottomVp > 0 ? this.safeBottomVp : this.cachedSafeBottomVp;
+        rawTopPx = Math.round(uiCtx.vp2px(effTopVp));
+        rawBotPx = Math.round(uiCtx.vp2px(effBotVp));
       }
     } catch (_e) {
-      rawTopPx = isPcDevice() ? 72 : Math.round(this.safeTopVp * 2);
-      rawBotPx = isPcDevice() ? 0 : Math.round(this.safeBottomVp * 2);
+      const effTopVp: number = this.safeTopVp > 0 ? this.safeTopVp : this.cachedSafeTopVp;
+      const effBotVp: number = this.safeBottomVp > 0 ? this.safeBottomVp : this.cachedSafeBottomVp;
+      rawTopPx = isPcDevice() ? 72 : Math.round(effTopVp * 2);
+      rawBotPx = isPcDevice() ? 0 : Math.round(effBotVp * 2);
     }
     const scaleY: number = (this.dispH > 0 && physH > 0) ? (this.dispH / physH) : 1.0;
     const topPx: number = Math.max(0, Math.round(rawTopPx * scaleY));
@@ -399,10 +461,15 @@ struct AppWindowPage {
       clearTimeout(this.compatSnapTimer);
       this.compatSnapTimer = -1;
     }
+    if (this.sysBarEnableTimer !== -1) {
+      clearTimeout(this.sysBarEnableTimer);
+      this.sysBarEnableTimer = -1;
+    }
     try {
       this.ctrlVTracker.reset();
       if (this.displaySlot >= 1) {
         unregisterSystemBarHandler(this.displaySlot);
+        unregisterAppOrientationHandler(this.displaySlot);
         native.clearCtrlVHandler(this.displaySlot);
         native.daemonSetKeymap(this.instanceId, this.displaySlot, false, '');
       }

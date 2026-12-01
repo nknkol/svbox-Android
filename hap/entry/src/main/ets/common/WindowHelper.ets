@@ -40,6 +40,40 @@ export function getSlotWindow(slot: number): window.Window | undefined {
   return slotWindows.get(slot);
 }
 
+/**
+ * Map Android ActivityInfo.SCREEN_ORIENTATION_* constant to HarmonyOS window.Orientation
+ * so Tablet/Mobile Fusion windows match the Android app's native orientation behavior
+ * (e.g. portrait-only apps stay portrait without landscape black bars, and fullscreen
+ * landscape video players dynamically rotate to landscape).
+ */
+export function mapAndroidOrientationToOhos(androidOri: number): window.Orientation {
+  switch (androidOri) {
+    case 0: // SCREEN_ORIENTATION_LANDSCAPE
+      return window.Orientation.LANDSCAPE;
+    case 1: // SCREEN_ORIENTATION_PORTRAIT
+      return window.Orientation.PORTRAIT;
+    case 6: // SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+      return window.Orientation.AUTO_ROTATION_LANDSCAPE;
+    case 7: // SCREEN_ORIENTATION_SENSOR_PORTRAIT
+      return window.Orientation.AUTO_ROTATION_PORTRAIT;
+    case 8: // SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+      return window.Orientation.LANDSCAPE_INVERTED;
+    case 9: // SCREEN_ORIENTATION_REVERSE_PORTRAIT
+      return window.Orientation.PORTRAIT_INVERTED;
+    case 11: // SCREEN_ORIENTATION_USER_LANDSCAPE
+      return window.Orientation.AUTO_ROTATION_LANDSCAPE_RESTRICTED;
+    case 12: // SCREEN_ORIENTATION_USER_PORTRAIT
+      return window.Orientation.AUTO_ROTATION_PORTRAIT_RESTRICTED;
+    case 14: // SCREEN_ORIENTATION_LOCKED
+      return window.Orientation.LOCKED;
+    case 4: // SCREEN_ORIENTATION_SENSOR
+    case 10: // SCREEN_ORIENTATION_FULL_SENSOR
+      return window.Orientation.AUTO_ROTATION;
+    default: // UNSPECIFIED (-1), USER (2), FULL_USER (13), etc.
+      return window.Orientation.AUTO_ROTATION_UNSPECIFIED;
+  }
+}
+
 export async function arrangeOpenWindows(mode: string): Promise<number> {
   const wins: window.Window[] = [];
   slotWindows.forEach((w: window.Window) => {

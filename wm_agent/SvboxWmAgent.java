@@ -84,6 +84,7 @@ public class SvboxWmAgent {
         int insetTopPx;
         int insetBottomPx;
         int lastBarSig = -1;
+        int lastRequestedOri = Integer.MIN_VALUE;
         volatile long launchBaseFrames = 0;
     }
 
@@ -1413,20 +1414,20 @@ public class SvboxWmAgent {
         return "{\"ok\":true,\"frames\":" + frames + ",\"base\":" + baseFrames + "}";
     }
 
-    private String dumpWindowDisplaysDirect() {
+    private String dumpServiceDirect(String serviceName, Object cachedSvc, String[] args, int maxBytes) {
         Object readPfd = null;
         Object writePfd = null;
         java.io.InputStream is = null;
         try {
             Object binder = null;
-            if (windowMgr != null) {
+            if (cachedSvc != null) {
                 try {
-                    binder = windowMgr.getClass().getMethod("asBinder").invoke(windowMgr);
+                    binder = cachedSvc.getClass().getMethod("asBinder").invoke(cachedSvc);
                 } catch (Throwable ignored) {}
             }
             if (binder == null) {
                 Class<?> smCls = Class.forName("android.os.ServiceManager");
-                binder = smCls.getMethod("getService", String.class).invoke(null, "window");
+                binder = smCls.getMethod("getService", String.class).invoke(null, serviceName);
             }
             if (binder == null) return null;
 
@@ -1441,9 +1442,9 @@ public class SvboxWmAgent {
 
             // Non-blocking Binder dumpAsync: zero fork(), zero /system/bin/sh, zero dumpsys subprocess!
             binder.getClass().getMethod("dumpAsync", java.io.FileDescriptor.class, String[].class)
-                    .invoke(binder, writeFd, new String[] { "displays" });
+                    .invoke(binder, writeFd, args);
 
-            // Close our write end immediately so readFd receives EOF once WindowManagerService finishes dumping.
+            // Close our write end immediately so readFd receives EOF once the service finishes dumping.
             pfdCls.getMethod("close").invoke(writePfd);
             writePfd = null;
 
@@ -1452,9 +1453,9 @@ public class SvboxWmAgent {
             java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(16384);
             int n;
             while ((n = is.read(buf)) > 0) {
-                int take = Math.min(n, 131072 - baos.size());
+                int take = Math.min(n, maxBytes - baos.size());
                 if (take > 0) baos.write(buf, 0, take);
-                if (baos.size() >= 131072) break;
+                if (baos.size() >= maxBytes) break;
             }
             return baos.toString("UTF-8");
         } catch (Throwable t) {
@@ -1472,11 +1473,68 @@ public class SvboxWmAgent {
         }
     }
 
+    private String dumpWindowDisplaysDirect() {
+        return dumpServiceDirect("window", windowMgr, new String[] { "displays" }, 131072);
+    }
+
+    private String dumpActivityActivitiesDirect() {
+        return dumpServiceDirect("activity", am, new String[] { "activities" }, 262144);
+    }
+
+    private static int parseOrientationToken(String raw) {
+        if (raw == null) return Integer.MIN_VALUE;
+        String s = raw.trim();
+        if (s.isEmpty()) return Integer.MIN_VALUE;
+        // Strip trailing comments/spaces
+        int sp = s.indexOf(' ');
+        if (sp > 0) s = s.substring(0, sp).trim();
+        if (s.startsWith("SCREEN_ORIENTATION_")) s = s.substring("SCREEN_ORIENTATION_".length());
+        try {
+            return Integer.parseInt(s);
+        } catch (NumberFormatException ignored) {}
+        if ("UNSPECIFIED".equals(s)) return -1;
+        if ("LANDSCAPE".equals(s)) return 0;
+        if ("PORTRAIT".equals(s)) return 1;
+        if ("USER".equals(s)) return 2;
+        if ("BEHIND".equals(s)) return 3;
+        if ("SENSOR".equals(s)) return 4;
+        if ("NOSENSOR".equals(s)) return 5;
+        if ("SENSOR_LANDSCAPE".equals(s)) return 6;
+        if ("SENSOR_PORTRAIT".equals(s)) return 7;
+        if ("REVERSE_LANDSCAPE".equals(s)) return 8;
+        if ("REVERSE_PORTRAIT".equals(s)) return 9;
+        if ("FULL_SENSOR".equals(s)) return 10;
+        if ("USER_LANDSCAPE".equals(s)) return 11;
+        if ("USER_PORTRAIT".equals(s)) return 12;
+        if ("FULL_USER".equals(s)) return 13;
+        if ("LOCKED".equals(s)) return 14;
+        return Integer.MIN_VALUE;
+    }
+
+    private static int parseTopRequestedOrientation(String actDump, int displayId) {
+        if (actDump == null || actDump.isEmpty()) return Integer.MIN_VALUE;
+        String marker = "Display #" + displayId + " ";
+        int start = actDump.indexOf(marker);
+        if (start < 0) return Integer.MIN_VALUE;
+        int nextDisp = actDump.indexOf("\nDisplay #", start + marker.length());
+        String sec = nextDisp > start ? actDump.substring(start, nextDisp) : actDump.substring(start);
+        // Find top Hist #0 activity's requestedOrientation= inside this display section
+        int histIdx = sec.indexOf("* Hist  #0:");
+        if (histIdx < 0) histIdx = sec.indexOf("* Hist #0:");
+        int searchFrom = histIdx >= 0 ? histIdx : 0;
+        int oriIdx = sec.indexOf("requestedOrientation=", searchFrom);
+        if (oriIdx < 0) return Integer.MIN_VALUE;
+        int valStart = oriIdx + "requestedOrientation=".length();
+        int nl = sec.indexOf('\n', valStart);
+        String tok = nl > valStart ? sec.substring(valStart, nl) : sec.substring(valStart);
+        return parseOrientationToken(tok);
+    }
+
     private void systemBarWatchLoop() {
         log("systemBarWatchLoop started");
         while (true) {
             try {
-                Thread.sleep(600);
+                Thread.sleep(450);
                 List<DisplaySlot> active;
                 synchronized (slotLock) {
                     if (slotsByIdx.isEmpty()) continue;
@@ -1486,6 +1544,7 @@ public class SvboxWmAgent {
                 if (dump == null || dump.isEmpty()) {
                     dump = runShellQuick("dumpsys window displays");
                 }
+                String actDump = dumpActivityActivitiesDirect();
                 if (dump == null || dump.isEmpty()) continue;
 
                 for (DisplaySlot ds : active) {
@@ -1532,6 +1591,17 @@ public class SvboxWmAgent {
                                 + "}";
                         log("Emit " + ev);
                         broadcastEvent(ev);
+                    }
+
+                    int reqOri = parseTopRequestedOrientation(actDump, ds.androidDisplayId);
+                    if (reqOri != Integer.MIN_VALUE && reqOri != 3 /* BEHIND */ && reqOri != ds.lastRequestedOri) {
+                        ds.lastRequestedOri = reqOri;
+                        String oev = "{\"event\":\"APP_ORIENTATION_CHANGED\""
+                                + ",\"slot\":" + ds.slot
+                                + ",\"orientation\":" + reqOri
+                                + "}";
+                        log("Emit " + oev);
+                        broadcastEvent(oev);
                     }
                 }
             } catch (Throwable ignored) {

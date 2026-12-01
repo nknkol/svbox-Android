@@ -11,6 +11,7 @@ import {
   applyImmersiveDecor,
   applyMissionIconAndQuickBar,
   cleanupQuickBarGroup,
+  mapAndroidOrientationToOhos,
   registerAbilityWindow,
   registerSlotWindow,
   unregisterAbilityWindow,
@@ -211,9 +212,16 @@ export default class AppWindowAbility extends UIAbility {
           }
         }
       } else {
-        // Mobile / Tablet: never lock aspect ratio so system Split-Screen & Floating Window stay enabled
+        // Mobile / Tablet: never lock aspect ratio so system Split-Screen & Floating Window stay enabled,
+        // and immediately align HarmonyOS window orientation to the Android app's manifest orientation
+        // (e.g. portrait-only apps like Bilibili stay portrait with zero black bars).
         try {
           win.resetAspectRatio().catch(() => {});
+        } catch (_e) {
+        }
+        try {
+          const initOri: number = appMeta ? appMeta.orientation : -1;
+          win.setPreferredOrientation(mapAndroidOrientationToOhos(initOri)).catch(() => {});
         } catch (_e) {
         }
       }
