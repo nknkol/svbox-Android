@@ -1,8 +1,10 @@
+import { common, contextConstant, StartOptions, Want } from '@kit.AbilityKit';
+import { BusinessError } from '@kit.BasicServicesKit';
 import { FontSize, Radius, Spacing } from '../common/DesignTokens';
 import { tr } from '../common/I18n';
 import { TRAY_STALE_MS, TrayBridge, TrayDeviceItem, TrayQuickAppItem, TraySnapshot } from '../common/TrayBridge';
 
-@Entry
+@Entry({ useSharedStorage: true })
 @Component
 struct TrayPanel {
   @LocalStorageProp('trayFilesDir') trayFilesDir: string = '';
@@ -11,8 +13,16 @@ struct TrayPanel {
   @State private showApps: boolean = false;
   private pollTimer: number = -1;
   private lastReportedH: number = 0;
+  private hostFilesDir: string = '';
 
   aboutToAppear(): void {
+    try {
+      const ctx: common.UIExtensionContext = this.getUIContext().getHostContext() as common.UIExtensionContext;
+      if (ctx && ctx.filesDir && ctx.filesDir.length > 0) {
+        this.hostFilesDir = ctx.filesDir;
+      }
+    } catch (_e) {
+    }
     this.refreshState();
     this.pollTimer = setInterval((): void => {
       this.refreshState();
@@ -27,6 +37,7 @@ struct TrayPanel {
   }
 
   private resolveDir(): string {
+    if (this.hostFilesDir.length > 0) return this.hostFilesDir;
     if (this.trayFilesDir.length > 0) return this.trayFilesDir;
     return '/data/storage/el2/base/haps/entry/files';
   }
@@ -58,6 +69,23 @@ struct TrayPanel {
 
   private sendCmd(cmd: string, targetId: string = '', extra: string = ''): void {
     TrayBridge.sendCommand(this.resolveDir(), cmd, targetId, extra);
+    if (this.isStale && (cmd === 'open_main' || cmd === 'open_settings')) {
+      try {
+        const ctx: common.UIExtensionContext = this.getUIContext().getHostContext() as common.UIExtensionContext;
+        const want: Want = {
+          bundleName: 'org.svbox.android',
+          moduleName: 'entry',
+          abilityName: 'EntryAbility',
+          parameters: { 'fromTray': true },
+        };
+        const options: StartOptions = {
+          processMode: contextConstant.ProcessMode.ATTACH_TO_STATUS_BAR_ITEM,
+          startupVisibility: contextConstant.StartupVisibility.STARTUP_SHOW,
+        };
+        ctx.startAbility(want, options).catch((_e: BusinessError): void => {});
+      } catch (_e) {
+      }
+    }
   }
 
   build() {
