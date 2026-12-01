@@ -1,3 +1,5 @@
+import { common } from '@kit.AbilityKit';
+import { fileIo } from '@kit.CoreFileKit';
 import native from 'libentry.so';
 import {
   ControlSize,
@@ -8,18 +10,24 @@ import {
   Spacing
 } from '../common/DesignTokens';
 import { getAppLang, tr } from '../common/I18n';
+import {
+  exportFileViaPicker,
+  importFileViaPicker,
+  resolveBestBackupDir
+} from '../common/UserDirHelper';
 import { DeviceInstance } from '../model/InstanceModel';
 
 @Component
 export struct BackupRestoreSheet {
   instance: DeviceInstance | undefined = undefined;
   filesDir: string = '';
-  backupDir: string = '/storage/Users/currentUser/Download/svbox-backups';
+  backupDir: string = '';
   isInstanceRunning: boolean = false;
   onFinished: (msg: string) => void = (): void => {};
   onClose: () => void = (): void => {};
 
   @StorageProp('appLang') appLang: string = getAppLang();
+  @State private resolvedDir: string = '';
   @State private compressBackup: boolean = true;
   @State private busy: boolean = false;
   @State private busyText: string = '';
@@ -27,13 +35,21 @@ export struct BackupRestoreSheet {
   @State private selectedBackup: string = '';
 
   aboutToAppear(): void {
-    native.ensureDir(this.backupDir);
+    this.resolvedDir = resolveBestBackupDir(this.filesDir, this.backupDir);
+    native.ensureDir(this.resolvedDir);
     this.refreshBackups();
+  }
+
+  private getEffectiveDir(): string {
+    if (this.resolvedDir.length > 0) return this.resolvedDir;
+    this.resolvedDir = resolveBestBackupDir(this.filesDir, this.backupDir);
+    return this.resolvedDir;
   }
 
   private refreshBackups(): void {
     try {
-      this.backupFiles = native.listBackupFiles(this.backupDir);
+      const dir: string = this.getEffectiveDir();
+      this.backupFiles = native.listBackupFiles(dir);
       if (this.backupFiles.length > 0 && this.selectedBackup.length === 0) {
         this.selectedBackup = this.backupFiles[0];
       }
@@ -50,7 +66,7 @@ export struct BackupRestoreSheet {
     const stamp: string = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
     const ext: string = this.compressBackup ? 'tar.gz' : 'tar';
     const safeName: string = `svbox_inst${this.instance.index}_${stamp}.${ext}`;
-    const outPath: string = `${this.backupDir}/${safeName}`;
+    const outPath: string = `${this.getEffectiveDir()}/${safeName}`;
     try {
       const res: string = await native.backupInstanceAsync(
         this.filesDir,
@@ -72,6 +88,45 @@ export struct BackupRestoreSheet {
     }
   }
 
+  private async runExportBackup(): Promise<void> {
+    if (!this.instance || this.busy) return;
+    const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!ctx) return;
+    this.busy = true;
+    this.busyText = tr('正在打包备份用于导出...', 'Preparing backup archive for export...', this.appLang);
+    const d: Date = new Date();
+    const stamp: string = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
+    const ext: string = this.compressBackup ? 'tar.gz' : 'tar';
+    const safeName: string = `svbox_inst${this.instance.index}_${stamp}.${ext}`;
+    const stagingPath: string = `${this.filesDir}/tmp_export_${safeName}`;
+    try {
+      const res: string = await native.backupInstanceAsync(
+        this.filesDir,
+        this.instance.dataSubdir,
+        stagingPath,
+        this.compressBackup
+      );
+      if (!res.startsWith('OK:')) {
+        this.onFinished(tr(`备份失败：${res}`, `Backup failed: ${res}`, this.appLang));
+        return;
+      }
+      this.busyText = tr('请选择导出保存位置...', 'Choose export destination...', this.appLang);
+      const saved: boolean = await exportFileViaPicker(ctx, stagingPath, safeName);
+      if (saved) {
+        this.onFinished(tr(`已导出备份：${safeName}`, `Exported backup: ${safeName}`, this.appLang));
+      }
+    } catch (e) {
+      this.onFinished(tr(`导出异常：${String(e)}`, `Export error: ${String(e)}`, this.appLang));
+    } finally {
+      try {
+        fileIo.unlinkSync(stagingPath);
+      } catch (_e) {
+      }
+      this.busy = false;
+      this.busyText = '';
+    }
+  }
+
   private async runRestore(): Promise<void> {
     if (!this.instance || this.busy || this.selectedBackup.length === 0) return;
     if (this.isInstanceRunning) {
@@ -84,7 +139,7 @@ export struct BackupRestoreSheet {
       `Restoring data from ${this.selectedBackup}...`,
       this.appLang
     );
-    const inPath: string = `${this.backupDir}/${this.selectedBackup}`;
+    const inPath: string = `${this.getEffectiveDir()}/${this.selectedBackup}`;
     try {
       const res: string = await native.restoreInstanceAsync(
         this.filesDir,
@@ -105,6 +160,46 @@ export struct BackupRestoreSheet {
     }
   }
 
+  private async runImportRestore(): Promise<void> {
+    if (!this.instance || this.busy) return;
+    if (this.isInstanceRunning) {
+      this.onFinished(tr('请先关闭该设备后再执行还原', 'Please stop this device before restoring', this.appLang));
+      return;
+    }
+    const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    if (!ctx) return;
+    this.busy = true;
+    this.busyText = tr('请选择备份文件 (.tar / .tar.gz)...', 'Select a backup file (.tar / .tar.gz)...', this.appLang);
+    const tmpPath: string = `${this.filesDir}/tmp_import_backup.tar.gz`;
+    try {
+      const chosenName: string = await importFileViaPicker(ctx, tmpPath, ['.tar.gz', '.tar', '.tgz']);
+      if (chosenName.length === 0) {
+        return;
+      }
+      this.busyText = tr(`正在从 ${chosenName} 还原数据...`, `Restoring from ${chosenName}...`, this.appLang);
+      const res: string = await native.restoreInstanceAsync(
+        this.filesDir,
+        this.instance.dataSubdir,
+        tmpPath
+      );
+      if (res === 'OK') {
+        this.onFinished(tr(`已成功还原：${chosenName}`, `Restored: ${chosenName}`, this.appLang));
+        this.onClose();
+      } else {
+        this.onFinished(tr(`还原失败：${res}`, `Restore failed: ${res}`, this.appLang));
+      }
+    } catch (e) {
+      this.onFinished(tr(`导入还原异常：${String(e)}`, `Import restore error: ${String(e)}`, this.appLang));
+    } finally {
+      try {
+        fileIo.unlinkSync(tmpPath);
+      } catch (_e) {
+      }
+      this.busy = false;
+      this.busyText = '';
+    }
+  }
+
   build() {
     Scroll() {
       Column({ space: Spacing.MD }) {
@@ -116,7 +211,7 @@ export struct BackupRestoreSheet {
                 .fontSize(FontSize.TITLE_SM)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_primary'))
-              Text(tr(`备份路径：${this.backupDir}`, `Backup folder: ${this.backupDir}`, this.appLang))
+              Text(tr(`备份路径：${this.resolvedDir}`, `Backup folder: ${this.resolvedDir}`, this.appLang))
                 .fontSize(FontSize.MICRO)
                 .fontColor($r('sys.color.font_tertiary'))
                 .maxLines(1)
@@ -125,19 +220,34 @@ export struct BackupRestoreSheet {
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
 
-            Button(tr('立即备份', 'Backup Now', this.appLang), { type: ButtonType.Capsule })
-              .height(ControlSize.BTN_MD)
-              .padding({ left: Spacing.LG, right: Spacing.LG })
-              .fontSize(FontSize.BODY_MD)
-              .fontWeight(FontWeight.Medium)
-              .fontColor($r('sys.color.font_on_primary'))
-              .backgroundColor($r('sys.color.brand'))
-              .enabled(!this.busy)
-              .hoverEffect(HoverEffect.Highlight)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-              .onClick(() => {
-                this.runBackup();
-              })
+            Row({ space: Spacing.SM }) {
+              Button(tr('导出到文件...', 'Export...', this.appLang), { type: ButtonType.Capsule })
+                .height(ControlSize.BTN_MD)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_primary'))
+                .backgroundColor($r('sys.color.comp_background_tertiary'))
+                .enabled(!this.busy)
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  this.runExportBackup();
+                })
+
+              Button(tr('立即备份', 'Backup Now', this.appLang), { type: ButtonType.Capsule })
+                .height(ControlSize.BTN_MD)
+                .padding({ left: Spacing.LG, right: Spacing.LG })
+                .fontSize(FontSize.BODY_MD)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_on_primary'))
+                .backgroundColor($r('sys.color.brand'))
+                .enabled(!this.busy)
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                .onClick(() => {
+                  this.runBackup();
+                })
+            }
           }
           .width('100%')
 
@@ -262,7 +372,19 @@ export struct BackupRestoreSheet {
             .scrollBarColor($r('sys.color.comp_divider'))
           }
 
-          Row() {
+          Row({ space: Spacing.SM }) {
+            Button(tr('从文件导入还原...', 'Import File...', this.appLang), { type: ButtonType.Capsule })
+              .height(ControlSize.BTN_MD)
+              .padding({ left: Spacing.MD, right: Spacing.MD })
+              .fontSize(FontSize.CAPTION)
+              .fontColor($r('sys.color.font_primary'))
+              .backgroundColor($r('sys.color.comp_background_tertiary'))
+              .enabled(!this.busy && !this.isInstanceRunning)
+              .hoverEffect(HoverEffect.Highlight)
+              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+              .onClick(() => {
+                this.runImportRestore();
+              })
             Blank()
             Button(tr('还原所选备份', 'Restore Selected', this.appLang), { type: ButtonType.Capsule })
               .height(ControlSize.BTN_MD)

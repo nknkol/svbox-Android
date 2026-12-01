@@ -27,6 +27,7 @@ import {
 } from '../common/DesignTokens';
 import { daemonClient, DaemonRuntimeStatus } from '../common/DaemonClient';
 import { getAppLang, tr } from '../common/I18n';
+import { resolveBestBackupDir, resolveBestShareDir } from '../common/UserDirHelper';
 import {
   TANGO_OTA_PRESETS,
   tangoOtaFetcher,
@@ -691,19 +692,21 @@ export struct DeviceSettingsSheet {
       this.diagStatus = st;
       if (st.shareDir && st.shareDir.length > 0) {
         this.shareDir = st.shareDir;
+      } else {
+        this.shareDir = resolveBestShareDir(this.filesDir);
       }
       if (this.instance && this.filesDir.length > 0) {
         this.gsfAndroidId = native.getGsfAndroidId(this.filesDir, this.instance.dataSubdir);
       }
     } catch (_e) {
+      this.shareDir = resolveBestShareDir(this.filesDir);
     }
   }
 
   private refreshGsfBackups(): void {
     try {
-      if (this.backupDir.length > 0) {
-        this.gsfBackups = native.listGsfBackupFiles(this.backupDir);
-      }
+      const dir: string = resolveBestBackupDir(this.filesDir, this.backupDir);
+      this.gsfBackups = native.listGsfBackupFiles(dir);
     } catch (_e) {
       this.gsfBackups = [];
     }
@@ -763,13 +766,14 @@ export struct DeviceSettingsSheet {
     }
     this.gsfBusy = true;
     try {
-      native.ensureDir(this.backupDir);
+      const targetDir: string = resolveBestBackupDir(this.filesDir, this.backupDir);
+      native.ensureDir(targetDir);
       const d: Date = new Date();
       const stamp: string =
         `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}_` +
         `${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
       const fileName: string = `gsf_id_${this.gsfAndroidId}_${stamp}.tar.gz`;
-      const outPath: string = `${this.backupDir}/${fileName}`;
+      const outPath: string = `${targetDir}/${fileName}`;
       const res: string = await native.exportGsfIdentityAsync(this.filesDir, this.instance.dataSubdir, outPath);
       if (res.startsWith('OK:')) {
         this.refreshGsfBackups();
@@ -864,7 +868,8 @@ export struct DeviceSettingsSheet {
 
   private async deleteGsfBackupFile(fileName: string): Promise<void> {
     if (this.gsfBusy) return;
-    const fullPath: string = `${this.backupDir}/${fileName}`;
+    const targetDir: string = resolveBestBackupDir(this.filesDir, this.backupDir);
+    const fullPath: string = `${targetDir}/${fileName}`;
     try {
       const ok: boolean = await native.deleteManagedPathAsync(fullPath);
       this.refreshGsfBackups();
@@ -2645,7 +2650,8 @@ export struct DeviceSettingsSheet {
                       .enabled(!this.gsfBusy && !this.isInstanceRunning)
                       .opacity(!this.gsfBusy && !this.isInstanceRunning ? 1.0 : 0.4)
                       .onClick(() => {
-                        this.importGsfIdentityFromPath(`${this.backupDir}/${fn}`, false);
+                        const targetDir: string = resolveBestBackupDir(this.filesDir, this.backupDir);
+                        this.importGsfIdentityFromPath(`${targetDir}/${fn}`, false);
                       })
 
                     Button(tr('删除', 'Delete', this.appLang), { type: ButtonType.Normal })

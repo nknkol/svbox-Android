@@ -4,6 +4,7 @@
     { "name": "EntryAbility_desc", "value": "Android Space" },
     { "name": "EntryAbility_label", "value": "Android Space" },
     { "name": "perm_internet", "value": "Provide network access for Android apps" },
-    { "name": "perm_user_file", "value": "Import and back up Android apps, firmware, and shared files" }
+    { "name": "perm_download_dir", "value": "Share files with Android apps and store device backups in Download" },
+    { "name": "perm_documents_dir", "value": "Import and export Android backups and packages in Documents" }
   ]
 }
