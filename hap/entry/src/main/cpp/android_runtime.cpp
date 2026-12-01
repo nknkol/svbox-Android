@@ -5571,18 +5571,21 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         }
         ForgetOwnerDbTree(dataBase_ + "/owner.db", { sockDir, propDir });
 
-        // Note: BaseSvboxArgs() already enforces --no-inline-patch-prefix /data & /data_mirror
-        // in adaptive/hybrid mode (keeping 3rd-party app .so integrity untouched) and global
-        // --no-inline-patch in pure_seccomp mode. Do NOT force global --no-inline-patch onto
-        // zygote64 in adaptive mode, or every system libc/libart/libbinder syscall in every app
-        // takes a slow kernel SIGSYS trap (e.g. making Bilibili cold start 2-3x slower).
-        std::vector<std::string> zygCmd = {
+        // Keep adaptive contract (EXPERIENCE_LOG §11.10): system daemons keep inline-patch speed
+        // while zygote64 and all forked Android apps run with --no-inline-patch (pure seccomp,
+        // zero code-segment patching of libc/libhwui/libskia/app .so) so apps like Bilibili
+        // never render blank/incomplete UI or trip integrity checks.
+        std::vector<std::string> zygCmd;
+        if (syscallModeSnap == "adaptive") {
+            zygCmd.push_back("--no-inline-patch");
+        }
+        zygCmd.insert(zygCmd.end(), {
             "-e", "ANDROID_SOCKET_zygote=" + std::to_string(zfd),
             "-e", "ANDROID_SOCKET_usap_pool_primary=" + std::to_string(ufd),
             "system/bin/app_process64",
             "-Xzygote", "/system/bin",
             "--zygote", "--start-system-server", "--socket-name=zygote"
-        };
+        });
         pid_t zygPid = runSvbox("zygote64", zygCmd, true, { zfd, ufd });
         zygotePid_.store(zygPid);
         if (has32Bit_ && z32fd >= 0 && u32fd >= 0) {
