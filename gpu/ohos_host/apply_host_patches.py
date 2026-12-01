@@ -1774,8 +1774,8 @@ def main() -> None:
     )
 
 
-    # 19. RenderChannel direct write fast-path: let RenderThread send replies directly
-    #     to the guest AF_UNIX socket without bouncing through eventfd + gfx-epoll.
+    # 19. RenderChannel direct read/write fast-path: let RenderThread read/write
+    #     the guest AF_UNIX socket directly without bouncing through eventfd + gfx-epoll.
     rc_h = os.path.join(gfx, "include/render-utils/RenderChannel.h")
     rci_h = os.path.join(gfx, "host/RenderChannelImpl.h")
     rci_cpp = os.path.join(gfx, "host/RenderChannelImpl.cpp")
@@ -1783,29 +1783,58 @@ def main() -> None:
         rc_h,
         "    using EventCallback = std::function<void(State)>;\n",
         "    using EventCallback = std::function<void(State)>;\n"
-        "    using DirectWriteCallback = std::function<size_t(const char* data, size_t size)>;\n",
-        "RenderChannel.h DirectWriteCallback typedef",
+        "    using DirectWriteCallback = std::function<size_t(const char* data, size_t size)>;\n"
+        "    using DirectCloseCallback = std::function<void()>;\n",
+        "RenderChannel.h DirectWriteCallback/DirectCloseCallback typedefs",
     )
     patch_file(
         rc_h,
         "    virtual void setEventCallback(EventCallback&& callback) = 0;\n",
         "    virtual void setEventCallback(EventCallback&& callback) = 0;\n"
-        "    virtual void setDirectWriteCallback(DirectWriteCallback&&) {}\n",
-        "RenderChannel.h setDirectWriteCallback decl",
+        "    virtual void setDirectWriteCallback(DirectWriteCallback&&) {}\n"
+        "    virtual void setDirectReadFd(int /*fd*/, DirectCloseCallback&& /*onClose*/ = nullptr) {}\n",
+        "RenderChannel.h setDirectWriteCallback/setDirectReadFd decls",
     )
     patch_file(
         rci_h,
         "    virtual void setEventCallback(EventCallback&& callback) override final;\n",
         "    virtual void setEventCallback(EventCallback&& callback) override final;\n"
-        "    virtual void setDirectWriteCallback(DirectWriteCallback&& callback) override final;\n",
-        "RenderChannelImpl.h setDirectWriteCallback decl",
+        "    virtual void setDirectWriteCallback(DirectWriteCallback&& callback) override final;\n"
+        "    virtual void setDirectReadFd(int fd, DirectCloseCallback&& onClose = nullptr) override final;\n",
+        "RenderChannelImpl.h setDirectWriteCallback/setDirectReadFd decls",
+    )
+    patch_file(
+        rci_h,
+        "    IoResult readFromGuest(Buffer* buffer, bool blocking);\n",
+        "    IoResult readFromGuest(Buffer* buffer, bool blocking);\n\n"
+        "    // Zero-copy direct socket read into caller buffer when DirectReadFd is active.\n"
+        "    // Returns true if handled via direct socket (with outRes & outRead set),\n"
+        "    // false if caller should fall back to readFromGuest().\n"
+        "    bool readRawFromGuest(void* dst, size_t maxBytes, bool blocking,\n"
+        "                          IoResult* outRes, size_t* outRead);\n",
+        "RenderChannelImpl.h readRawFromGuest decl",
     )
     patch_file(
         rci_h,
         "    EventCallback mEventCallback;\n",
         "    EventCallback mEventCallback;\n"
-        "    DirectWriteCallback mDirectWriteCallback;\n",
-        "RenderChannelImpl.h mDirectWriteCallback member",
+        "    DirectWriteCallback mDirectWriteCallback;\n"
+        "    DirectCloseCallback mDirectCloseCallback;\n"
+        "    int mDirectReadFd = -1;\n",
+        "RenderChannelImpl.h direct socket members",
+    )
+    patch_file(
+        rci_cpp,
+        "#include <assert.h>\n"
+        "#include <string.h>\n",
+        "#include <assert.h>\n"
+        "#include <errno.h>\n"
+        "#include <string.h>\n"
+        "#ifndef _WIN32\n"
+        "#include <sys/socket.h>\n"
+        "#include <unistd.h>\n"
+        "#endif\n",
+        "RenderChannelImpl.cpp socket includes",
     )
     patch_file(
         rci_cpp,
@@ -1829,13 +1858,32 @@ def main() -> None:
         "    AutoLock lock(mLock);\n"
         "    mDirectWriteCallback = std::move(callback);\n"
         "}\n\n"
+        "void RenderChannelImpl::setDirectReadFd(int fd, DirectCloseCallback&& onClose) {\n"
+        "    AutoLock lock(mLock);\n"
+        "    mDirectReadFd = fd;\n"
+        "    mDirectCloseCallback = std::move(onClose);\n"
+        "    if (fd >= 0 && !mFromGuest.canPopLocked() && !mFromGuest.isClosedLocked()) {\n"
+        "        // Wake RenderThread if it is already blocked inside mFromGuest.popLocked().\n"
+        "        Buffer wakeSentinel;\n"
+        "        (void)mFromGuest.tryPushLocked(std::move(wakeSentinel));\n"
+        "    }\n"
+        "}\n\n"
         "void RenderChannelImpl::stop() {\n"
         "    D(\"enter\");\n"
-        "    AutoLock lock(mLock);\n"
-        "    mFromGuest.closeLocked();\n"
-        "    mToGuest.closeLocked();\n"
-        "    mEventCallback = [](State state) {};\n"
-        "    mDirectWriteCallback = nullptr;\n"
+        "    int directFd = -1;\n"
+        "    {\n"
+        "        AutoLock lock(mLock);\n"
+        "        mFromGuest.closeLocked();\n"
+        "        mToGuest.closeLocked();\n"
+        "        mEventCallback = [](State state) {};\n"
+        "        mDirectWriteCallback = nullptr;\n"
+        "        directFd = mDirectReadFd;\n"
+        "    }\n"
+        "#ifndef _WIN32\n"
+        "    if (directFd >= 0) {\n"
+        "        ::shutdown(directFd, SHUT_RDWR);\n"
+        "    }\n"
+        "#endif\n"
         "}\n\n"
         "bool RenderChannelImpl::writeToGuest(Buffer&& buffer) {\n"
         "    D(\"buffer size=%d\", (int)buffer.size());\n"
@@ -1865,18 +1913,195 @@ def main() -> None:
         "    notifyStateChangeLocked();\n"
         "    return result == IoResult::Ok;\n"
         "}",
-        "RenderChannelImpl direct writeToGuest fast-path",
+        "RenderChannelImpl direct write/read setup & stop",
     )
     patch_file(
         rci_cpp,
+        "IoResult RenderChannelImpl::readFromGuest(Buffer* buffer, bool blocking) {\n"
+        "    D(\"enter\");\n"
+        "    AutoLock lock(mLock);\n"
+        "    IoResult result;\n"
+        "    if (blocking) {\n"
+        "        result = mFromGuest.popLocked(buffer);\n"
+        "    } else {\n"
+        "        result = mFromGuest.tryPopLocked(buffer);\n"
+        "    }\n"
+        "    updateStateLocked();\n"
+        "    DD(\"mFromGuest.%s() return %d, buffer size %d, state %d\",\n"
+        "       blocking ? \"popLocked\" : \"tryPopLocked\", (int)result,\n"
+        "       (int)buffer->size(), (int)mState);\n"
+        "    notifyStateChangeLocked();\n"
+        "    return result;\n"
+        "}\n\n"
+        "void RenderChannelImpl::stopFromHost() {\n"
+        "    D(\"enter\");\n\n"
+        "    AutoLock lock(mLock);\n"
+        "    mFromGuest.closeLocked();\n"
+        "    mToGuest.closeLocked();\n"
+        "    mState |= State::Stopped;\n"
         "    notifyStateChangeLocked();\n"
         "    mEventCallback = [](State state) {};\n"
         "}",
+        "bool RenderChannelImpl::readRawFromGuest(void* dst, size_t maxBytes, bool blocking,\n"
+        "                                         IoResult* outRes, size_t* outRead) {\n"
+        "#ifndef _WIN32\n"
+        "    int directFd = -1;\n"
+        "    bool stopped = false;\n"
+        "    {\n"
+        "        AutoLock lock(mLock);\n"
+        "        if (mDirectReadFd < 0 || mFromGuest.canPopLocked()) {\n"
+        "            return false;\n"
+        "        }\n"
+        "        directFd = mDirectReadFd;\n"
+        "        stopped = (mState & State::Stopped) != 0 || mFromGuest.isClosedLocked();\n"
+        "    }\n"
+        "    if (stopped) {\n"
+        "        *outRes = IoResult::Error;\n"
+        "        *outRead = 0;\n"
+        "        return true;\n"
+        "    }\n"
+        "    const int flags = blocking ? 0 : MSG_DONTWAIT;\n"
+        "    for (;;) {\n"
+        "        ssize_t n = ::recv(directFd, dst, maxBytes, flags);\n"
+        "        if (n > 0) {\n"
+        "            *outRes = IoResult::Ok;\n"
+        "            *outRead = static_cast<size_t>(n);\n"
+        "            return true;\n"
+        "        }\n"
+        "        if (n < 0 && errno == EINTR) {\n"
+        "            continue;\n"
+        "        }\n"
+        "        if (n < 0 && !blocking && (errno == EAGAIN || errno == EWOULDBLOCK)) {\n"
+        "            *outRes = IoResult::TryAgain;\n"
+        "            *outRead = 0;\n"
+        "            return true;\n"
+        "        }\n"
+        "        *outRes = IoResult::Error;\n"
+        "        *outRead = 0;\n"
+        "        return true;\n"
+        "    }\n"
+        "#else\n"
+        "    (void)dst; (void)maxBytes; (void)blocking; (void)outRes; (void)outRead;\n"
+        "    return false;\n"
+        "#endif\n"
+        "}\n\n"
+        "IoResult RenderChannelImpl::readFromGuest(Buffer* buffer, bool blocking) {\n"
+        "    D(\"enter\");\n"
+        "#ifndef _WIN32\n"
+        "    int directFd = -1;\n"
+        "    bool stopped = false;\n"
+        "    {\n"
+        "        AutoLock lock(mLock);\n"
+        "        if (mDirectReadFd >= 0) {\n"
+        "            while (mFromGuest.canPopLocked()) {\n"
+        "                IoResult qres = mFromGuest.tryPopLocked(buffer);\n"
+        "                if (qres == IoResult::Ok && !buffer->empty()) {\n"
+        "                    return IoResult::Ok;\n"
+        "                }\n"
+        "            }\n"
+        "            directFd = mDirectReadFd;\n"
+        "            stopped = (mState & State::Stopped) != 0 || mFromGuest.isClosedLocked();\n"
+        "        }\n"
+        "    }\n"
+        "    if (directFd >= 0) {\n"
+        "        if (stopped) return IoResult::Error;\n"
+        "        constexpr size_t kDirectRecvChunk = 256 * 1024;\n"
+        "        buffer->resize_noinit(kDirectRecvChunk);\n"
+        "        const int flags = blocking ? 0 : MSG_DONTWAIT;\n"
+        "        for (;;) {\n"
+        "            ssize_t n = ::recv(directFd, buffer->data(), kDirectRecvChunk, flags);\n"
+        "            if (n > 0) {\n"
+        "                buffer->resize(static_cast<size_t>(n));\n"
+        "                return IoResult::Ok;\n"
+        "            }\n"
+        "            if (n < 0 && errno == EINTR) {\n"
+        "                continue;\n"
+        "            }\n"
+        "            if (n < 0 && !blocking && (errno == EAGAIN || errno == EWOULDBLOCK)) {\n"
+        "                buffer->resize(0);\n"
+        "                return IoResult::TryAgain;\n"
+        "            }\n"
+        "            buffer->resize(0);\n"
+        "            return IoResult::Error;\n"
+        "        }\n"
+        "    }\n"
+        "#endif\n"
+        "    AutoLock lock(mLock);\n"
+        "    IoResult result;\n"
+        "    if (blocking) {\n"
+        "        result = mFromGuest.popLocked(buffer);\n"
+        "    } else {\n"
+        "        result = mFromGuest.tryPopLocked(buffer);\n"
+        "    }\n"
+        "    updateStateLocked();\n"
+        "    DD(\"mFromGuest.%s() return %d, buffer size %d, state %d\",\n"
+        "       blocking ? \"popLocked\" : \"tryPopLocked\", (int)result,\n"
+        "       (int)buffer->size(), (int)mState);\n"
         "    notifyStateChangeLocked();\n"
-        "    mEventCallback = [](State state) {};\n"
-        "    mDirectWriteCallback = nullptr;\n"
+        "    if (result == IoResult::Ok && buffer->empty() && mDirectReadFd >= 0) {\n"
+        "        lock.unlock();\n"
+        "        return readFromGuest(buffer, blocking);\n"
+        "    }\n"
+        "    return result;\n"
+        "}\n\n"
+        "void RenderChannelImpl::stopFromHost() {\n"
+        "    D(\"enter\");\n\n"
+        "    int directFd = -1;\n"
+        "    {\n"
+        "        AutoLock lock(mLock);\n"
+        "        mFromGuest.closeLocked();\n"
+        "        mToGuest.closeLocked();\n"
+        "        mState |= State::Stopped;\n"
+        "        notifyStateChangeLocked();\n"
+        "        mEventCallback = [](State state) {};\n"
+        "        mDirectWriteCallback = nullptr;\n"
+        "        directFd = mDirectReadFd;\n"
+        "    }\n"
+        "#ifndef _WIN32\n"
+        "    if (directFd >= 0) {\n"
+        "        ::shutdown(directFd, SHUT_RDWR);\n"
+        "    }\n"
+        "#endif\n"
         "}",
-        "RenderChannelImpl clear mDirectWriteCallback on stopFromHost",
+        "RenderChannelImpl direct readFromGuest/readRawFromGuest & stopFromHost",
+    )
+    patch_file(
+        os.path.join(gfx, "host/ChannelStream.cpp"),
+        "        bool blocking = (count == 0);\n"
+        "        auto result = mChannel->readFromGuest(&mReadBuffer, blocking);",
+        "        bool blocking = (count == 0);\n"
+        "        if (wanted - count >= 32768) {\n"
+        "            IoResult directRes = IoResult::Error;\n"
+        "            size_t directGot = 0;\n"
+        "            if (mChannel->readRawFromGuest(dst + count, wanted - count, blocking,\n"
+        "                                           &directRes, &directGot)) {\n"
+        "                if (directRes == IoResult::Ok && directGot > 0) {\n"
+        "                    count += directGot;\n"
+        "                    continue;\n"
+        "                }\n"
+        "                if (count > 0) {\n"
+        "                    break;\n"
+        "                }\n"
+        "                return nullptr;\n"
+        "            }\n"
+        "        }\n"
+        "        auto result = mChannel->readFromGuest(&mReadBuffer, blocking);",
+        "ChannelStream zero-copy readRawFromGuest fast-path",
+    )
+    patch_file(
+        os.path.join(gfx, "host/gl/glestranslator/GLES_V2/GLESv2Context.cpp"),
+        "    if (glSupport.ext_GL_EXT_clip_cull_distance) {\n"
+        "        ext += \"GL_EXT_clip_cull_distance \";\n"
+        "    }\n"
+        "}",
+        "    if (glSupport.ext_GL_EXT_clip_cull_distance) {\n"
+        "        ext += \"GL_EXT_clip_cull_distance \";\n"
+        "    }\n"
+        "    if (glSupport.ext_GL_KHR_texture_compression_astc_ldr) {\n"
+        "        ext += \"GL_KHR_texture_compression_astc_ldr \";\n"
+        "    }\n"
+        "}",
+        "GLESv2Context advertise GL_KHR_texture_compression_astc_ldr",
     )
 
     # 20. VkDecoder.cpp: make OP_vkBindBufferMemory, OP_vkBindImageMemory, OP_vkResetFences,
@@ -3231,8 +3456,18 @@ def main() -> None:
         "        mRenderThread->sendExitSignal();\n"
         "        mRenderThread->wait();\n"
         "    }\n"
+        "#ifndef _WIN32\n"
+        "    if (mDirectReadFd >= 0) {\n"
+        "        ::close(mDirectReadFd);\n"
+        "        mDirectReadFd = -1;\n"
+        "    }\n"
+        "#endif\n"
+        "    if (mDirectCloseCallback) {\n"
+        "        auto cb = std::move(mDirectCloseCallback);\n"
+        "        cb();\n"
+        "    }\n"
         "}",
-        "RenderChannelImpl OHOS skip graphicsDriverLock during RenderThread join",
+        "RenderChannelImpl OHOS skip graphicsDriverLock & close DirectReadFd",
     )
 
     fb_h = os.path.join(gfx, "host/FrameBuffer.h")
