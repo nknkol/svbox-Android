@@ -82,6 +82,7 @@ const NAV_RAIL_ITEM_GAP: number = 8;
 interface ListAppsReply {
   ok?: boolean;
   apps?: AndroidAppItem[];
+  bootCompleted?: boolean;
 }
 
 interface EmbedWorkbenchSlot {
@@ -181,6 +182,10 @@ struct Index {
   private pollTimer: number = -1;
   private lastLaunchSeq: number = 0;
   private appsFetchedOnce: boolean = false;
+  private pendingAppsRefresh: boolean = false;
+  private pendingAppsForceIcons: boolean = false;
+  private lastAppsRefreshMs: number = 0;
+  private appsRetryTimer: number = -1;
   private svboxPath: string = '/storage/Users/currentUser/Workspace/svbox/build/svbox';
   private androidDir: string = '/storage/Users/currentUser/Workspace/svbox-Android';
 
@@ -631,6 +636,10 @@ struct Index {
       clearInterval(this.pollTimer);
       this.pollTimer = -1;
     }
+    if (this.appsRetryTimer !== -1) {
+      clearTimeout(this.appsRetryTimer);
+      this.appsRetryTimer = -1;
+    }
   }
 
   private pollRuntime(): void {
@@ -768,12 +777,23 @@ struct Index {
         if (fSt.wmAgentReady) {
           this.drainFusionWmEvents(fusionId);
         }
-      } else if (st.wmAgentReady && !this.appsFetchedOnce) {
-        this.appsFetchedOnce = true;
-        this.refreshApps(true);
+      } else if (st.wmAgentReady) {
+        if (!this.appsFetchedOnce) {
+          this.appsFetchedOnce = true;
+          this.refreshApps(true);
+        }
+        const evId: string = st.instanceId.length > 0 ? st.instanceId : this.resolveAppsDaemonId();
+        if (evId.length > 0 && daemonClient.isRunning(evId)) {
+          this.drainFusionWmEvents(evId);
+        }
       }
       if (this.daemonStatuses.length === 0) {
         this.appsFetchedOnce = false;
+        this.pendingAppsRefresh = false;
+        if (this.appsRetryTimer !== -1) {
+          clearTimeout(this.appsRetryTimer);
+          this.appsRetryTimer = -1;
+        }
       }
     } catch (_e) {
     }
@@ -807,30 +827,88 @@ struct Index {
     return fid && fid.length > 0 ? fid : 'inst_0';
   }
 
+  private isSameAppList(a: AndroidAppItem[], b: AndroidAppItem[]): boolean {
+    if (a.length !== b.length) return false;
+    for (let i: number = 0; i < a.length; i++) {
+      const x: AndroidAppItem = a[i];
+      const y: AndroidAppItem = b[i];
+      if (x.packageName !== y.packageName ||
+          x.component !== y.component ||
+          x.label !== y.label ||
+          x.iconFile !== y.iconFile ||
+          x.isSystem !== y.isSystem) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private scheduleAppsRetry(delayMs: number, forceIcons: boolean): void {
+    if (this.appsRetryTimer !== -1) {
+      clearTimeout(this.appsRetryTimer);
+    }
+    this.appsRetryTimer = setTimeout(() => {
+      this.appsRetryTimer = -1;
+      this.refreshApps(forceIcons);
+    }, delayMs);
+  }
+
   private async refreshApps(forceExtractIcons: boolean): Promise<void> {
     const targetId: string = this.resolveAppsDaemonId();
     const dSt: DaemonRuntimeStatus = daemonClient.getStatus(targetId, false);
-    if (!dSt.wmAgentReady || this.loadingApps) return;
+    if (!dSt.wmAgentReady) return;
+    if (this.loadingApps) {
+      this.pendingAppsRefresh = true;
+      if (forceExtractIcons) {
+        this.pendingAppsForceIcons = true;
+      }
+      return;
+    }
     this.loadingApps = true;
     try {
       const filesDir: string = this.getSandboxFilesDir();
       const targetInst: DeviceInstance | undefined =
         this.getInstanceById(targetId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
       const runtimeIcons: string = native.daemonGetIconsDir(targetId);
-      this.iconsDir = runtimeIcons.length > 0
+      const nextIconsDir: string = runtimeIcons.length > 0
         ? runtimeIcons
         : getCachedIconsDir(filesDir, targetInst ? targetInst.dataSubdir : 'userdata14');
+      if (nextIconsDir !== this.iconsDir) {
+        this.iconsDir = nextIconsDir;
+      }
       const raw: string = await native.daemonWmRpcAsync(targetId, forceExtractIcons ? 'LIST_APPS 1' : 'LIST_APPS 0');
       const rep: ListAppsReply = JSON.parse(raw) as ListAppsReply;
       if (rep.ok && rep.apps) {
-        this.appList = rep.apps;
-        AppStorage.setOrCreate<AndroidAppItem[]>('androidApps', rep.apps);
-        saveCachedAppList(filesDir, targetInst ? targetInst.dataSubdir : 'userdata14', rep.apps);
+        // Protect populated cache/grid from transient Direct-Boot partial responses
+        // (e.g. only Settings visible before User 0 finishes unlocking).
+        if (rep.apps.length <= 1 && this.appList.length > 2 && rep.bootCompleted === false) {
+          hilog.warn(0x0000, TAG, 'Ignoring transient Direct-Boot app list (len=%{public}d, cached=%{public}d); retrying',
+            rep.apps.length, this.appList.length);
+          this.scheduleAppsRetry(1500, true);
+          return;
+        }
+        this.lastAppsRefreshMs = Date.now();
+        if (!this.isSameAppList(this.appList, rep.apps)) {
+          this.appList = rep.apps;
+          AppStorage.setOrCreate<AndroidAppItem[]>('androidApps', rep.apps);
+          saveCachedAppList(filesDir, targetInst ? targetInst.dataSubdir : 'userdata14', rep.apps);
+        } else if (forceExtractIcons) {
+          saveCachedAppList(filesDir, targetInst ? targetInst.dataSubdir : 'userdata14', rep.apps);
+        }
+        if (rep.bootCompleted === false && rep.apps.length <= 2) {
+          this.scheduleAppsRetry(1500, true);
+        }
       }
     } catch (err) {
       hilog.warn(0x0000, TAG, 'refreshApps error: %{public}s', String(err));
     } finally {
       this.loadingApps = false;
+      if (this.pendingAppsRefresh) {
+        const nextForce: boolean = this.pendingAppsForceIcons;
+        this.pendingAppsRefresh = false;
+        this.pendingAppsForceIcons = false;
+        this.refreshApps(nextForce);
+      }
     }
   }
 
@@ -939,6 +1017,8 @@ struct Index {
               ev['navBarVisible'] !== false
             );
           }
+        } else if (kind === 'APPS_CHANGED') {
+          this.refreshApps(true);
         } else if (kind === 'CROSS_APP_LAUNCH') {
           const pkg: string = String(ev['packageName'] ?? ev['pkg'] ?? '');
           const comp: string = String(ev['component'] ?? ev['comp'] ?? '');
@@ -1469,7 +1549,8 @@ struct Index {
     this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_MEDIUM, () => {
       this.activeNav = nextNav;
     });
-    if (nextNav === 'apps' && this.wmAgentReady && this.appList.length === 0) {
+    if (nextNav === 'apps' && this.wmAgentReady &&
+        (this.appList.length === 0 || (Date.now() - this.lastAppsRefreshMs) > 3000)) {
       this.refreshApps(false);
     }
   }
@@ -2125,9 +2206,15 @@ struct Index {
     }
   }
 
+  private getNavBadgeCount(key: string): number {
+    if (key === 'apps') return this.appList.length;
+    if (key === 'wall') return this.wallInstanceIds.length;
+    return 0;
+  }
+
   // --- Left Navigation Rail Item ---
   @Builder
-  private navRailItem(key: string, label: string, iconRes: Resource, badgeCount: number) {
+  private navRailItem(key: string, label: string, iconRes: Resource, _badgeCount: number) {
     Column({ space: Spacing.XS }) {
       Stack({ alignContent: Alignment.TopEnd }) {
         Stack({ alignContent: Alignment.Center }) {
@@ -2142,8 +2229,8 @@ struct Index {
         .width(44)
         .height(32)
 
-        if (badgeCount > 0) {
-          Text(`${badgeCount}`)
+        if (this.getNavBadgeCount(key) > 0) {
+          Text(`${this.getNavBadgeCount(key)}`)
             .fontSize(FontSize.BADGE)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('sys.color.font_on_primary'))
@@ -2151,7 +2238,6 @@ struct Index {
             .borderRadius(Radius.SM)
             .backgroundColor($r('sys.color.brand'))
             .offset({ x: 4, y: -2 })
-            .transition(Motion.pillPopTransition())
         }
       }
 
@@ -3503,9 +3589,8 @@ struct Index {
                   this.hoveredAppPkg = isHover ? app.packageName : (this.hoveredAppPkg === app.packageName ? '' : this.hoveredAppPkg);
                 })
               }
-              .transition(Motion.cardTransition())
             },
-            (app: AndroidAppItem): string => `${app.packageName}_${this.prefEpoch}_${this.pinnedIds.length}`
+            (app: AndroidAppItem): string => `${app.packageName}_${app.label}_${app.iconFile}_${this.prefEpoch}_${this.isAppPinned(app.packageName) ? '1' : '0'}`
           )
         }
         .columnsTemplate(this.getAppsColumnsTemplate())
@@ -3540,8 +3625,8 @@ struct Index {
               ? $r('sys.color.icon_emphasize')
               : $r('sys.color.icon_secondary')
           ])
-        if (badgeCount > 0) {
-          Text(`${badgeCount}`)
+        if (this.getNavBadgeCount(key) > 0) {
+          Text(`${this.getNavBadgeCount(key)}`)
             .fontSize(9)
             .fontColor($r('sys.color.font_on_primary'))
             .padding({ left: 4, right: 4, top: 1, bottom: 1 })
