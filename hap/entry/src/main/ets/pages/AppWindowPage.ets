@@ -38,6 +38,7 @@ import {
 import { DeviceInstance, instanceManager } from '../model/InstanceModel';
 import { daemonClient, DaemonRuntimeStatus, daemonXComponentId } from '../common/DaemonClient';
 import { isPcDevice } from '../common/DeviceProfile';
+import { getAppLang, tr } from '../common/I18n';
 import {
   applyMissionIconAndQuickBar,
   argbToHex,
@@ -81,6 +82,7 @@ struct AppWindowPage {
   @LocalStorageProp('decorRightAvoidVp') decorRightAvoidVp: number = 136;
   @LocalStorageProp('iconSetupStarted') iconSetupStarted: boolean = false;
   @StorageProp('hostImeAttachedSlot') hostImeAttachedSlot: number = -1;
+  @StorageProp('appLang') appLang: string = getAppLang();
 
   @State private winMode: string = 'adaptive';
   @State private presetKey: string = '720x1280';
@@ -433,8 +435,9 @@ struct AppWindowPage {
             }
           })
           .catch((e: Error) => {
+            hilog.error(0x0000, TAG, 'startForInstance failed: %{public}s', String(e));
             this.launchError = true;
-            this.bannerText = `启动融合模式失败：${String(e)}`;
+            this.bannerText = tr('启动融合模式失败，请重试', 'Failed to start Fusion Mode, please retry', this.appLang);
           });
       }
     } else if (this.displaySlot < 1 && this.androidPkg.length > 0) {
@@ -580,9 +583,9 @@ struct AppWindowPage {
   }
 
   private modePillLabel(): string {
-    if (this.winMode === 'adaptive') return '支持·自由';
-    if (this.winMode === 'fixed_landscape') return '兼容·横屏';
-    return '兼容·竖屏';
+    if (this.winMode === 'adaptive') return tr('支持·自由', 'Auto Fit', this.appLang);
+    if (this.winMode === 'fixed_landscape') return tr('兼容·横屏', 'Compat · Land', this.appLang);
+    return tr('兼容·竖屏', 'Compat · Port', this.appLang);
   }
 
   private async switchWindowMode(nextMode: string): Promise<void> {
@@ -669,31 +672,51 @@ struct AppWindowPage {
   @Builder
   private modeMenuBuilder() {
     Menu() {
-      MenuItem({ content: this.winMode === 'adaptive' ? '✓ 支持模式（自由调整尺寸）' : '支持模式（自由调整尺寸）' })
+      MenuItem({
+        content: this.winMode === 'adaptive'
+          ? tr('✓ 支持模式（自由调整尺寸）', '✓ Adaptive (Free Resize)', this.appLang)
+          : tr('支持模式（自由调整尺寸）', 'Adaptive (Free Resize)', this.appLang)
+      })
         .onClick(() => { this.switchWindowMode('adaptive'); })
-      MenuItem({ content: this.winMode === 'fixed_portrait' ? '✓ 兼容模式 · 竖屏（等比缩放）' : '兼容模式 · 竖屏（等比缩放）' })
+      MenuItem({
+        content: this.winMode === 'fixed_portrait'
+          ? tr('✓ 兼容模式 · 竖屏（等比缩放）', '✓ Compat · Portrait (Aspect Lock)', this.appLang)
+          : tr('兼容模式 · 竖屏（等比缩放）', 'Compat · Portrait (Aspect Lock)', this.appLang)
+      })
         .onClick(() => { this.switchWindowMode('fixed_portrait'); })
-      MenuItem({ content: this.winMode === 'fixed_landscape' ? '✓ 兼容模式 · 横屏（等比缩放）' : '兼容模式 · 横屏（等比缩放）' })
+      MenuItem({
+        content: this.winMode === 'fixed_landscape'
+          ? tr('✓ 兼容模式 · 横屏（等比缩放）', '✓ Compat · Landscape (Aspect Lock)', this.appLang)
+          : tr('兼容模式 · 横屏（等比缩放）', 'Compat · Landscape (Aspect Lock)', this.appLang)
+      })
         .onClick(() => { this.switchWindowMode('fixed_landscape'); })
       MenuItem({
         content: this.hostImeAttachedSlot === this.displaySlot
-          ? '关闭鸿蒙共享输入法'
-          : '手动唤起鸿蒙共享输入法'
+          ? tr('关闭鸿蒙共享输入法', 'Disable Shared Input Method', this.appLang)
+          : tr('手动唤起鸿蒙共享输入法', 'Enable Shared Input Method', this.appLang)
       })
         .enabled(this.ready)
         .onClick(() => { this.handleToggleHostIme(); })
-      MenuItem({ content: '切换横竖屏' })
+      MenuItem({ content: tr('切换横竖屏', 'Toggle Orientation', this.appLang) })
         .onClick(() => { this.toggleOrientation(); })
-      MenuItem({ content: '粘贴剪贴板到应用' })
+      MenuItem({ content: tr('粘贴剪贴板到应用', 'Paste Clipboard to App', this.appLang) })
         .enabled(this.ready)
         .onClick(() => { this.handlePasteClipboard(); })
       if (supportsPcKeymap()) {
-        MenuItem({ content: this.showKeymapEditor ? '关闭键鼠映射编辑' : '键鼠映射布局...' })
+        MenuItem({
+          content: this.showKeymapEditor
+            ? tr('关闭键鼠映射编辑', 'Close Keymap Editor', this.appLang)
+            : tr('键鼠映射布局...', 'Keymap Layout...', this.appLang)
+        })
           .onClick(() => {
             this.showMacroPanel = false;
             this.showKeymapEditor = !this.showKeymapEditor;
           })
-        MenuItem({ content: this.showMacroPanel ? '关闭自动化宏面板' : '自动化脚本 / 宏录制...' })
+        MenuItem({
+          content: this.showMacroPanel
+            ? tr('关闭自动化宏面板', 'Close Macro Panel', this.appLang)
+            : tr('自动化脚本 / 宏录制...', 'Automation / Macro...', this.appLang)
+        })
           .onClick(() => {
             this.showKeymapEditor = false;
             this.showMacroPanel = !this.showMacroPanel;
@@ -703,8 +726,13 @@ struct AppWindowPage {
   }
 
   private async launchOrMoveIntoDisplay(): Promise<boolean> {
+    const appTitle: string = this.androidLabel.length > 0 ? this.androidLabel : this.androidPkg;
     if (this.moveTaskId > 0) {
-      this.bannerText = `正在将「${this.androidLabel}」移至独立窗口...`;
+      this.bannerText = tr(
+        `正在将「${appTitle}」移至独立窗口...`,
+        `Moving "${appTitle}" to window...`,
+        this.appLang
+      );
       const mvJson: string = await native.daemonWmRpcAsync(
         this.instanceId,
         `MOVE_TASK ${this.moveTaskId} ${this.displaySlot} ${this.androidPkg}`
@@ -716,7 +744,11 @@ struct AppWindowPage {
       hilog.warn(0x0000, TAG, 'MOVE_TASK failed (%{public}s), falling back to LAUNCH_APP for %{public}s',
         mvRep.error ?? 'unknown', this.androidPkg);
     }
-    this.bannerText = `正在打开「${this.androidLabel}」...`;
+    this.bannerText = tr(
+      `正在打开「${appTitle}」...`,
+      `Opening "${appTitle}"...`,
+      this.appLang
+    );
     const compArg: string = this.androidComp.length > 0 ? ` ${this.androidComp}` : '';
     const launchJson: string = await native.daemonWmRpcAsync(
       this.instanceId,
@@ -724,9 +756,12 @@ struct AppWindowPage {
     );
     const lRep: WmBasicReply = JSON.parse(launchJson) as WmBasicReply;
     if (!lRep.ok) {
-      const rcTxt: string = lRep.rc !== undefined ? ` (rc=${lRep.rc})` : '';
       this.launchError = true;
-      this.bannerText = `无法启动「${this.androidLabel}」：应用可能未安装或已退出${rcTxt}`;
+      this.bannerText = tr(
+        `无法启动「${appTitle}」，应用可能未安装或已退出`,
+        `Unable to launch "${appTitle}". The app may not be installed or has exited`,
+        this.appLang
+      );
       hilog.error(0x0000, TAG, 'LAUNCH_APP failed pkg=%{public}s reply=%{public}s', this.androidPkg, launchJson);
       return false;
     }
@@ -740,7 +775,8 @@ struct AppWindowPage {
     const dpi: number = this.winMode === 'adaptive'
       ? computeAdaptiveDpi(this.dispW, this.dispH)
       : computeDpiForSize(this.dispW, this.dispH);
-    this.bannerText = `正在打开「${this.androidLabel}」...`;
+    const appTitle: string = this.androidLabel.length > 0 ? this.androidLabel : this.androidPkg;
+    this.bannerText = tr(`正在打开「${appTitle}」...`, `Opening "${appTitle}"...`, this.appLang);
     try {
       const createJson: string = await native.daemonWmRpcAsync(
         this.instanceId,
@@ -750,7 +786,8 @@ struct AppWindowPage {
       if (!rep.ok) {
         this.displayCreated = false;
         this.launchError = true;
-        this.bannerText = `建屏失败: ${rep.error ?? 'unknown'}`;
+        this.bannerText = tr('窗口创建失败，请重试', 'Failed to create display, please retry', this.appLang);
+        hilog.error(0x0000, TAG, 'CREATE_DISPLAY failed: %{public}s', rep.error ?? 'unknown');
         return;
       }
 
@@ -794,7 +831,7 @@ struct AppWindowPage {
     } catch (err) {
       this.displayCreated = false;
       this.launchError = true;
-      this.bannerText = `启动异常: ${String(err)}`;
+      this.bannerText = tr('应用启动异常，请重试', 'App launch error, please retry', this.appLang);
       hilog.error(0x0000, TAG, 'createAndLaunchDisplay failed: %{public}s', String(err));
     }
   }
@@ -814,8 +851,9 @@ struct AppWindowPage {
         this.bannerText = '';
       }
     } catch (err) {
+      hilog.error(0x0000, TAG, 'retryLaunch failed: %{public}s', String(err));
       this.launchError = true;
-      this.bannerText = `启动异常: ${String(err)}`;
+      this.bannerText = tr('应用启动异常，请重试', 'App launch error, please retry', this.appLang);
     }
   }
 
@@ -1183,19 +1221,19 @@ struct AppWindowPage {
                 .height(26)
                 .color($r('sys.color.brand'))
             } else {
-              Text(this.bannerText.length > 0 ? this.bannerText : '应用启动失败')
+              Text(this.bannerText.length > 0 ? this.bannerText : tr('应用启动失败', 'Failed to launch app', this.appLang))
                 .fontSize(13)
                 .fontColor($r('sys.color.font_secondary'))
                 .textAlign(TextAlign.Center)
                 .constraintSize({ maxWidth: 280 })
               Row({ space: 10 }) {
-                Button('重试', { type: ButtonType.Capsule })
+                Button(tr('重试', 'Retry', this.appLang), { type: ButtonType.Capsule })
                   .height(32)
                   .fontSize(13)
                   .fontColor($r('sys.color.font_on_primary'))
                   .backgroundColor($r('sys.color.brand'))
                   .onClick(() => { this.retryLaunch(); })
-                Button('关闭', { type: ButtonType.Capsule })
+                Button(tr('关闭', 'Close', this.appLang), { type: ButtonType.Capsule })
                   .height(32)
                   .fontSize(13)
                   .fontColor($r('sys.color.font_primary'))

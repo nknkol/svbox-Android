@@ -1,5 +1,6 @@
 import { fileIo } from '@kit.CoreFileKit';
 import { buffer } from '@kit.ArkTS';
+import { tr } from './I18n';
 
 export interface ResolutionPresetItem {
   label: string;
@@ -9,14 +10,34 @@ export interface ResolutionPresetItem {
 }
 
 export const RESOLUTION_PRESETS: ResolutionPresetItem[] = [
-  { label: '540×960 轻量竖', key: '540x960', w: 540, h: 960 },
-  { label: '720×1280 竖', key: '720x1280', w: 720, h: 1280 },
-  { label: '1080×1920 竖', key: '1080x1920', w: 1080, h: 1920 },
-  { label: '960×540 轻量横', key: '960x540', w: 960, h: 540 },
-  { label: '1280×720 横', key: '1280x720', w: 1280, h: 720 },
-  { label: '1600×900 横', key: '1600x900', w: 1600, h: 900 },
-  { label: '1920×1080 横', key: '1920x1080', w: 1920, h: 1080 },
+  { label: tr('540×960 轻量竖屏', '540×960 Lite Portrait'), key: '540x960', w: 540, h: 960 },
+  { label: tr('720×1280 竖屏', '720×1280 Portrait'), key: '720x1280', w: 720, h: 1280 },
+  { label: tr('1080×1920 竖屏', '1080×1920 Portrait'), key: '1080x1920', w: 1080, h: 1920 },
+  { label: tr('960×540 轻量横屏', '960×540 Lite Landscape'), key: '960x540', w: 960, h: 540 },
+  { label: tr('1280×720 横屏', '1280×720 Landscape'), key: '1280x720', w: 1280, h: 720 },
+  { label: tr('1600×900 横屏', '1600×900 Landscape'), key: '1600x900', w: 1600, h: 900 },
+  { label: tr('1920×1080 横屏', '1920×1080 Landscape'), key: '1920x1080', w: 1920, h: 1080 },
 ];
+
+export function formatResolutionPresetLabel(item: ResolutionPresetItem, lang?: string): string {
+  if (item.key === '540x960') return tr('540×960 轻量竖屏', '540×960 Lite Portrait', lang);
+  if (item.key === '720x1280') return tr('720×1280 竖屏', '720×1280 Portrait', lang);
+  if (item.key === '1080x1920') return tr('1080×1920 竖屏', '1080×1920 Portrait', lang);
+  if (item.key === '960x540') return tr('960×540 轻量横屏', '960×540 Lite Landscape', lang);
+  if (item.key === '1280x720') return tr('1280×720 横屏', '1280×720 Landscape', lang);
+  if (item.key === '1600x900') return tr('1600×900 横屏', '1600×900 Landscape', lang);
+  if (item.key === '1920x1080') return tr('1920×1080 横屏', '1920×1080 Landscape', lang);
+  return `${item.w}×${item.h}`;
+}
+
+export function getResolutionPresets(lang?: string): ResolutionPresetItem[] {
+  return RESOLUTION_PRESETS.map((p: ResolutionPresetItem): ResolutionPresetItem => ({
+    label: formatResolutionPresetLabel(p, lang),
+    key: p.key,
+    w: p.w,
+    h: p.h,
+  }));
+}
 
 export const REFRESH_RATES: number[] = [30, 45, 60, 90, 120];
 

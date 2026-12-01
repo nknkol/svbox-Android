@@ -6,6 +6,7 @@ import { AndroidAppItem, AppWindowPref, appWindowPrefs, loadCachedAppList } from
 import { daemonClient } from '../common/DaemonClient';
 import { getDeviceFormFactor, isPcDevice } from '../common/DeviceProfile';
 import { hostImeManager } from '../common/HostImeController';
+import { initAppLang } from '../common/I18n';
 import { DeviceInstance, GlobalSettings, instanceManager } from '../model/InstanceModel';
 import {
   applyImmersiveDecor,
@@ -113,17 +114,36 @@ export default class AppWindowAbility extends UIAbility {
     }
   }
 
+  private syncLangFromDisk(): void {
+    try {
+      instanceManager.reloadFromDisk(this.context.filesDir);
+      const gs: GlobalSettings = instanceManager.getGlobalSettings(this.context.filesDir);
+      initAppLang(gs.language);
+    } catch (_e) {
+    }
+  }
+
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, TAG, 'AppWindowAbility onCreate');
+    this.syncLangFromDisk();
     this.parseWant(want, false);
   }
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     hilog.info(0x0000, TAG, 'AppWindowAbility onNewWant pkg=%{public}s', this.androidPkg);
+    this.syncLangFromDisk();
     this.parseWant(want, true);
   }
 
   onForeground(): void {
+    this.syncLangFromDisk();
+    try {
+      const inst: DeviceInstance | undefined = instanceManager.getFreshById(this.context.filesDir, this.instanceId);
+      if (this.mainWindow && inst) {
+        this.mainWindow.setWindowKeepScreenOn(inst.preventSleep === true).catch(() => {});
+      }
+    } catch (_e) {
+    }
     const slot: number = this.getCurrentSlot();
     if (slot >= 1 && daemonClient.isRunning(this.instanceId)) {
       try {

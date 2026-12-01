@@ -10,13 +10,15 @@ import {
   Spacing
 } from '../common/DesignTokens';
 import {
+  DeviceFormFactor,
   formatMbToGb,
-  formatPerfTierLabel,
-  getDeviceFormLabel,
+  getDeviceFormFactor,
   getHostCapability,
   getMaxConcurrentSlots,
+  isFoldableExpanded,
   isSystemFreeformWindow
 } from '../common/DeviceProfile';
+import { getAppLang, initAppLang, normalizeLangPref, tr } from '../common/I18n';
 import { defaultGlobalSettings, DeviceInstance, GlobalSettings } from '../model/InstanceModel';
 
 @Component
@@ -31,8 +33,11 @@ export struct GlobalSettingsSheet {
   onCancel: () => void = (): void => {};
   onToast: (msg: string) => void = (): void => {};
 
+  @StorageProp('appLang') appLang: string = getAppLang();
+
   @State private containerWidthVp: number = 0;
 
+  @State private draftLanguage: string = 'auto';
   @State private autoBootDefault: boolean = false;
   @State private batchStartIntervalSec: number = 3;
   @State private windowArrangeMode: string = 'grid';
@@ -44,10 +49,12 @@ export struct GlobalSettingsSheet {
   @State private bridgeNotifications: boolean = true;
   @State private wallResolutionKey: string = '960x540';
   @State private wallColumns: number = 0;
-  @State private sysAutoStartupText: string = '未检测到系统开机自启';
+  @State private sysAutoStartupState: string = 'unknown';
   @State private dirStatusHint: string = '';
+  @State private dirStatusIsError: boolean = false;
   @State private hostCap: HostCapabilityInfo | undefined = undefined;
 
+  @State private savedLanguage: string = 'auto';
   @State private savedAutoBootDefault: boolean = false;
   @State private savedBatchStartIntervalSec: number = 3;
   @State private savedWindowArrangeMode: string = 'grid';
@@ -61,6 +68,7 @@ export struct GlobalSettingsSheet {
   aboutToAppear(): void {
     const def: GlobalSettings = defaultGlobalSettings();
     const src: GlobalSettings = this.initialSettings ?? def;
+    this.draftLanguage = normalizeLangPref(src.language);
     this.autoBootDefault = src.autoBootDefault;
     this.batchStartIntervalSec = src.batchStartIntervalSec;
     this.windowArrangeMode = src.windowArrangeMode;
@@ -73,6 +81,7 @@ export struct GlobalSettingsSheet {
     this.wallResolutionKey = src.wallResolutionKey && src.wallResolutionKey.length > 0 ? src.wallResolutionKey : '960x540';
     this.wallColumns = src.wallColumns ?? 0;
 
+    this.savedLanguage = this.draftLanguage;
     this.savedAutoBootDefault = src.autoBootDefault;
     this.savedBatchStartIntervalSec = src.batchStartIntervalSec;
     this.savedWindowArrangeMode = src.windowArrangeMode;
@@ -85,13 +94,50 @@ export struct GlobalSettingsSheet {
     this.hostCap = getHostCapability(this.filesDir);
     try {
       autoStartupManager.getAutoStartupStatusForSelf().then((enabled: boolean) => {
-        this.sysAutoStartupText = enabled ? '已在系统设置开启开机自启' : '未开启（可在系统设置 → 应用启动管理中开启）';
+        this.sysAutoStartupState = enabled ? 'enabled' : 'disabled';
       }).catch(() => {
-        this.sysAutoStartupText = '可在系统设置 → 应用启动管理中配置';
+        this.sysAutoStartupState = 'manual';
       });
     } catch (_e) {
-      this.sysAutoStartupText = '可在系统设置 → 应用启动管理中配置';
+      this.sysAutoStartupState = 'manual';
     }
+  }
+
+  aboutToDisappear(): void {
+    if (this.draftLanguage !== this.savedLanguage) {
+      initAppLang(this.savedLanguage);
+    }
+  }
+
+  private getLocalizedFormLabel(): string {
+    const f: DeviceFormFactor = getDeviceFormFactor();
+    if (f === 'pc') {
+      return tr('HarmonyOS 电脑', 'HarmonyOS PC', this.appLang);
+    }
+    if (f === 'tablet') {
+      return isSystemFreeformWindow()
+        ? tr('HarmonyOS 平板 · 自由多窗', 'HarmonyOS Tablet · Freeform', this.appLang)
+        : tr('HarmonyOS 平板', 'HarmonyOS Tablet', this.appLang);
+    }
+    if (f === 'foldable') {
+      return isFoldableExpanded()
+        ? tr('HarmonyOS 折叠屏 · 展开态', 'HarmonyOS Foldable · Expanded', this.appLang)
+        : tr('HarmonyOS 折叠屏', 'HarmonyOS Foldable', this.appLang);
+    }
+    return tr('HarmonyOS 手机', 'HarmonyOS Phone', this.appLang);
+  }
+
+  private getSysAutoStartupText(): string {
+    if (this.sysAutoStartupState === 'enabled') {
+      return tr('已在系统设置开启开机自启', 'Enabled in System Settings', this.appLang);
+    }
+    if (this.sysAutoStartupState === 'disabled') {
+      return tr('未开启（可在系统设置 → 应用启动管理中开启）', 'Off (enable in System Settings → App Launch)', this.appLang);
+    }
+    if (this.sysAutoStartupState === 'manual') {
+      return tr('可在系统设置 → 应用启动管理中配置', 'Configure in System Settings → App Launch', this.appLang);
+    }
+    return tr('未检测到系统开机自启', 'System auto-launch not detected', this.appLang);
   }
 
   private isCompact(): boolean {
@@ -111,7 +157,8 @@ export struct GlobalSettingsSheet {
   }
 
   private hasUnsavedChanges(): boolean {
-    return this.autoBootDefault !== this.savedAutoBootDefault ||
+    return this.draftLanguage !== this.savedLanguage ||
+      this.autoBootDefault !== this.savedAutoBootDefault ||
       this.batchStartIntervalSec !== this.savedBatchStartIntervalSec ||
       this.windowArrangeMode !== this.savedWindowArrangeMode ||
       this.normalizedBackupDir() !== this.savedBackupDir ||
@@ -124,7 +171,8 @@ export struct GlobalSettingsSheet {
 
   private isModifiedFromDefault(): boolean {
     const def: GlobalSettings = defaultGlobalSettings();
-    return this.autoBootDefault !== def.autoBootDefault ||
+    return this.draftLanguage !== normalizeLangPref(def.language) ||
+      this.autoBootDefault !== def.autoBootDefault ||
       this.batchStartIntervalSec !== def.batchStartIntervalSec ||
       this.windowArrangeMode !== def.windowArrangeMode ||
       this.normalizedBackupDir() !== def.backupDir ||
@@ -146,9 +194,20 @@ export struct GlobalSettingsSheet {
     }
   }
 
+  private selectLanguage(val: string): void {
+    const norm: string = normalizeLangPref(val);
+    this.animateSelect(() => {
+      this.draftLanguage = norm;
+      initAppLang(norm);
+    });
+  }
+
   private resetToDefaults(): void {
     const def: GlobalSettings = defaultGlobalSettings();
+    const defLang: string = normalizeLangPref(def.language);
     this.animateSelect(() => {
+      this.draftLanguage = defLang;
+      initAppLang(defLang);
       this.autoBootDefault = def.autoBootDefault;
       this.batchStartIntervalSec = def.batchStartIntervalSec;
       this.windowArrangeMode = def.windowArrangeMode;
@@ -161,16 +220,18 @@ export struct GlobalSettingsSheet {
         this.fusionDeviceId = def.fusionDeviceId;
       }
       this.dirStatusHint = '';
+      this.dirStatusIsError = false;
     });
     if (this.hasUnsavedChanges()) {
-      this.onToast('已恢复默认配置，点击顶部「保存」生效');
+      this.onToast(tr('已恢复默认配置，点击顶部「保存」生效', 'Defaults restored. Tap Save to apply', this.appLang));
     } else {
-      this.onToast('当前已是默认配置');
+      this.onToast(tr('当前已是默认配置', 'Already using default settings', this.appLang));
     }
   }
 
   private handleSave(): void {
     const cleanDir: string = this.normalizedBackupDir();
+    const nextLang: string = normalizeLangPref(this.draftLanguage);
     const next: GlobalSettings = {
       autoBootDefault: this.autoBootDefault,
       batchStartIntervalSec: this.batchStartIntervalSec,
@@ -183,9 +244,12 @@ export struct GlobalSettingsSheet {
       bridgeNotifications: this.bridgeNotifications,
       wallResolutionKey: this.wallResolutionKey,
       wallColumns: this.wallColumns,
+      language: nextLang,
     };
+    initAppLang(nextLang);
     this.animateSelect(() => {
       this.backupDir = cleanDir;
+      this.savedLanguage = nextLang;
       this.savedAutoBootDefault = next.autoBootDefault;
       this.savedBatchStartIntervalSec = next.batchStartIntervalSec;
       this.savedWindowArrangeMode = next.windowArrangeMode;
@@ -197,6 +261,13 @@ export struct GlobalSettingsSheet {
       this.savedWallColumns = next.wallColumns;
     });
     this.onSave(next);
+  }
+
+  private handleCancel(): void {
+    if (this.draftLanguage !== this.savedLanguage) {
+      initAppLang(this.savedLanguage);
+    }
+    this.onCancel();
   }
 
   @Builder
@@ -258,13 +329,13 @@ export struct GlobalSettingsSheet {
       // Top Header Bar with dynamic Reset / Save buttons
       Row({ space: Spacing.SM }) {
         Column({ space: 2 }) {
-          Text('应用设置')
+          Text(tr('应用设置', 'App Settings', this.appLang))
             .fontSize(this.isCompact() ? FontSize.TITLE_MD : FontSize.TITLE_LG)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('sys.color.font_primary'))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(`Android 空间 · ${getDeviceFormLabel()}`)
+          Text(`${tr('Android 空间', 'Android Space', this.appLang)} · ${this.getLocalizedFormLabel()}`)
             .fontSize(FontSize.MICRO)
             .fontColor($r('sys.color.font_tertiary'))
             .maxLines(1)
@@ -275,7 +346,12 @@ export struct GlobalSettingsSheet {
 
         Row({ space: Spacing.SM }) {
           if (this.hasUnsavedChanges() || this.isModifiedFromDefault()) {
-            Button(this.containerWidthVp > 0 && this.containerWidthVp < 380 ? '默认' : '恢复默认', { type: ButtonType.Capsule })
+            Button(
+              this.containerWidthVp > 0 && this.containerWidthVp < 380
+                ? tr('默认', 'Reset', this.appLang)
+                : tr('恢复默认', 'Reset Defaults', this.appLang),
+              { type: ButtonType.Capsule }
+            )
               .height(ControlSize.BTN_SM)
               .padding({ left: Spacing.MD, right: Spacing.MD })
               .fontSize(FontSize.CAPTION)
@@ -290,7 +366,7 @@ export struct GlobalSettingsSheet {
           }
 
           if (this.hasUnsavedChanges()) {
-            Button('保存', { type: ButtonType.Capsule })
+            Button(tr('保存', 'Save', this.appLang), { type: ButtonType.Capsule })
               .height(ControlSize.BTN_SM)
               .padding({ left: Spacing.LG, right: Spacing.LG })
               .fontSize(FontSize.CAPTION)
@@ -317,7 +393,7 @@ export struct GlobalSettingsSheet {
             .hoverEffect(HoverEffect.Highlight)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
             .onClick(() => {
-              this.onCancel();
+              this.handleCancel();
             })
           }
         }
@@ -337,15 +413,15 @@ export struct GlobalSettingsSheet {
 
       Scroll() {
         Column({ space: Spacing.MD }) {
-          // 1. Global Single Fusion Mode Binding Card
+          // 0. Language / 语言 Selector Card
           Column({ space: Spacing.SM }) {
             Row({ space: Spacing.SM }) {
-              Text('融合模式绑定设备')
+              Text(tr('界面语言', 'Language', this.appLang))
                 .fontSize(FontSize.BODY_MD)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_secondary'))
                 .layoutWeight(1)
-              Text('全局限 1 台')
+              Text(tr('即时生效', 'Live Preview', this.appLang))
                 .fontSize(FontSize.BADGE)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_emphasize'))
@@ -355,7 +431,86 @@ export struct GlobalSettingsSheet {
             }
             .width('100%')
 
-            Text('融合模式允许将安卓应用作为独立原生窗口与系统融合运行，支持分屏与任务切换。其余设备将自动以传统模式运行；当前绑定的设备关机后可随时切换。')
+            Text(tr('切换应用显示语言，点击顶部「保存」后持久化生效', 'Switch app interface language; tap Save above to persist', this.appLang))
+              .fontSize(FontSize.MICRO)
+              .fontColor($r('sys.color.font_tertiary'))
+              .lineHeight(17)
+
+            Flex({
+              wrap: FlexWrap.Wrap,
+              space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+            }) {
+              Button(tr('跟随系统', 'Follow System', this.appLang), { type: ButtonType.Capsule })
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .fontSize(FontSize.CAPTION)
+                .fontWeight(this.draftLanguage === 'auto' ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.draftLanguage === 'auto' ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+                .backgroundColor(this.draftLanguage === 'auto' ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                .onClick(() => {
+                  this.selectLanguage('auto');
+                })
+
+              Button('简体中文', { type: ButtonType.Capsule })
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .fontSize(FontSize.CAPTION)
+                .fontWeight(this.draftLanguage === 'zh' ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.draftLanguage === 'zh' ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+                .backgroundColor(this.draftLanguage === 'zh' ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                .onClick(() => {
+                  this.selectLanguage('zh');
+                })
+
+              Button('English', { type: ButtonType.Capsule })
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .fontSize(FontSize.CAPTION)
+                .fontWeight(this.draftLanguage === 'en' ? FontWeight.Medium : FontWeight.Normal)
+                .fontColor(this.draftLanguage === 'en' ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
+                .backgroundColor(this.draftLanguage === 'en' ? $r('sys.color.brand') : $r('sys.color.comp_background_tertiary'))
+                .hoverEffect(HoverEffect.Highlight)
+                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                .onClick(() => {
+                  this.selectLanguage('en');
+                })
+            }
+            .width('100%')
+          }
+          .width('100%')
+          .padding(this.isCompact() ? Spacing.MD : Spacing.LG)
+          .borderRadius(Radius.CARD)
+          .backgroundColor($r('sys.color.comp_background_primary'))
+          .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+          .alignItems(HorizontalAlign.Start)
+
+          // 1. Global Single Fusion Mode Binding Card
+          Column({ space: Spacing.SM }) {
+            Row({ space: Spacing.SM }) {
+              Text(tr('融合模式绑定设备', 'Fusion Mode Device', this.appLang))
+                .fontSize(FontSize.BODY_MD)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_secondary'))
+                .layoutWeight(1)
+              Text(tr('全局限 1 台', 'Max 1 Device', this.appLang))
+                .fontSize(FontSize.BADGE)
+                .fontWeight(FontWeight.Medium)
+                .fontColor($r('sys.color.font_emphasize'))
+                .padding({ left: Spacing.SM, right: Spacing.SM, top: 2, bottom: 2 })
+                .borderRadius(Radius.BADGE)
+                .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+            }
+            .width('100%')
+
+            Text(tr(
+              '融合模式允许将安卓应用作为独立原生窗口与系统融合运行，支持分屏与任务切换。其余设备将自动以传统模式运行；当前绑定的设备关机后可随时切换。',
+              'Fusion Mode runs Android apps as standalone native windows with split-screen and task switching. Other devices run in Classic Mode; stop the active Fusion device to reassign.',
+              this.appLang
+            ))
               .fontSize(FontSize.MICRO)
               .fontColor($r('sys.color.font_tertiary'))
               .lineHeight(17)
@@ -365,7 +520,11 @@ export struct GlobalSettingsSheet {
                 SymbolGlyph($r('sys.symbol.lock'))
                   .fontSize(IconSize.XS)
                   .fontColor([$r('sys.color.alert')])
-                Text('当前融合模式设备正在运行中，请先停止该设备后再切换绑定对象')
+                Text(tr(
+                  '当前融合模式设备正在运行中，请先停止该设备后再切换绑定对象',
+                  'Fusion Mode device is currently running. Stop it before switching assignment.',
+                  this.appLang
+                ))
                   .fontSize(FontSize.MICRO)
                   .fontColor($r('sys.color.alert'))
                   .layoutWeight(1)
@@ -380,7 +539,7 @@ export struct GlobalSettingsSheet {
               wrap: FlexWrap.Wrap,
               space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
             }) {
-              Button('不启用（全部传统模式）', { type: ButtonType.Capsule })
+              Button(tr('不启用（全部传统模式）', 'Disabled (All Classic Mode)', this.appLang), { type: ButtonType.Capsule })
                 .height(ControlSize.BTN_SM)
                 .padding({ left: Spacing.MD, right: Spacing.MD })
                 .fontSize(FontSize.CAPTION)
@@ -416,10 +575,14 @@ export struct GlobalSettingsSheet {
 
             Row({ space: Spacing.MD }) {
               Column({ space: Spacing.XS }) {
-                Text('启动应用时自动拉起融合模式')
+                Text(tr('启动应用时自动拉起融合模式', 'Auto-start Fusion Mode on App Launch', this.appLang))
                   .fontSize(FontSize.BODY_MD)
                   .fontColor($r('sys.color.font_primary'))
-                Text(`后台静默启动融合设备（不弹桌面）。系统开机自启：${this.sysAutoStartupText}`)
+                Text(tr(
+                  `后台静默启动融合设备（不弹桌面）。系统开机自启：${this.getSysAutoStartupText()}`,
+                  `Silently boot Fusion device in background. System auto-launch: ${this.getSysAutoStartupText()}`,
+                  this.appLang
+                ))
                   .fontSize(FontSize.MICRO)
                   .fontColor($r('sys.color.font_tertiary'))
                   .lineHeight(16)
@@ -436,10 +599,14 @@ export struct GlobalSettingsSheet {
 
             Row({ space: Spacing.MD }) {
               Column({ space: Spacing.XS }) {
-                Text('Android 通知桥接')
+                Text(tr('Android 通知桥接', 'Android Notification Bridge', this.appLang))
                   .fontSize(FontSize.BODY_MD)
                   .fontColor($r('sys.color.font_primary'))
-                Text('将融合模式设备内的应用消息同步到鸿蒙系统通知栏，点击通知可直达对应应用窗口')
+                Text(tr(
+                  '将融合模式设备内的应用消息同步到鸿蒙系统通知栏，点击通知可直达对应应用窗口',
+                  'Forward notifications from the Fusion Mode device to HarmonyOS notification center; tap to jump to the app window',
+                  this.appLang
+                ))
                   .fontSize(FontSize.MICRO)
                   .fontColor($r('sys.color.font_tertiary'))
                   .lineHeight(16)
@@ -457,10 +624,14 @@ export struct GlobalSettingsSheet {
             Divider().strokeWidth(0.5).color($r('sys.color.comp_divider'))
 
             Column({ space: Spacing.XS }) {
-              Text('嵌入管理器（多开墙）统一分辨率与比例')
+              Text(tr('嵌入管理器（多开墙）统一分辨率与比例', 'Embedded Multi-Wall Unified Resolution', this.appLang))
                 .fontSize(FontSize.BODY_MD)
                 .fontColor($r('sys.color.font_primary'))
-              Text('确保所有嵌入管理器的游戏多开画面分辨率一致、等比例对齐显示')
+              Text(tr(
+                '确保所有嵌入管理器的游戏多开画面分辨率一致、等比例对齐显示',
+                'Keep all embedded multi-wall screens aligned at the same resolution and aspect ratio',
+                this.appLang
+              ))
                 .fontSize(FontSize.MICRO)
                 .fontColor($r('sys.color.font_tertiary'))
               Flex({
@@ -468,9 +639,13 @@ export struct GlobalSettingsSheet {
                 space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
               }) {
                 ForEach(['960x540', '1280x720', '540x960', '720x1280'], (rk: string) => {
-                  Button(rk === '960x540' ? '960×540（横屏轻快）' :
-                    (rk === '1280x720' ? '1280×720（横屏高清）' :
-                    (rk === '540x960' ? '540×960（竖屏轻快）' : '720×1280（竖屏高清）')), { type: ButtonType.Capsule })
+                  Button(
+                    rk === '960x540' ? tr('960×540（横屏轻快）', '960×540 (Landscape Lite)', this.appLang) :
+                      (rk === '1280x720' ? tr('1280×720（横屏高清）', '1280×720 (Landscape HD)', this.appLang) :
+                        (rk === '540x960' ? tr('540×960（竖屏轻快）', '540×960 (Portrait Lite)', this.appLang) :
+                          tr('720×1280（竖屏高清）', '720×1280 (Portrait HD)', this.appLang))),
+                    { type: ButtonType.Capsule }
+                  )
                     .height(ControlSize.BTN_SM)
                     .padding({ left: Spacing.MD, right: Spacing.MD })
                     .fontSize(FontSize.CAPTION)
@@ -479,7 +654,7 @@ export struct GlobalSettingsSheet {
                     .onClick(() => {
                       this.animateSelect(() => { this.wallResolutionKey = rk; });
                     })
-                }, (rk: string): string => `wall_res_${rk}_${this.wallResolutionKey === rk ? 1 : 0}`)
+                }, (rk: string): string => `wall_res_${rk}_${this.wallResolutionKey === rk ? 1 : 0}_${this.appLang}`)
               }
               .width('100%')
               .margin({ top: Spacing.XS })
@@ -498,12 +673,12 @@ export struct GlobalSettingsSheet {
           if (this.hostCap) {
             Column({ space: Spacing.SM }) {
               Row({ space: Spacing.SM }) {
-                Text('本机性能评估')
+                Text(tr('本机性能评估', 'Host Hardware Assessment', this.appLang))
                   .fontSize(FontSize.BODY_MD)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('sys.color.font_secondary'))
                   .layoutWeight(1)
-                Text(formatPerfTierLabel(this.hostCap.perfTier))
+                Text(tr('本机预估性能', 'Estimated Tier', this.appLang))
                   .fontSize(FontSize.BADGE)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('sys.color.confirm'))
@@ -517,14 +692,32 @@ export struct GlobalSettingsSheet {
                 wrap: FlexWrap.Wrap,
                 space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
               }) {
-                this.capMetricPill('同时运行上限', `${getMaxConcurrentSlots(this.hostCap)} 台`)
-                this.capMetricPill('安全内存配额', formatMbToGb(this.hostCap.safeMemBudgetMb))
-                this.capMetricPill('单设备核心上限', `${this.hostCap.maxGuestCores} 核`)
-                this.capMetricPill('原生分辨率', this.hostCap.allowNativeResolution ? '已解锁' : '旗舰机型专享')
+                this.capMetricPill(
+                  tr('同时运行上限', 'Max Concurrent', this.appLang),
+                  tr(`${getMaxConcurrentSlots(this.hostCap)} 台`, `${getMaxConcurrentSlots(this.hostCap)} devices`, this.appLang)
+                )
+                this.capMetricPill(
+                  tr('安全内存配额', 'Safe RAM Budget', this.appLang),
+                  formatMbToGb(this.hostCap.safeMemBudgetMb)
+                )
+                this.capMetricPill(
+                  tr('单设备核心上限', 'Max Cores / Device', this.appLang),
+                  tr(`${this.hostCap.maxGuestCores} 核`, `${this.hostCap.maxGuestCores} cores`, this.appLang)
+                )
+                this.capMetricPill(
+                  tr('原生分辨率', 'Native Resolution', this.appLang),
+                  this.hostCap.allowNativeResolution
+                    ? tr('已解锁', 'Unlocked', this.appLang)
+                    : tr('旗舰机型专享', 'Flagship Only', this.appLang)
+                )
               }
               .width('100%')
 
-              Text('系统会根据当前已运行设备的内存分配动态校验剩余空间，防止同时运行多台设备时超出硬件承载上限。')
+              Text(tr(
+                '系统会根据当前已运行设备的内存分配动态校验剩余空间，防止同时运行多台设备时超出硬件承载上限。',
+                'Memory headroom is checked dynamically against running devices to prevent exceeding host hardware limits.',
+                this.appLang
+              ))
                 .fontSize(FontSize.MICRO)
                 .fontColor($r('sys.color.font_tertiary'))
                 .lineHeight(16)
@@ -539,17 +732,21 @@ export struct GlobalSettingsSheet {
 
           // 3. Startup & Multi-instance behavior
           Column({ space: Spacing.MD }) {
-            Text('启动与多开')
+            Text(tr('启动与多开', 'Startup & Multi-Instance', this.appLang))
               .fontSize(FontSize.BODY_MD)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.font_secondary'))
 
             Row({ space: Spacing.MD }) {
               Column({ space: Spacing.XS }) {
-                Text('启动应用时自动开机默认设备')
+                Text(tr('启动应用时自动开机默认设备', 'Auto-boot Default Device on Launch', this.appLang))
                   .fontSize(FontSize.BODY_LG)
                   .fontColor($r('sys.color.font_primary'))
-                Text('关闭后仅打开设备管理面板，按需启动指定设备')
+                Text(tr(
+                  '关闭后仅打开设备管理面板，按需启动指定设备',
+                  'When off, open the manager panel first and start devices on demand',
+                  this.appLang
+                ))
                   .fontSize(FontSize.MICRO)
                   .fontColor($r('sys.color.font_tertiary'))
               }
@@ -568,10 +765,14 @@ export struct GlobalSettingsSheet {
 
             Row({ space: Spacing.MD }) {
               Column({ space: Spacing.XS }) {
-                Text('批量启动间隔（秒）')
+                Text(tr('批量启动间隔（秒）', 'Batch Start Interval (sec)', this.appLang))
                   .fontSize(FontSize.BODY_LG)
                   .fontColor($r('sys.color.font_primary'))
-                Text('错峰启动多台设备，降低瞬间资源占用')
+                Text(tr(
+                  '错峰启动多台设备，降低瞬间资源占用',
+                  'Stagger multi-device launches to reduce peak CPU and memory spikes',
+                  this.appLang
+                ))
                   .fontSize(FontSize.MICRO)
                   .fontColor($r('sys.color.font_tertiary'))
               }
@@ -647,21 +848,37 @@ export struct GlobalSettingsSheet {
           // 4. Window Arrangement (only relevant in System Freeform mode: PC & Tablet Freeform)
           if (isSystemFreeformWindow()) {
             Column({ space: Spacing.MD }) {
-              Text('窗口排列方式')
+              Text(tr('窗口排列方式', 'Window Arrangement', this.appLang))
                 .fontSize(FontSize.BODY_MD)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_secondary'))
 
               if (this.isCompact()) {
                 Column({ space: Spacing.SM }) {
-                  this.arrangeModeCard('grid', '网格平铺（并排）', '按窗口宽度从左向右自动并排对齐')
-                  this.arrangeModeCard('cascade', '对角层叠排列', '沿对角线错开排列，方便快速切换窗口')
+                  this.arrangeModeCard(
+                    'grid',
+                    tr('网格平铺（并排）', 'Tile Grid (Side by Side)', this.appLang),
+                    tr('按窗口宽度从左向右自动并排对齐', 'Automatically tile windows left to right', this.appLang)
+                  )
+                  this.arrangeModeCard(
+                    'cascade',
+                    tr('对角层叠排列', 'Cascade Diagonal', this.appLang),
+                    tr('沿对角线错开排列，方便快速切换窗口', 'Offset windows diagonally for quick switching', this.appLang)
+                  )
                 }
                 .width('100%')
               } else {
                 Row({ space: Spacing.MD }) {
-                  this.arrangeModeCard('grid', '网格平铺（并排）', '按窗口宽度从左向右自动并排对齐')
-                  this.arrangeModeCard('cascade', '对角层叠排列', '沿对角线错开排列，方便快速切换窗口')
+                  this.arrangeModeCard(
+                    'grid',
+                    tr('网格平铺（并排）', 'Tile Grid (Side by Side)', this.appLang),
+                    tr('按窗口宽度从左向右自动并排对齐', 'Automatically tile windows left to right', this.appLang)
+                  )
+                  this.arrangeModeCard(
+                    'cascade',
+                    tr('对角层叠排列', 'Cascade Diagonal', this.appLang),
+                    tr('沿对角线错开排列，方便快速切换窗口', 'Offset windows diagonally for quick switching', this.appLang)
+                  )
                 }
                 .width('100%')
               }
@@ -676,7 +893,7 @@ export struct GlobalSettingsSheet {
 
           // 5. Backup Directory
           Column({ space: Spacing.MD }) {
-            Text('数据与备份目录')
+            Text(tr('数据与备份目录', 'Data & Backup Directory', this.appLang))
               .fontSize(FontSize.BODY_MD)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.font_secondary'))
@@ -698,13 +915,13 @@ export struct GlobalSettingsSheet {
                   if (this.dirStatusHint.length > 0) {
                     Text(this.dirStatusHint)
                       .fontSize(FontSize.MICRO)
-                      .fontColor($r('sys.color.confirm'))
+                      .fontColor(this.dirStatusIsError ? $r('sys.color.warning') : $r('sys.color.confirm'))
                       .layoutWeight(1)
                       .transition(Motion.pillPopTransition())
                   } else {
                     Blank()
                   }
-                  Button('检查目录', { type: ButtonType.Capsule })
+                  Button(tr('检查目录', 'Check Directory', this.appLang), { type: ButtonType.Capsule })
                     .height(ControlSize.BTN_SM)
                     .padding({ left: Spacing.LG, right: Spacing.LG })
                     .fontSize(FontSize.CAPTION)
@@ -714,7 +931,10 @@ export struct GlobalSettingsSheet {
                     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                     .onClick(() => {
                       const ok: boolean = native.ensureDir(this.normalizedBackupDir());
-                      this.dirStatusHint = ok ? '目录已就绪' : '无法创建目录，请检查路径权限';
+                      this.dirStatusIsError = !ok;
+                      this.dirStatusHint = ok
+                        ? tr('目录已就绪', 'Directory is ready', this.appLang)
+                        : tr('无法创建目录，请检查路径权限', 'Unable to create directory; please check path permissions', this.appLang);
                     })
                 }
                 .width('100%')
@@ -733,7 +953,7 @@ export struct GlobalSettingsSheet {
                   .onChange((val: string) => {
                     this.backupDir = val;
                   })
-                Button('检查目录', { type: ButtonType.Capsule })
+                Button(tr('检查目录', 'Check Directory', this.appLang), { type: ButtonType.Capsule })
                   .height(ControlSize.INPUT_H)
                   .padding({ left: Spacing.LG, right: Spacing.LG })
                   .fontSize(FontSize.CAPTION)
@@ -743,7 +963,10 @@ export struct GlobalSettingsSheet {
                   .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
                   .onClick(() => {
                     const ok: boolean = native.ensureDir(this.normalizedBackupDir());
-                    this.dirStatusHint = ok ? '目录已就绪' : '无法创建目录，请检查路径权限';
+                    this.dirStatusIsError = !ok;
+                    this.dirStatusHint = ok
+                      ? tr('目录已就绪', 'Directory is ready', this.appLang)
+                      : tr('无法创建目录，请检查路径权限', 'Unable to create directory; please check path permissions', this.appLang);
                   })
               }
               .width('100%')
@@ -751,7 +974,7 @@ export struct GlobalSettingsSheet {
               if (this.dirStatusHint.length > 0) {
                 Text(this.dirStatusHint)
                   .fontSize(FontSize.MICRO)
-                  .fontColor($r('sys.color.confirm'))
+                  .fontColor(this.dirStatusIsError ? $r('sys.color.warning') : $r('sys.color.confirm'))
                   .transition(Motion.pillPopTransition())
               }
             }

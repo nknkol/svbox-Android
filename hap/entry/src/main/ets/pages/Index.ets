@@ -28,7 +28,6 @@ import {
   Radius,
   Spacing
 } from '../common/DesignTokens';
-import { arrangeOpenWindows } from '../common/WindowHelper';
 import {
   dispatchSystemBarEvent,
   pollSharedWmEvents,
@@ -36,9 +35,9 @@ import {
 } from '../common/InputBridgeHelper';
 import {
   checkLaunchMemoryBudget,
+  DeviceFormFactor,
   formatMbToGb,
-  formatPerfTierLabel,
-  getDeviceFormLabel,
+  getDeviceFormFactor,
   getHostCapability,
   getMaxConcurrentSlots,
   isFoldableExpanded,
@@ -52,6 +51,7 @@ import {
   supportsMultiInstance,
   useIntegratedWorkbench
 } from '../common/DeviceProfile';
+import { getAppLang, localizeRuntimeStatus, tr } from '../common/I18n';
 import {
   CreateInstanceOptions,
   defaultGlobalSettings,
@@ -107,6 +107,7 @@ struct Index {
   @StorageProp('standaloneInstanceIds') standaloneInstanceIds: string[] = [];
   @StorageProp('requestedNavSeq') @Watch('onRequestedNavSeq') requestedNavSeq: number = 0;
   @StorageProp('requestedWallStartSeq') @Watch('onRequestedWallStartSeq') requestedWallStartSeq: number = 0;
+  @StorageProp('appLang') appLang: string = getAppLang();
 
   // Navigation & View Mode
   @State private activeNav: string = 'devices'; // 'devices' | 'wall' | 'apps' | 'settings'
@@ -158,7 +159,7 @@ struct Index {
   @State private memLimitMb: number = 4096;
   @State private activeProcs: number = 0;
   @State private gpuRenderer: string = '';
-  @State private statusText: string = '就绪';
+  @State private statusText: string = '';
   @State private cloningBusy: boolean = false;
   @State private stoppingBusy: boolean = false;
   @State private runningInstances: RunningInstanceBrief[] = [];
@@ -243,6 +244,74 @@ struct Index {
     return undefined;
   }
 
+  private isInstancePaused(id: string): boolean {
+    const r: RunningInstanceBrief | undefined = this.findRunningInstance(id);
+    if (r) return r.paused;
+    return this.activeInstanceId === id ? this.paused : false;
+  }
+
+  private isInstanceWmReady(id: string): boolean {
+    const r: RunningInstanceBrief | undefined = this.findRunningInstance(id);
+    if (r) return r.wmAgentReady;
+    return this.activeInstanceId === id ? this.wmAgentReady : false;
+  }
+
+  private getInstanceFps(id: string): number {
+    const r: RunningInstanceBrief | undefined = this.findRunningInstance(id);
+    if (r) return r.fps;
+    return this.activeInstanceId === id ? this.fps : 0;
+  }
+
+  private getInstanceMemMb(id: string): number {
+    const r: RunningInstanceBrief | undefined = this.findRunningInstance(id);
+    if (r) return r.memMb;
+    return this.activeInstanceId === id ? this.memMb : 0;
+  }
+
+  private getLocalizedDeviceFormLabel(): string {
+    const f: DeviceFormFactor = getDeviceFormFactor();
+    if (f === 'pc') return tr('HarmonyOS 电脑', 'HarmonyOS PC', this.appLang);
+    if (f === 'tablet') {
+      return isSystemFreeformWindow()
+        ? tr('HarmonyOS 平板 · 自由多窗', 'HarmonyOS Tablet · Freeform', this.appLang)
+        : tr('HarmonyOS 平板', 'HarmonyOS Tablet', this.appLang);
+    }
+    if (f === 'foldable') {
+      return isFoldableExpanded()
+        ? tr('HarmonyOS 折叠屏 · 展开态', 'HarmonyOS Foldable · Expanded', this.appLang)
+        : tr('HarmonyOS 折叠屏', 'HarmonyOS Foldable', this.appLang);
+    }
+    return tr('HarmonyOS 手机', 'HarmonyOS Phone', this.appLang);
+  }
+
+  private getFooterStatusText(): string {
+    const raw: string = this.statusText.trim();
+    if (raw.length === 0 || raw === 'Idle' || raw === '就绪' || raw === 'Ready') {
+      return tr('就绪', 'Ready', this.appLang);
+    }
+    const low: string = raw.toLowerCase();
+    if (low.includes('booting') || low.includes('zygote') || low.includes('linkerconfig') ||
+        low.includes('propd') || low.includes('sigstop') || low.includes('launcher3')) {
+      return localizeRuntimeStatus(raw, this.running, this.wmAgentReady, this.paused, this.appLang);
+    }
+    return raw;
+  }
+
+  private async togglePauseInstance(inst: DeviceInstance): Promise<void> {
+    const instPaused: boolean = this.isInstancePaused(inst.id);
+    const nextPaused: boolean = !instPaused;
+    try {
+      await native.daemonSetPausedAsync(inst.id, nextPaused);
+      this.refreshRunningInstances();
+      this.showToast(nextPaused
+        ? tr(`已暂停「${inst.name}」`, `Paused "${inst.name}"`, this.appLang)
+        : tr(`已恢复「${inst.name}」`, `Resumed "${inst.name}"`, this.appLang));
+    } catch (e) {
+      hilog.warn(0x0000, TAG, 'daemonSetPausedAsync failed: %{public}s', String(e));
+      this.showToast(tr('切换暂停状态失败，请重试', 'Failed to toggle pause state, please retry', this.appLang));
+    }
+  }
+
   private findEmbedSlot(id: string): EmbedWorkbenchSlot | undefined {
     for (let i: number = 0; i < this.embedSlots.length; i++) {
       if (this.embedSlots[i].instanceId === id) {
@@ -313,9 +382,9 @@ struct Index {
     const res: MemoryBudgetCheckResult = checkLaunchMemoryBudget(runningList, inst.memLimitMb, cap);
     if (!res.allowed) {
       this.getUIContext().showAlertDialog({
-        title: '无法启动新设备',
+        title: tr('无法启动新设备', 'Cannot Start Device', this.appLang),
         message: res.reason,
-        confirm: { value: '我知道了', action: () => {} }
+        confirm: { value: tr('我知道了', 'OK', this.appLang), action: () => {} }
       });
       return false;
     }
@@ -766,7 +835,17 @@ struct Index {
       this.gfxMemMb = st.graphicsMemMb;
       this.activeProcs = st.activeProcs;
       this.gpuRenderer = st.gpuRenderer;
-      this.statusText = st.running ? st.status : (this.daemonStatuses.length > 0 ? `${this.daemonStatuses.length} 台设备运行中` : '就绪');
+      if (st.running) {
+        this.statusText = localizeRuntimeStatus(st.status, st.running, st.wmAgentReady, st.paused, this.appLang);
+      } else if (this.daemonStatuses.length > 0) {
+        this.statusText = tr(
+          `${this.daemonStatuses.length} 台设备运行中`,
+          `${this.daemonStatuses.length} running`,
+          this.appLang
+        );
+      } else {
+        this.statusText = tr('就绪', 'Ready', this.appLang);
+      }
 
       if (fusionId.length > 0 && daemonClient.isRunning(fusionId)) {
         const fSt: DaemonRuntimeStatus = (focusId === fusionId) ? st : daemonClient.getStatus(fusionId, false);
@@ -916,7 +995,7 @@ struct Index {
     if (this.installingApk) return;
     const targetId: string = this.resolveAppsDaemonId();
     if (!daemonClient.isRunning(targetId)) {
-      this.showToast('请先启动目标 Android 设备，再安装本地 APK');
+      this.showToast(tr('请先启动目标 Android 设备，再安装本地 APK', 'Please start the target Android device before installing a local APK', this.appLang));
       return;
     }
     const activeInst: DeviceInstance | undefined =
@@ -929,14 +1008,14 @@ struct Index {
       const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
       const opts: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
       opts.maxSelectNumber = 1;
-      opts.fileSuffixFilters = ['Android 安装包|.apk'];
+      opts.fileSuffixFilters = [tr('Android 安装包|.apk', 'Android Package|.apk', this.appLang)];
       const uris: string[] = await docPicker.select(opts);
       if (!uris || uris.length === 0 || !uris[0]) {
         return;
       }
       const srcUri: string = uris[0];
       this.installingApk = true;
-      this.showToast('正在拷贝并安装本地 APK...');
+      this.showToast(tr('正在拷贝并安装本地 APK...', 'Copying and installing local APK...', this.appLang));
 
       const tmpDir: string = `${filesDir}/${subdir}/data/local/tmp`;
       try {
@@ -966,14 +1045,14 @@ struct Index {
 
       const res: string = await native.daemonInstallApkAsync(targetId, guestStagePath);
       if (res === 'OK') {
-        this.showToast('离线 APK 安装成功，正在刷新应用列表...');
+        this.showToast(tr('离线 APK 安装成功，正在刷新应用列表...', 'APK installed successfully, refreshing app list...', this.appLang));
         await this.refreshApps(true);
       } else {
-        this.showToast(`安装失败：${res}`);
+        this.showToast(tr(`安装失败：${res}`, `Install failed: ${res}`, this.appLang));
       }
     } catch (err) {
       hilog.error(0x0000, TAG, 'pickAndInstallOfflineApk error: %{public}s', String(err));
-      this.showToast(`离线安装异常：${String(err)}`);
+      this.showToast(tr('安装 APK 失败，请重试', 'Failed to install APK, please retry', this.appLang));
     } finally {
       this.installingApk = false;
     }
@@ -1067,8 +1146,13 @@ struct Index {
           const ctxPerm: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
           notificationBridge.ensurePermission(ctxPerm);
         }
-        this.statusText = `正在准备启动「${label.length > 0 ? label : pkg}」...`;
-        this.showToast(`正在准备启动「${label.length > 0 ? label : pkg}」，完成后自动打开`);
+        const appName: string = label.length > 0 ? label : pkg;
+        this.statusText = tr(`正在准备启动「${appName}」...`, `Preparing to launch "${appName}"...`, this.appLang);
+        this.showToast(tr(
+          `正在准备启动「${appName}」，完成后自动打开`,
+          `Preparing to launch "${appName}", will open automatically`,
+          this.appLang
+        ));
         await daemonClient.startForInstance(
           fusionTarget,
           this.getSandboxTempDir(),
@@ -1080,10 +1164,11 @@ struct Index {
       }
       // Wait for Fusion daemon's wmAgentReady BEFORE opening AppWindowAbility
       if (daemonClient.isRunning(targetId) && !daemonClient.getStatus(targetId, false).wmAgentReady) {
-        this.statusText = `正在准备启动「${label.length > 0 ? label : pkg}」...`;
+        const appName: string = label.length > 0 ? label : pkg;
+        this.statusText = tr(`正在准备启动「${appName}」...`, `Preparing to launch "${appName}"...`, this.appLang);
         for (let step: number = 0; step < 140; step++) {
           if (!daemonClient.isRunning(targetId)) {
-            this.showToast('设备已停止，取消打开应用');
+            this.showToast(tr('设备已停止，取消打开应用', 'Device stopped, app launch cancelled', this.appLang));
             return;
           }
           if (daemonClient.getStatus(targetId, false).wmAgentReady) {
@@ -1107,7 +1192,7 @@ struct Index {
       await ctx.startAbility(want);
     } catch (err) {
       hilog.error(0x0000, TAG, 'openAndroidAppWindow failed: %{public}s', String(err));
-      this.showToast(`打开应用失败：${String(err)}`);
+      this.showToast(tr('打开应用失败，请重试', 'Failed to open app, please retry', this.appLang));
     }
   }
 
@@ -1127,7 +1212,7 @@ struct Index {
       await ctx.startAbility(want);
     } catch (err) {
       hilog.error(0x0000, TAG, 'openEmulatorWindow failed: %{public}s', String(err));
-      this.showToast(`打开设备窗口失败：${String(err)}`);
+      this.showToast(tr('打开设备窗口失败，请重试', 'Failed to open device window, please retry', this.appLang));
     }
   }
 
@@ -1156,7 +1241,11 @@ struct Index {
       instanceManager.markLastRun(this.getSandboxFilesDir(), inst.id);
       daemonClient.addToWall(inst.id);
       this.switchNavAnimated('wall');
-      this.showToast(`正在多开墙启动「${inst.name}」(${wallPreset.w}×${wallPreset.h})`);
+      this.showToast(tr(
+        `正在多开墙启动「${inst.name}」(${wallPreset.w}×${wallPreset.h})`,
+        `Starting "${inst.name}" in Multi-Wall (${wallPreset.w}×${wallPreset.h})`,
+        this.appLang
+      ));
       daemonClient.startForInstance(
         inst,
         this.getSandboxTempDir(),
@@ -1168,7 +1257,8 @@ struct Index {
       ).then(() => {
         this.refreshRunningInstances();
       }).catch((e: Error) => {
-        this.showToast(`启动失败：${String(e)}`);
+        hilog.error(0x0000, TAG, 'startIntoMultiOpenWall failed: %{public}s', String(e));
+        this.showToast(tr('启动设备失败，请重试', 'Failed to start device, please retry', this.appLang));
       });
     } else {
       const wallPreset: ResolutionPresetItem = findPresetByKey(this.globalSettings.wallResolutionKey || '960x540');
@@ -1178,7 +1268,11 @@ struct Index {
       }
       daemonClient.addToWall(inst.id);
       this.switchNavAnimated('wall');
-      this.showToast(`已将「${inst.name}」载入多开墙 (${wallPreset.w}×${wallPreset.h})`);
+      this.showToast(tr(
+        `已将「${inst.name}」载入多开墙 (${wallPreset.w}×${wallPreset.h})`,
+        `Loaded "${inst.name}" into Multi-Wall (${wallPreset.w}×${wallPreset.h})`,
+        this.appLang
+      ));
     }
   }
 
@@ -1217,7 +1311,11 @@ struct Index {
       this.activeInstanceId = inst.id;
       if (inst.runMode === 'multiwindow') {
         this.switchNavAnimated('apps');
-        this.showToast(`融合模式「${inst.name}」已在后台运行`);
+        this.showToast(tr(
+          `融合模式「${inst.name}」已在后台运行`,
+          `Fusion Mode "${inst.name}" is already running in background`,
+          this.appLang
+        ));
       } else {
         this.openDeviceViewport(inst);
       }
@@ -1228,16 +1326,20 @@ struct Index {
     if (!supportsConcurrentRunning() && this.daemonStatuses.length > 0) {
       const runningId: string = this.daemonStatuses[0].instanceId;
       const runningInst: DeviceInstance | undefined = this.getInstanceById(runningId);
-      const curName: string = runningInst ? runningInst.name : '当前设备';
+      const curName: string = runningInst ? runningInst.name : tr('当前设备', 'Current device', this.appLang);
       this.getUIContext().showAlertDialog({
-        title: '切换运行设备',
-        message: `「${curName}」正在运行中。停止当前设备并启动「${inst.name}」吗？`,
-        primaryButton: { value: '取消', action: () => {} },
+        title: tr('切换运行设备', 'Switch Running Device', this.appLang),
+        message: tr(
+          `「${curName}」正在运行中。停止当前设备并启动「${inst.name}」吗？`,
+          `"${curName}" is running. Stop it and start "${inst.name}"?`,
+          this.appLang
+        ),
+        primaryButton: { value: tr('取消', 'Cancel', this.appLang), action: () => {} },
         secondaryButton: {
-          value: '切换并启动',
+          value: tr('切换并启动', 'Switch & Start', this.appLang),
           action: () => {
             this.appsFetchedOnce = false;
-            this.statusText = '正在停止当前设备...';
+            this.statusText = tr('正在停止当前设备...', 'Stopping current device...', this.appLang);
             daemonClient.stopInstance(runningId).then(() => {
               this.refreshRunningInstances();
               this.launchDecoupledDaemon(inst, bootMode);
@@ -1268,8 +1370,16 @@ struct Index {
         notificationBridge.ensurePermission(ctx);
       }
       this.switchNavAnimated('apps');
-      this.statusText = `正在后台启动融合模式「${inst.name}」...`;
-      this.showToast(`正在后台启动融合模式「${inst.name}」，已切换至应用列表`);
+      this.statusText = tr(
+        `正在后台启动融合模式「${inst.name}」...`,
+        `Starting Fusion Mode "${inst.name}" in background...`,
+        this.appLang
+      );
+      this.showToast(tr(
+        `正在后台启动融合模式「${inst.name}」，已切换至应用列表`,
+        `Starting Fusion Mode "${inst.name}" in background, switched to Apps`,
+        this.appLang
+      ));
       daemonClient.startForInstance(
         inst,
         this.getSandboxTempDir(),
@@ -1279,7 +1389,8 @@ struct Index {
       ).then(() => {
         this.refreshRunningInstances();
       }).catch((e: Error) => {
-        this.showToast(`启动融合模式失败：${String(e)}`);
+        hilog.error(0x0000, TAG, 'launchDecoupledDaemon fusion failed: %{public}s', String(e));
+        this.showToast(tr('启动融合模式失败，请重试', 'Failed to start Fusion Mode, please retry', this.appLang));
       });
       return;
     }
@@ -1292,8 +1403,8 @@ struct Index {
 
     // C. Traditional Mode ('传统模式') — Standalone Window (decoupled Viewer)
     this.showToast(isSystemFreeformWindow()
-      ? `正在独立窗口中启动「${inst.name}」`
-      : `正在启动「${inst.name}」`);
+      ? tr(`正在独立窗口中启动「${inst.name}」`, `Starting "${inst.name}" in standalone window`, this.appLang)
+      : tr(`正在启动「${inst.name}」`, `Starting "${inst.name}"`, this.appLang));
     daemonClient.startForInstance(
       inst,
       this.getSandboxTempDir(),
@@ -1303,7 +1414,8 @@ struct Index {
     ).then(() => {
       this.refreshRunningInstances();
     }).catch((e: Error) => {
-      this.showToast(`启动失败：${String(e)}`);
+      hilog.error(0x0000, TAG, 'launchDecoupledDaemon failed: %{public}s', String(e));
+      this.showToast(tr('启动设备失败，请重试', 'Failed to start device, please retry', this.appLang));
     });
     this.openEmulatorWindow(inst);
   }
@@ -1312,7 +1424,7 @@ struct Index {
     if (!daemonClient.isRunning(inst.id)) {
       return;
     }
-    this.showToast(`正在停止「${inst.name}」...`);
+    this.showToast(tr(`正在停止「${inst.name}」...`, `Stopping "${inst.name}"...`, this.appLang));
     try {
       await daemonClient.stopInstance(inst.id);
       if (inst.id === this.globalSettings.fusionDeviceId) {
@@ -1320,9 +1432,10 @@ struct Index {
         notificationBridge.clearAll();
       }
       this.refreshRunningInstances();
-      this.showToast(`已停止「${inst.name}」`);
+      this.showToast(tr(`已停止「${inst.name}」`, `Stopped "${inst.name}"`, this.appLang));
     } catch (e) {
-      this.showToast(`停止「${inst.name}」失败：${String(e)}`);
+      hilog.error(0x0000, TAG, 'stopInstanceById failed: %{public}s', String(e));
+      this.showToast(tr(`停止「${inst.name}」失败`, `Failed to stop "${inst.name}"`, this.appLang));
     }
   }
 
@@ -1337,7 +1450,7 @@ struct Index {
     this.appsFetchedOnce = false;
     notificationBridge.clearAll();
     this.refreshRunningInstances();
-    this.showToast('已停止全部运行中的设备');
+    this.showToast(tr('已停止全部运行中的设备', 'Stopped all running devices', this.appLang));
   }
 
   private batchStartSelected(): void {
@@ -1349,7 +1462,12 @@ struct Index {
       return;
     }
     const intervalMs: number = Math.max(1, this.globalSettings.batchStartIntervalSec) * 1000;
-    this.showToast(`正在按 ${Math.round(intervalMs / 1000)} 秒间隔批量启动 ${ids.length} 台设备...`);
+    const sec: number = Math.round(intervalMs / 1000);
+    this.showToast(tr(
+      `正在按 ${sec} 秒间隔批量启动 ${ids.length} 台设备...`,
+      `Batch starting ${ids.length} devices (${sec}s interval)...`,
+      this.appLang
+    ));
     for (let i: number = 0; i < ids.length; i++) {
       const targetId: string = ids[i];
       setTimeout(() => {
@@ -1381,9 +1499,10 @@ struct Index {
       return;
     }
     this.stoppingBusy = true;
-    this.statusText = '正在停止设备...';
+    this.statusText = tr('正在停止设备...', 'Stopping device...', this.appLang);
     try {
-      this.statusText = await native.stopContainerAsync();
+      const stopRes: string = await native.stopContainerAsync();
+      this.statusText = localizeRuntimeStatus(stopRes, false, false, false, this.appLang);
       this.runAnimated(Motion.SPRING_SMOOTH, Motion.DUR_SHORT, () => {
         this.running = false;
         this.paused = false;
@@ -1393,9 +1512,10 @@ struct Index {
       const activeInst: DeviceInstance | undefined =
         this.getInstanceById(this.activeInstanceId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
       this.loadOfflineAppsForInstance(activeInst);
-      this.showToast('设备已关闭');
+      this.showToast(tr('设备已关闭', 'Device stopped', this.appLang));
     } catch (e) {
-      this.showToast(`停止失败：${String(e)}`);
+      hilog.error(0x0000, TAG, 'stopActiveInstance failed: %{public}s', String(e));
+      this.showToast(tr('停止设备失败', 'Failed to stop device', this.appLang));
     } finally {
       this.stoppingBusy = false;
     }
@@ -1437,7 +1557,7 @@ struct Index {
         onConfirm: (newName: string) => {
           instanceManager.renameInstance(this.getSandboxFilesDir(), inst.id, newName);
           this.reloadInstances(true);
-          this.showToast(`已重命名为「${newName}」`);
+          this.showToast(tr(`已重命名为「${newName}」`, `Renamed to "${newName}"`, this.appLang));
         }
       }),
       alignment: DialogAlignment.Center,
@@ -1450,16 +1570,19 @@ struct Index {
   private async cloneDeviceInstance(inst: DeviceInstance): Promise<void> {
     if (this.cloningBusy) return;
     this.cloningBusy = true;
-    this.showToast(`正在复制「${inst.name}」的数据分区...`);
+    this.showToast(tr(`正在复制「${inst.name}」的数据分区...`, `Cloning data for "${inst.name}"...`, this.appLang));
     const filesDir: string = this.getSandboxFilesDir();
     const copy: DeviceInstance = instanceManager.addClonedInstance(filesDir, inst);
     try {
       const ok: boolean = await native.cloneInstanceAsync(filesDir, inst.dataSubdir, copy.dataSubdir);
       this.reloadInstances(true);
-      this.showToast(ok ? `已复制生成「${copy.name}」` : `已创建「${copy.name}」（空数据）`);
+      this.showToast(ok
+        ? tr(`已复制生成「${copy.name}」`, `Cloned to "${copy.name}"`, this.appLang)
+        : tr(`已创建「${copy.name}」（空数据）`, `Created "${copy.name}" (empty data)`, this.appLang));
     } catch (e) {
+      hilog.warn(0x0000, TAG, 'cloneDeviceInstance warn: %{public}s', String(e));
       this.reloadInstances(true);
-      this.showToast(`复制完成但有警告：${String(e)}`);
+      this.showToast(tr(`复制「${copy.name}」完成，但存在警告`, `Cloned "${copy.name}" with warnings`, this.appLang));
     } finally {
       this.cloningBusy = false;
     }
@@ -1467,55 +1590,55 @@ struct Index {
 
   private async cleanDeviceDisk(inst: DeviceInstance): Promise<void> {
     if (this.isInstanceRunning(inst)) {
-      this.showToast('请先停止该设备后再执行磁盘清理');
+      this.showToast(tr('请先停止该设备后再执行磁盘清理', 'Please stop this device before cleaning cache', this.appLang));
       return;
     }
-    this.showToast(`正在清理「${inst.name}」缓存...`);
+    this.showToast(tr(`正在清理「${inst.name}」缓存...`, `Cleaning cache for "${inst.name}"...`, this.appLang));
     try {
       const freed: number = await native.cleanInstanceCacheAsync(this.getSandboxFilesDir(), inst.dataSubdir);
       if (freed < 0) {
-        this.showToast('请先停止该设备后再执行磁盘清理');
+        this.showToast(tr('请先停止该设备后再执行磁盘清理', 'Please stop this device before cleaning cache', this.appLang));
         return;
       }
-      this.showToast(`「${inst.name}」清理完成，释放 ${freed.toFixed(1)} MB`);
+      this.showToast(tr(
+        `「${inst.name}」清理完成，释放 ${freed.toFixed(1)} MB`,
+        `Cleaned "${inst.name}", freed ${freed.toFixed(1)} MB`,
+        this.appLang
+      ));
     } catch (e) {
-      this.showToast(`清理失败：${String(e)}`);
+      hilog.warn(0x0000, TAG, 'cleanDeviceDisk failed: %{public}s', String(e));
+      this.showToast(tr('清理失败，请重试', 'Cleanup failed, please retry', this.appLang));
     }
   }
 
   private confirmDeleteDevice(inst: DeviceInstance): void {
     if (this.instances.length <= 1) {
-      this.showToast('至少需要保留一台设备');
+      this.showToast(tr('至少需要保留一台设备', 'At least one device must be kept', this.appLang));
       return;
     }
     if (this.isInstanceRunning(inst)) {
-      this.showToast('请先停止该设备再删除');
+      this.showToast(tr('请先停止该设备再删除', 'Please stop this device before deleting', this.appLang));
       return;
     }
     this.getUIContext().showAlertDialog({
-      title: '删除设备确认',
-      message: `确定要删除「${inst.name}」及其独立数据目录吗？此操作不可恢复。`,
-      primaryButton: { value: '取消', action: () => {} },
+      title: tr('删除设备确认', 'Delete Device', this.appLang),
+      message: tr(
+        `确定要删除「${inst.name}」及其独立数据目录吗？此操作不可恢复。`,
+        `Delete "${inst.name}" and its isolated data? This action cannot be undone.`,
+        this.appLang
+      ),
+      primaryButton: { value: tr('取消', 'Cancel', this.appLang), action: () => {} },
       secondaryButton: {
-        value: '确认删除',
+        value: tr('确认删除', 'Delete', this.appLang),
         action: () => {
           const filesDir: string = this.getSandboxFilesDir();
           native.deleteInstanceData(filesDir, inst.dataSubdir);
           instanceManager.deleteInstance(filesDir, inst.id);
           this.reloadInstances(true);
-          this.showToast(`已删除「${inst.name}」`);
+          this.showToast(tr(`已删除「${inst.name}」`, `Deleted "${inst.name}"`, this.appLang));
         }
       }
     });
-  }
-
-  private async handleArrangeWindows(): Promise<void> {
-    const count: number = await arrangeOpenWindows(this.globalSettings.windowArrangeMode);
-    if (count > 0) {
-      this.showToast(`已排列 ${count} 个活跃窗口`);
-    } else {
-      this.showToast('当前没有已打开的模拟器或应用窗口');
-    }
   }
 
   private updateSort(nextSort: string): void {
@@ -1558,14 +1681,14 @@ struct Index {
   // --- Batch Actions ---
   private async batchCleanSelected(): Promise<void> {
     if (this.selectedIds.length === 0) {
-      this.showToast('请先勾选设备');
+      this.showToast(tr('请先勾选设备', 'Please select devices first', this.appLang));
       return;
     }
     let totalFreed: number = 0;
     let cleanedCount: number = 0;
     let skippedRunning: number = 0;
     const filesDir: string = this.getSandboxFilesDir();
-    this.showToast('正在批量清理缓存...');
+    this.showToast(tr('正在批量清理缓存...', 'Batch cleaning cache...', this.appLang));
     for (let i: number = 0; i < this.selectedIds.length; i++) {
       const inst: DeviceInstance | undefined = this.getInstanceById(this.selectedIds[i]);
       if (!inst) continue;
@@ -1580,17 +1703,25 @@ struct Index {
       }
     }
     if (cleanedCount === 0 && skippedRunning > 0) {
-      this.showToast('所选设备正在运行，请先停止后再执行磁盘清理');
+      this.showToast(tr('所选设备正在运行，请先停止后再执行磁盘清理', 'Selected devices are running; stop them first before cleaning', this.appLang));
     } else if (skippedRunning > 0) {
-      this.showToast(`已清理 ${cleanedCount} 台设备（释放 ${totalFreed.toFixed(1)} MB），已跳过 ${skippedRunning} 台运行中设备`);
+      this.showToast(tr(
+        `已清理 ${cleanedCount} 台设备（释放 ${totalFreed.toFixed(1)} MB），已跳过 ${skippedRunning} 台运行中设备`,
+        `Cleaned ${cleanedCount} devices (freed ${totalFreed.toFixed(1)} MB), skipped ${skippedRunning} running`,
+        this.appLang
+      ));
     } else {
-      this.showToast(`已批量清理 ${cleanedCount} 台设备，共释放 ${totalFreed.toFixed(1)} MB`);
+      this.showToast(tr(
+        `已批量清理 ${cleanedCount} 台设备，共释放 ${totalFreed.toFixed(1)} MB`,
+        `Cleaned ${cleanedCount} devices, freed ${totalFreed.toFixed(1)} MB`,
+        this.appLang
+      ));
     }
   }
 
   private batchDeleteSelected(): void {
     if (this.selectedIds.length === 0) {
-      this.showToast('请先勾选设备');
+      this.showToast(tr('请先勾选设备', 'Please select devices first', this.appLang));
       return;
     }
     const deletable: DeviceInstance[] = [];
@@ -1601,15 +1732,19 @@ struct Index {
       }
     }
     if (deletable.length === 0) {
-      this.showToast('没有可删除的设备（默认设备与运行中设备受保护）');
+      this.showToast(tr('没有可删除的设备（默认设备与运行中设备受保护）', 'No deletable devices (default and running devices are protected)', this.appLang));
       return;
     }
     this.getUIContext().showAlertDialog({
-      title: '批量删除设备',
-      message: `将永久删除 ${deletable.length} 台非运行设备及其隔离数据，是否继续？`,
-      primaryButton: { value: '取消', action: () => {} },
+      title: tr('批量删除设备', 'Batch Delete Devices', this.appLang),
+      message: tr(
+        `将永久删除 ${deletable.length} 台非运行设备及其隔离数据，是否继续？`,
+        `Permanently delete ${deletable.length} stopped devices and their data?`,
+        this.appLang
+      ),
+      primaryButton: { value: tr('取消', 'Cancel', this.appLang), action: () => {} },
       secondaryButton: {
-        value: '确认删除',
+        value: tr('确认删除', 'Delete', this.appLang),
         action: () => {
           const filesDir: string = this.getSandboxFilesDir();
           for (let i: number = 0; i < deletable.length; i++) {
@@ -1618,7 +1753,7 @@ struct Index {
           }
           this.setBatchModeAnimated(false);
           this.reloadInstances(true);
-          this.showToast(`已删除 ${deletable.length} 台设备`);
+          this.showToast(tr(`已删除 ${deletable.length} 台设备`, `Deleted ${deletable.length} devices`, this.appLang));
         }
       }
     });
@@ -1649,9 +1784,9 @@ struct Index {
     const pref: AppWindowPref = appWindowPrefs.getPref(
       this.getSandboxFilesDir(), app.packageName, app, this.refreshRate
     );
-    if (pref.mode === 'adaptive') return '支持·自由';
-    if (pref.mode === 'fixed_landscape') return '兼容·横';
-    return '兼容·竖';
+    if (pref.mode === 'adaptive') return tr('支持·自由', 'Auto Fit', this.appLang);
+    if (pref.mode === 'fixed_landscape') return tr('兼容·横', 'Land', this.appLang);
+    return tr('兼容·竖', 'Port', this.appLang);
   }
 
   private getAppPref(app: AndroidAppItem): AppWindowPref {
@@ -1672,7 +1807,7 @@ struct Index {
       winH: nextH,
     });
     this.prefEpoch += 1;
-    this.showToast(`「${app.label}」窗口模式已切换`);
+    this.showToast(tr(`「${app.label}」窗口模式已切换`, `Window mode updated for "${app.label}"`, this.appLang));
   }
 
   private setAppRefreshRate(app: AndroidAppItem, hz: number): void {
@@ -1686,23 +1821,47 @@ struct Index {
       winH: cur.winH,
     });
     this.prefEpoch += 1;
-    this.showToast(`「${app.label}」刷新率已设为 ${hz}Hz`);
+    this.showToast(tr(`「${app.label}」刷新率已设为 ${hz}Hz`, `Refresh rate set to ${hz}Hz for "${app.label}"`, this.appLang));
   }
 
   @Builder
   private appCardSettingsMenuBuilder(app: AndroidAppItem) {
     Menu() {
-      MenuItem({ content: this.getAppPref(app).mode === 'adaptive' ? '✓ 自由适配尺寸' : '自由适配尺寸' })
+      MenuItem({
+        content: this.getAppPref(app).mode === 'adaptive'
+          ? tr('✓ 自由适配尺寸', '✓ Adaptive Free Resize', this.appLang)
+          : tr('自由适配尺寸', 'Adaptive Free Resize', this.appLang)
+      })
         .onClick(() => { this.setAppWindowMode(app, 'adaptive'); })
-      MenuItem({ content: this.getAppPref(app).mode === 'fixed_portrait' ? '✓ 兼容竖屏 (9:16)' : '兼容竖屏 (9:16)' })
+      MenuItem({
+        content: this.getAppPref(app).mode === 'fixed_portrait'
+          ? tr('✓ 兼容竖屏 (9:16)', '✓ Compat Portrait (9:16)', this.appLang)
+          : tr('兼容竖屏 (9:16)', 'Compat Portrait (9:16)', this.appLang)
+      })
         .onClick(() => { this.setAppWindowMode(app, 'fixed_portrait'); })
-      MenuItem({ content: this.getAppPref(app).mode === 'fixed_landscape' ? '✓ 兼容横屏 (16:9)' : '兼容横屏 (16:9)' })
+      MenuItem({
+        content: this.getAppPref(app).mode === 'fixed_landscape'
+          ? tr('✓ 兼容横屏 (16:9)', '✓ Compat Landscape (16:9)', this.appLang)
+          : tr('兼容横屏 (16:9)', 'Compat Landscape (16:9)', this.appLang)
+      })
         .onClick(() => { this.setAppWindowMode(app, 'fixed_landscape'); })
-      MenuItem({ content: this.getAppPref(app).refreshRate === 120 ? '✓ 120Hz 高刷（低延迟）' : '120Hz 高刷（低延迟）' })
+      MenuItem({
+        content: this.getAppPref(app).refreshRate === 120
+          ? tr('✓ 120Hz 高刷（低延迟）', '✓ 120Hz High Refresh', this.appLang)
+          : tr('120Hz 高刷（低延迟）', '120Hz High Refresh', this.appLang)
+      })
         .onClick(() => { this.setAppRefreshRate(app, 120); })
-      MenuItem({ content: this.getAppPref(app).refreshRate === 90 ? '✓ 90Hz 均衡' : '90Hz 均衡' })
+      MenuItem({
+        content: this.getAppPref(app).refreshRate === 90
+          ? tr('✓ 90Hz 均衡', '✓ 90Hz Balanced', this.appLang)
+          : tr('90Hz 均衡', '90Hz Balanced', this.appLang)
+      })
         .onClick(() => { this.setAppRefreshRate(app, 90); })
-      MenuItem({ content: this.getAppPref(app).refreshRate === 60 ? '✓ 60Hz 省电' : '60Hz 省电' })
+      MenuItem({
+        content: this.getAppPref(app).refreshRate === 60
+          ? tr('✓ 60Hz 省电', '✓ 60Hz Power Saving', this.appLang)
+          : tr('60Hz 省电', '60Hz Power Saving', this.appLang)
+      })
         .onClick(() => { this.setAppRefreshRate(app, 60); })
     }
   }
@@ -1735,8 +1894,12 @@ struct Index {
       winH: nextH,
     });
     this.prefEpoch += 1;
-    const lbl: string = nextMode === 'adaptive' ? '自由窗口' : (nextMode === 'fixed_landscape' ? '固定横屏' : '固定竖屏');
-    this.showToast(`${app.label}：已设为${lbl}`);
+    const lbl: string = nextMode === 'adaptive'
+      ? tr('自由窗口', 'Adaptive Window', this.appLang)
+      : (nextMode === 'fixed_landscape'
+        ? tr('固定横屏', 'Fixed Landscape', this.appLang)
+        : tr('固定竖屏', 'Fixed Portrait', this.appLang));
+    this.showToast(tr(`${app.label}：已设为${lbl}`, `${app.label}: set to ${lbl}`, this.appLang));
   }
 
   private async toggleDesktopShortcut(app: AndroidAppItem): Promise<void> {
@@ -1756,9 +1919,13 @@ struct Index {
 
   private getAppsColumnsTemplate(): string {
     if (this.bp === 'sm') return '1fr 1fr';
-    if (this.bp === 'md') return '1fr 1fr 1fr 1fr';
-    if (this.winWidthVp >= 1220) return '1fr 1fr 1fr 1fr 1fr 1fr';
-    return '1fr 1fr 1fr 1fr 1fr';
+    const railW: number = this.bp === 'md' ? 72 : ControlSize.NAV_RAIL_W;
+    const availW: number = this.winWidthVp - railW - (Spacing.XL * 2);
+    if (availW < 560) return '1fr 1fr';
+    if (availW < 750) return '1fr 1fr 1fr';
+    if (availW < 950) return '1fr 1fr 1fr 1fr';
+    if (availW < 1160) return '1fr 1fr 1fr 1fr 1fr';
+    return '1fr 1fr 1fr 1fr 1fr 1fr';
   }
 
   private computeSheetWidth(preferred: number): Dimension {
@@ -1810,15 +1977,19 @@ struct Index {
       }
     }
     if (runningNow && updated.diskLimitGb !== prevDiskGb) {
-      this.showToast(`已保存存储容量（${updated.diskLimitGb} GB），重启设备后无损生效`);
+      this.showToast(tr(
+        `已保存存储容量（${updated.diskLimitGb} GB），重启设备后无损生效`,
+        `Storage limit (${updated.diskLimitGb} GB) saved; restart device to apply`,
+        this.appLang
+      ));
     } else if (runningNow && updated.arm32TranslatorMode !== prevTransMode) {
-      this.showToast('已保存 32 位兼容策略，重启设备后生效');
+      this.showToast(tr('已保存 32 位兼容策略，重启设备后生效', '32-bit compatibility saved; restart device to apply', this.appLang));
     } else if (prevGmsMode !== 'full' && updated.gmsMode === 'full') {
-      this.showToast('已启用完整 Google 服务：启动设备后可在「设置 → 其他」完成认证');
+      this.showToast(tr('已启用完整 Google 服务：启动设备后可在「设置 → 其他」完成认证', 'Full GMS enabled: certify in Settings -> Other after starting device', this.appLang));
     } else if (prevGmsMode !== 'microg' && updated.gmsMode === 'microg') {
-      this.showToast('已切换为轻量兼容服务（重启设备生效）');
+      this.showToast(tr('已切换为轻量兼容服务（重启设备生效）', 'Switched to lightweight microG (restart device to apply)', this.appLang));
     } else {
-      this.showToast(`已保存「${updated.name}」设置`);
+      this.showToast(tr(`已保存「${updated.name}」设置`, `Saved settings for "${updated.name}"`, this.appLang));
     }
   }
 
@@ -1834,9 +2005,13 @@ struct Index {
         const created: DeviceInstance[] = instanceManager.createInstances(this.getSandboxFilesDir(), opts);
         this.reloadInstances(true);
         if (opts.baseImageId === 'aosp14_play') {
-          this.showToast(`已创建 ${created.length} 台设备（Play 镜像适配中，当前使用标准版启动）`);
+          this.showToast(tr(
+            `已创建 ${created.length} 台设备（Play 镜像适配中，当前使用标准版启动）`,
+            `Created ${created.length} device(s) (Play image adapting; using Standard for now)`,
+            this.appLang
+          ));
         } else {
-          this.showToast(`已成功创建 ${created.length} 台新设备`);
+          this.showToast(tr(`已成功创建 ${created.length} 台新设备`, `Created ${created.length} new device(s)`, this.appLang));
         }
       },
       onCancel: () => {
@@ -1880,28 +2055,29 @@ struct Index {
 
   private async refreshGmsPlayCacheAndRestart(inst: DeviceInstance | undefined, restartAfter: boolean): Promise<void> {
     if (!this.running) {
-      this.showToast('容器未运行，请先启动设备');
+      this.showToast(tr('容器未运行，请先启动设备', 'Device is not running — please start it first', this.appLang));
       return;
     }
-    this.showToast('正在清理 Google Play 商店与服务缓存（保留 GSF ID）...');
+    this.showToast(tr('正在清理 Google Play 商店与服务缓存（保留 GSF ID）...', 'Clearing Google Play cache (keeping GSF ID)...', this.appLang));
     try {
       const res: string = await native.resetGmsPlayCacheAsync();
       if (res !== 'OK') {
-        this.showToast(`刷新失败：${res}`);
+        this.showToast(tr(`刷新失败：${res}`, `Refresh failed: ${res}`, this.appLang));
         return;
       }
       this.showGmsRegisterSheet = false;
       if (restartAfter && inst) {
-        this.showToast('已刷新 Play 服务缓存，正在重启 Android 设备以生效...');
+        this.showToast(tr('已刷新 Play 服务缓存，正在重启 Android 设备以生效...', 'Play cache refreshed, restarting Android device...', this.appLang));
         this.running = false;
         this.wmAgentReady = false;
         await native.stopContainerAsync();
         this.startDeviceInstance(inst, 'full');
       } else {
-        this.showToast('已清理 Play 服务旧认证缓存，请重启设备后重新打开 Play 商店');
+        this.showToast(tr('已清理 Play 服务旧认证缓存，请重启设备后重新打开 Play 商店', 'Play auth cache cleared; restart device and reopen Play Store', this.appLang));
       }
     } catch (err) {
-      this.showToast(`刷新异常：${String(err)}`);
+      hilog.warn(0x0000, TAG, 'refreshGmsPlayCacheAndRestart failed: %{public}s', String(err));
+      this.showToast(tr('刷新缓存失败，请重试', 'Failed to refresh cache, please retry', this.appLang));
     }
   }
 
@@ -1989,7 +2165,7 @@ struct Index {
         notificationBridge.setEnabled(next.bridgeNotifications !== false);
         instanceManager.saveGlobalSettings(this.getSandboxFilesDir(), next);
         this.reloadInstances(true);
-        this.showToast('全局设置已保存');
+        this.showToast(tr('全局设置已保存', 'Global settings saved', this.appLang));
       },
       onCancel: () => {
         this.showGlobalSettingsSheet = false;
@@ -2014,7 +2190,7 @@ struct Index {
       // Compact segmented switcher between Global Emulator Settings and Active Device Settings
       Row({ space: Spacing.SM }) {
         Row({ space: Spacing.XS }) {
-          Button('通用设置', { type: ButtonType.Normal })
+          Button(tr('通用设置', 'General', this.appLang), { type: ButtonType.Normal })
             .layoutWeight(1)
             .height(32)
             .borderRadius(16)
@@ -2029,7 +2205,7 @@ struct Index {
               });
             })
 
-          Button('设备设置', { type: ButtonType.Normal })
+          Button(tr('设备设置', 'Device', this.appLang), { type: ButtonType.Normal })
             .layoutWeight(1)
             .height(32)
             .borderRadius(16)
@@ -2101,7 +2277,7 @@ struct Index {
               this.globalSettings = next;
               instanceManager.saveGlobalSettings(this.getSandboxFilesDir(), next);
               this.reloadInstances(true);
-              this.showToast('全局设置已保存');
+              this.showToast(tr('全局设置已保存', 'Global settings saved', this.appLang));
             },
             onCancel: () => {
               this.switchNavAnimated('devices');
@@ -2124,13 +2300,13 @@ struct Index {
   @Builder
   private sortMenuBuilder() {
     Menu() {
-      MenuItem({ content: '按编号排序' })
+      MenuItem({ content: tr('按编号排序', 'Sort by Index', this.appLang) })
         .selected(this.sortBy === 'index')
         .onClick(() => { this.updateSort('index'); })
-      MenuItem({ content: '按创建时间排序' })
+      MenuItem({ content: tr('按创建时间排序', 'Sort by Created Time', this.appLang) })
         .selected(this.sortBy === 'time')
         .onClick(() => { this.updateSort('time'); })
-      MenuItem({ content: '按名称排序' })
+      MenuItem({ content: tr('按名称排序', 'Sort by Name', this.appLang) })
         .selected(this.sortBy === 'name')
         .onClick(() => { this.updateSort('name'); })
     }
@@ -2139,9 +2315,9 @@ struct Index {
   @Builder
   private batchMoreMenuBuilder() {
     Menu() {
-      MenuItem({ content: '批量清理缓存' })
+      MenuItem({ content: tr('批量清理缓存', 'Batch Clean Cache', this.appLang) })
         .onClick(() => { this.batchCleanSelected(); })
-      MenuItem({ content: '批量删除所选设备' })
+      MenuItem({ content: tr('批量删除所选设备', 'Delete Selected Devices', this.appLang) })
         .onClick(() => { this.batchDeleteSelected(); })
     }
   }
@@ -2149,10 +2325,10 @@ struct Index {
   @Builder
   private deviceMoreMenuBuilder(inst: DeviceInstance) {
     Menu() {
-      MenuItem({ content: '设备设置' })
+      MenuItem({ content: tr('设备设置', 'Device Settings', this.appLang) })
         .onClick(() => { this.openDeviceSettingsSheet(inst); })
       if (inst.runMode === 'multiwindow') {
-        MenuItem({ content: '打开应用列表' })
+        MenuItem({ content: tr('打开应用列表', 'Open Apps', this.appLang) })
           .onClick(() => {
             if (!this.isInstanceRunning(inst)) {
               this.startDeviceInstance(inst, 'full');
@@ -2160,7 +2336,7 @@ struct Index {
               this.switchNavAnimated('apps');
             }
           })
-        MenuItem({ content: '打开设备桌面（独立窗口）' })
+        MenuItem({ content: tr('打开设备桌面（独立窗口）', 'Open Desktop (Window)', this.appLang) })
           .onClick(() => {
             if (!this.isInstanceRunning(inst)) {
               this.startDeviceInstance(inst, 'full');
@@ -2169,10 +2345,10 @@ struct Index {
           })
       } else {
         if (supportsConcurrentRunning()) {
-          MenuItem({ content: '加入多开墙（嵌入管理器）' })
+          MenuItem({ content: tr('加入多开墙（嵌入管理器）', 'Add to Multi-Wall', this.appLang) })
             .onClick(() => { this.startIntoMultiOpenWall(inst); })
         }
-        MenuItem({ content: '在独立窗口打开' })
+        MenuItem({ content: tr('在独立窗口打开', 'Open in Window', this.appLang) })
           .onClick(() => {
             if (!this.isInstanceRunning(inst)) {
               if (!this.isInstanceFirmwareReady(inst)) {
@@ -2187,19 +2363,19 @@ struct Index {
             this.openEmulatorWindow(inst);
           })
       }
-      MenuItem({ content: '磁盘清理' })
+      MenuItem({ content: tr('磁盘清理', 'Clean Cache', this.appLang) })
         .enabled(!this.isInstanceRunning(inst))
         .onClick(() => { this.cleanDeviceDisk(inst); })
-      MenuItem({ content: '重命名' })
+      MenuItem({ content: tr('重命名', 'Rename', this.appLang) })
         .onClick(() => { this.openRenameDialog(inst); })
       if (supportsMultiInstance()) {
-        MenuItem({ content: '复制设备' })
+        MenuItem({ content: tr('复制设备', 'Clone Device', this.appLang) })
           .onClick(() => { this.cloneDeviceInstance(inst); })
       }
-      MenuItem({ content: '备份与还原' })
+      MenuItem({ content: tr('备份与还原', 'Backup & Restore', this.appLang) })
         .onClick(() => { this.openBackupSheet(inst); })
       if (supportsMultiInstance()) {
-        MenuItem({ content: '删除设备' })
+        MenuItem({ content: tr('删除设备', 'Delete Device', this.appLang) })
           .enabled(inst.id !== 'inst_0' && !this.isInstanceRunning(inst))
           .onClick(() => { this.confirmDeleteDevice(inst); })
       }
@@ -2334,23 +2510,27 @@ struct Index {
               Circle({ width: 6, height: 6 })
                 .fill(
                   this.isInstanceRunning(inst)
-                    ? (this.paused ? $r('sys.color.alert') : $r('sys.color.confirm'))
+                    ? (this.isInstancePaused(inst.id) ? $r('sys.color.alert') : $r('sys.color.confirm'))
                     : $r('sys.color.font_fourth')
                 )
               Text(
                 this.isInstanceRunning(inst)
-                  ? (this.paused ? '已暂停' : (this.wmAgentReady ? '运行中' : '启动中'))
-                  : '未开机'
+                  ? (this.isInstancePaused(inst.id)
+                    ? tr('已暂停', 'Paused', this.appLang)
+                    : (this.isInstanceWmReady(inst.id)
+                      ? tr('运行中', 'Running', this.appLang)
+                      : tr('启动中', 'Starting', this.appLang)))
+                  : tr('未开机', 'Stopped', this.appLang)
               )
                 .fontSize(FontSize.MICRO)
                 .fontColor(
                   this.isInstanceRunning(inst)
-                    ? (this.paused ? $r('sys.color.alert') : $r('sys.color.confirm'))
+                    ? (this.isInstancePaused(inst.id) ? $r('sys.color.alert') : $r('sys.color.confirm'))
                     : $r('sys.color.font_tertiary')
                 )
             }
 
-            Text(formatRunModeLabel(inst.runMode))
+            Text(formatRunModeLabel(inst.runMode, this.appLang))
               .fontSize(FontSize.BADGE)
               .fontWeight(FontWeight.Medium)
               .fontColor(inst.runMode === 'multiwindow' ? $r('sys.color.font_emphasize') : $r('sys.color.font_secondary'))
@@ -2359,7 +2539,7 @@ struct Index {
               .backgroundColor(inst.runMode === 'multiwindow' ? $r('sys.color.comp_emphasize_tertiary') : $r('sys.color.background_secondary'))
 
             if (!this.isInstanceRunning(inst) && !this.isInstanceFirmwareReady(inst)) {
-              Text('未下固件')
+              Text(tr('未下固件', 'No Firmware', this.appLang))
                 .fontSize(FontSize.BADGE)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.alert'))
@@ -2393,9 +2573,9 @@ struct Index {
           space: { main: { value: Spacing.SM - 2, unit: LengthUnit.VP }, cross: { value: Spacing.XS + 2, unit: LengthUnit.VP } }
         }) {
           this.specChip(inst.androidVersion)
-          this.specChip(`${inst.cpuCores} 核`)
+          this.specChip(tr(`${inst.cpuCores} 核`, `${inst.cpuCores} Cores`, this.appLang))
           this.specChip(`${Math.round(inst.memLimitMb / 1024)} GB`)
-          this.specChip(formatGpuModeLabel(inst.gpuMode))
+          this.specChip(formatGpuModeLabel(inst.gpuMode, this.appLang))
           this.specChip(`${inst.refreshRate}Hz`)
           this.specChip(`${inst.width}×${inst.height}`)
         }
@@ -2410,7 +2590,7 @@ struct Index {
               SymbolGlyph(inst.runMode === 'emulator' ? $r('sys.symbol.display') : $r('sys.symbol.square_grid_2x2'))
                 .fontSize(IconSize.SM)
                 .fontColor([$r('sys.color.icon_on_primary')])
-              Text(inst.runMode === 'emulator' ? '进入画面' : '应用中心')
+              Text(inst.runMode === 'emulator' ? tr('进入画面', 'Open Screen', this.appLang) : tr('应用中心', 'Apps', this.appLang))
                 .fontSize(FontSize.CAPTION)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_on_primary'))
@@ -2434,7 +2614,7 @@ struct Index {
               SymbolGlyph($r('sys.symbol.gearshape'))
                 .fontSize(IconSize.SM)
                 .fontColor([$r('sys.color.icon_primary')])
-              Text('设置')
+              Text(tr('设置', 'Settings', this.appLang))
                 .fontSize(FontSize.CAPTION)
                 .fontColor($r('sys.color.font_primary'))
                 .maxLines(1)
@@ -2467,7 +2647,9 @@ struct Index {
               SymbolGlyph(this.isInstanceFirmwareReady(inst) ? $r('sys.symbol.play_fill') : $r('sys.symbol.cloud_and_arrow_down'))
                 .fontSize(IconSize.SM)
                 .fontColor([$r('sys.color.icon_on_primary')])
-              Text(this.isInstanceFirmwareReady(inst) ? '启动设备' : '下载系统固件')
+              Text(this.isInstanceFirmwareReady(inst)
+                ? tr('启动设备', 'Start Device', this.appLang)
+                : tr('下载系统固件', 'Get Firmware', this.appLang))
                 .fontSize(FontSize.CAPTION)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_on_primary'))
@@ -2487,7 +2669,7 @@ struct Index {
               SymbolGlyph($r('sys.symbol.gearshape'))
                 .fontSize(IconSize.SM)
                 .fontColor([$r('sys.color.icon_primary')])
-              Text('设置')
+              Text(tr('设置', 'Settings', this.appLang))
                 .fontSize(FontSize.CAPTION)
                 .fontColor($r('sys.color.font_primary'))
                 .maxLines(1)
@@ -2571,13 +2753,17 @@ struct Index {
           Circle({ width: 6, height: 6 })
             .fill(
               this.isInstanceRunning(inst)
-                ? (this.paused ? '#F59E0B' : '#4ADE80')
+                ? (this.isInstancePaused(inst.id) ? '#F59E0B' : '#4ADE80')
                 : '#94A3B8'
             )
           Text(
             this.isInstanceRunning(inst)
-              ? (this.paused ? '已暂停' : (this.wmAgentReady ? '运行中' : '启动中'))
-              : '未开机'
+              ? (this.isInstancePaused(inst.id)
+                ? tr('已暂停', 'Paused', this.appLang)
+                : (this.isInstanceWmReady(inst.id)
+                  ? tr('运行中', 'Running', this.appLang)
+                  : tr('启动中', 'Starting', this.appLang)))
+              : tr('未开机', 'Stopped', this.appLang)
           )
             .fontSize(FontSize.BADGE)
             .fontColor('#FFFFFF')
@@ -2593,7 +2779,7 @@ struct Index {
       .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
       .onClick(() => {
         if (this.isInstanceRunning(inst)) {
-          this.openEmulatorWindow(inst);
+          this.openDeviceViewport(inst);
         }
       })
 
@@ -2611,19 +2797,25 @@ struct Index {
           if (this.isInstanceRunning(inst)) {
             Row({ space: Spacing.XS }) {
               Circle({ width: 6, height: 6 })
-                .fill(this.paused ? $r('sys.color.alert') : $r('sys.color.confirm'))
-              Text(this.paused ? '已暂停' : (this.wmAgentReady ? '运行中' : '启动中'))
+                .fill(this.isInstancePaused(inst.id) ? $r('sys.color.alert') : $r('sys.color.confirm'))
+              Text(
+                this.isInstancePaused(inst.id)
+                  ? tr('已暂停', 'Paused', this.appLang)
+                  : (this.isInstanceWmReady(inst.id)
+                    ? tr('运行中', 'Running', this.appLang)
+                    : tr('启动中', 'Starting', this.appLang))
+              )
                 .fontSize(FontSize.MICRO)
                 .fontWeight(FontWeight.Medium)
-                .fontColor(this.paused ? $r('sys.color.alert') : $r('sys.color.confirm'))
+                .fontColor(this.isInstancePaused(inst.id) ? $r('sys.color.alert') : $r('sys.color.confirm'))
             }
             .padding({ left: Spacing.SM, right: Spacing.SM, top: 2, bottom: 2 })
             .borderRadius(Radius.MD)
-            .backgroundColor(this.paused ? '#1FED6F21' : '#1F64BB5C')
+            .backgroundColor(this.isInstancePaused(inst.id) ? '#1FED6F21' : '#1F64BB5C')
             .transition(Motion.pillPopTransition())
           }
 
-          Text(formatRunModeLabel(inst.runMode))
+          Text(formatRunModeLabel(inst.runMode, this.appLang))
             .fontSize(FontSize.BADGE)
             .fontWeight(FontWeight.Medium)
             .fontColor(inst.runMode === 'multiwindow' ? $r('sys.color.font_emphasize') : $r('sys.color.font_secondary'))
@@ -2632,7 +2824,7 @@ struct Index {
             .backgroundColor(inst.runMode === 'multiwindow' ? $r('sys.color.comp_emphasize_tertiary') : $r('sys.color.background_secondary'))
 
           if (!this.isInstanceRunning(inst) && !this.isInstanceFirmwareReady(inst)) {
-            Text('未下固件')
+            Text(tr('未下固件', 'No Firmware', this.appLang))
               .fontSize(FontSize.BADGE)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.alert'))
@@ -2648,9 +2840,9 @@ struct Index {
           space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.XS, unit: LengthUnit.VP } }
         }) {
           this.specChip(inst.androidVersion)
-          this.specChip(`${inst.cpuCores} 核`)
+          this.specChip(tr(`${inst.cpuCores} 核`, `${inst.cpuCores} Cores`, this.appLang))
           this.specChip(formatMbToGb(inst.memLimitMb))
-          this.specChip(formatGpuModeLabel(inst.gpuMode))
+          this.specChip(formatGpuModeLabel(inst.gpuMode, this.appLang))
           this.specChip(`${inst.refreshRate}Hz`)
         }
         .width('100%')
@@ -2658,8 +2850,14 @@ struct Index {
         Text(
           `${inst.width}×${inst.height} · ${inst.dpi} DPI` +
           (this.isInstanceRunning(inst)
-            ? ` · ${this.fps} FPS · 内存 ${this.memMb} MB`
-            : (inst.useSharedApps ? ' · 独立空间 · 已启用共享应用' : ' · 独立存储空间'))
+            ? tr(
+              ` · ${this.getInstanceFps(inst.id)} FPS · 内存 ${this.getInstanceMemMb(inst.id)} MB`,
+              ` · ${this.getInstanceFps(inst.id)} FPS · RAM ${this.getInstanceMemMb(inst.id)} MB`,
+              this.appLang
+            )
+            : (inst.useSharedApps
+              ? tr(' · 独立空间 · 已启用共享应用', ' · Isolated · Shared Apps On', this.appLang)
+              : tr(' · 独立存储空间', ' · Isolated Storage', this.appLang)))
         )
           .fontSize(FontSize.CAPTION)
           .fontColor($r('sys.color.font_tertiary'))
@@ -2678,7 +2876,7 @@ struct Index {
                 SymbolGlyph(inst.runMode === 'emulator' ? $r('sys.symbol.display') : $r('sys.symbol.square_grid_2x2'))
                   .fontSize(IconSize.SM)
                   .fontColor([$r('sys.color.icon_on_primary')])
-                Text(inst.runMode === 'emulator' ? '进入画面' : '应用中心')
+                Text(inst.runMode === 'emulator' ? tr('进入画面', 'Open Screen', this.appLang) : tr('应用中心', 'Apps', this.appLang))
                   .fontSize(FontSize.CAPTION)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('sys.color.font_on_primary'))
@@ -2728,13 +2926,13 @@ struct Index {
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
           .onClick(() => {
             native.trimMemory();
-            this.showToast('正在释放闲置缓存内存...');
+            this.showToast(tr('正在释放闲置缓存内存...', 'Trimming idle cached memory...', this.appLang));
           })
 
           Button({ type: ButtonType.Circle }) {
-            SymbolGlyph(this.paused ? $r('sys.symbol.play_fill') : $r('sys.symbol.pause_fill'))
+            SymbolGlyph(this.isInstancePaused(inst.id) ? $r('sys.symbol.play_fill') : $r('sys.symbol.pause_fill'))
               .fontSize(IconSize.SM)
-              .fontColor([this.paused ? $r('sys.color.confirm') : $r('sys.color.alert')])
+              .fontColor([this.isInstancePaused(inst.id) ? $r('sys.color.confirm') : $r('sys.color.alert')])
           }
           .width(ControlSize.BTN_MD)
           .height(ControlSize.BTN_MD)
@@ -2742,7 +2940,7 @@ struct Index {
           .hoverEffect(HoverEffect.Highlight)
           .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
           .onClick(() => {
-            this.statusText = native.setPaused(!this.paused);
+            this.togglePauseInstance(inst);
           })
 
           Button({ type: ButtonType.Circle }) {
@@ -2837,12 +3035,12 @@ struct Index {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
 
-      Text(`${inst.androidVersion} · ${inst.cpuCores}核 ${formatMbToGb(inst.memLimitMb)} · ${formatGpuModeLabel(inst.gpuMode)} · ${inst.refreshRate}Hz`)
+      Text(`${inst.androidVersion} · ${tr(`${inst.cpuCores}核`, `${inst.cpuCores}C`, this.appLang)} ${formatMbToGb(inst.memLimitMb)} · ${formatGpuModeLabel(inst.gpuMode, this.appLang)} · ${inst.refreshRate}Hz`)
         .fontSize(FontSize.CAPTION)
         .fontColor($r('sys.color.font_tertiary'))
 
       if (this.isInstanceRunning(inst)) {
-        Button('打开', { type: ButtonType.Capsule })
+        Button(tr('打开', 'Open', this.appLang), { type: ButtonType.Capsule })
           .height(ControlSize.BTN_SM)
           .padding({ left: Spacing.MD, right: Spacing.MD })
           .fontSize(FontSize.CAPTION)
@@ -2924,7 +3122,7 @@ struct Index {
                   SymbolGlyph($r('sys.symbol.plus'))
                     .fontSize(IconSize.SM)
                     .fontColor([$r('sys.color.icon_on_primary')])
-                  Text(this.bp === 'sm' ? '新建' : '新建设备')
+                  Text(this.bp === 'sm' ? tr('新建', 'New', this.appLang) : tr('新建设备', 'New Device', this.appLang))
                     .fontSize(FontSize.BODY_MD)
                     .fontWeight(FontWeight.Medium)
                     .fontColor($r('sys.color.font_on_primary'))
@@ -2944,7 +3142,7 @@ struct Index {
                   SymbolGlyph($r('sys.symbol.checkmark_square'))
                     .fontSize(IconSize.SM)
                     .fontColor([$r('sys.color.icon_primary')])
-                  Text(this.bp === 'sm' ? '批量' : '批量操作')
+                  Text(this.bp === 'sm' ? tr('批量', 'Batch', this.appLang) : tr('批量操作', 'Batch', this.appLang))
                     .fontSize(FontSize.BODY_MD)
                     .fontColor($r('sys.color.font_primary'))
                 }
@@ -2964,7 +3162,7 @@ struct Index {
                   SymbolGlyph($r('sys.symbol.square_grid_2x2'))
                     .fontSize(IconSize.SM)
                     .fontColor([$r('sys.color.icon_emphasize')])
-                  Text(this.bp === 'sm' ? '共享库' : '共享应用库')
+                  Text(this.bp === 'sm' ? tr('共享库', 'Shared', this.appLang) : tr('共享应用库', 'Shared Apps', this.appLang))
                     .fontSize(FontSize.BODY_MD)
                     .fontColor($r('sys.color.font_primary'))
                 }
@@ -2993,7 +3191,7 @@ struct Index {
                   SymbolGlyph($r('sys.symbol.cloud_and_arrow_down'))
                     .fontSize(IconSize.SM)
                     .fontColor([$r('sys.color.icon_emphasize')])
-                  Text(this.bp === 'sm' ? '固件' : '系统固件')
+                  Text(this.bp === 'sm' ? tr('固件', 'Firmware', this.appLang) : tr('系统固件', 'Firmware', this.appLang))
                     .fontSize(FontSize.BODY_MD)
                     .fontColor($r('sys.color.font_primary'))
                 }
@@ -3023,7 +3221,7 @@ struct Index {
                     SymbolGlyph($r('sys.symbol.power'))
                       .fontSize(IconSize.SM)
                       .fontColor([$r('sys.color.warning')])
-                    Text(`全部停止 (${this.getRunningInstanceCount()})`)
+                    Text(tr(`全部停止 (${this.getRunningInstanceCount()})`, `Stop All (${this.getRunningInstanceCount()})`, this.appLang))
                       .fontSize(FontSize.BODY_MD)
                       .fontColor($r('sys.color.warning'))
                   }
@@ -3038,28 +3236,6 @@ struct Index {
                 })
               }
             }
-
-            if (isSystemFreeformWindow() && this.getRunningInstanceCount() >= 2) {
-              Button({ type: ButtonType.Capsule }) {
-                Row({ space: Spacing.XS + 2 }) {
-                  SymbolGlyph($r('sys.symbol.rectangle_split_2x1'))
-                    .fontSize(IconSize.SM)
-                    .fontColor([$r('sys.color.icon_primary')])
-                  Text('排列窗口')
-                    .fontSize(FontSize.BODY_MD)
-                    .fontColor($r('sys.color.font_primary'))
-                }
-              }
-              .height(ControlSize.BTN_MD)
-              .padding({ left: Spacing.MD, right: Spacing.MD })
-              .backgroundColor($r('sys.color.comp_background_primary'))
-              .border({ width: 0.6, color: $r('sys.color.comp_divider') })
-              .hoverEffect(HoverEffect.Highlight)
-              .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-              .onClick(() => {
-                this.handleArrangeWindows();
-              })
-            }
           }
 
           Row({ space: Spacing.SM }) {
@@ -3068,7 +3244,11 @@ struct Index {
                 SymbolGlyph($r('sys.symbol.sort'))
                   .fontSize(IconSize.SM)
                   .fontColor([$r('sys.color.icon_secondary')])
-                Text(this.sortBy === 'time' ? '按时间' : (this.sortBy === 'name' ? '按名称' : '按编号'))
+                Text(this.sortBy === 'time'
+                  ? tr('按时间', 'By Time', this.appLang)
+                  : (this.sortBy === 'name'
+                    ? tr('按名称', 'By Name', this.appLang)
+                    : tr('按编号', 'By Index', this.appLang)))
                   .fontSize(FontSize.CAPTION)
                   .fontColor($r('sys.color.font_secondary'))
                 SymbolGlyph($r('sys.symbol.chevron_down'))
@@ -3152,14 +3332,14 @@ struct Index {
                 .onChange(() => {
                   this.toggleSelectAll();
                 })
-              Text(`全选 (${this.selectedIds.length}/${this.instances.length})`)
+              Text(tr(`全选 (${this.selectedIds.length}/${this.instances.length})`, `Select All (${this.selectedIds.length}/${this.instances.length})`, this.appLang))
                 .fontSize(FontSize.BODY_MD)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_primary'))
             }
             .onClick(() => { this.toggleSelectAll(); })
 
-            Button('启动', { type: ButtonType.Capsule })
+            Button(tr('启动', 'Start', this.appLang), { type: ButtonType.Capsule })
               .height(ControlSize.BTN_SM)
               .padding({ left: Spacing.MD, right: Spacing.MD })
               .fontSize(FontSize.CAPTION)
@@ -3172,7 +3352,7 @@ struct Index {
                 this.batchStartSelected();
               })
 
-            Button('关闭', { type: ButtonType.Capsule })
+            Button(tr('关闭', 'Stop', this.appLang), { type: ButtonType.Capsule })
               .height(ControlSize.BTN_SM)
               .padding({ left: Spacing.MD, right: Spacing.MD })
               .fontSize(FontSize.CAPTION)
@@ -3186,7 +3366,7 @@ struct Index {
 
             Button({ type: ButtonType.Capsule }) {
               Row({ space: Spacing.XS }) {
-                Text('更多')
+                Text(tr('更多', 'More', this.appLang))
                   .fontSize(FontSize.CAPTION)
                   .fontColor($r('sys.color.font_primary'))
                 SymbolGlyph($r('sys.symbol.chevron_down'))
@@ -3202,7 +3382,7 @@ struct Index {
             .bindMenu(this.batchMoreMenuBuilder())
           }
 
-          Button('取消批量', { type: ButtonType.Capsule })
+          Button(tr('取消批量', 'Done', this.appLang), { type: ButtonType.Capsule })
             .height(ControlSize.BTN_SM)
             .padding({ left: Spacing.MD, right: Spacing.MD })
             .fontSize(FontSize.CAPTION)
@@ -3234,7 +3414,7 @@ struct Index {
               .transition(Motion.cardTransition())
             },
             (inst: DeviceInstance): string =>
-              `g_${inst.id}_${inst.name}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.paused ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.bp}_${this.fwEpoch}`
+              `g_${inst.id}_${inst.name}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.isInstancePaused(inst.id) ? 1 : 0}_${this.isInstanceWmReady(inst.id) ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.bp}_${this.fwEpoch}_${this.appLang}`
           )
         }
         .columnsTemplate('1fr 1fr')
@@ -3263,7 +3443,7 @@ struct Index {
               .transition(Motion.cardTransition())
             },
             (inst: DeviceInstance): string =>
-              `${inst.id}_${inst.name}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.paused ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.viewMode}_${this.bp}_${this.fwEpoch}`
+              `${inst.id}_${inst.name}_${inst.runMode}_${inst.gpuMode}_${inst.refreshRate}_${inst.cpuCores}_${inst.memLimitMb}_${this.isInstanceRunning(inst) ? 1 : 0}_${this.isInstancePaused(inst.id) ? 1 : 0}_${this.isInstanceWmReady(inst.id) ? 1 : 0}_${this.batchMode ? 1 : 0}_${this.selectedIds.length}_${this.viewMode}_${this.bp}_${this.fwEpoch}_${this.appLang}`
           )
         }
         .width('100%')
@@ -3285,129 +3465,158 @@ struct Index {
   }
 
   @Builder
-  private appsWorkspace() {
-    Column({ space: this.bp === 'sm' ? Spacing.MD : Spacing.LG }) {
-      Flex({
-        wrap: FlexWrap.Wrap,
-        alignItems: ItemAlign.Center,
-        space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
-      }) {
-        Row({ space: Spacing.SM }) {
-          SymbolGlyph($r('sys.symbol.magnifyingglass'))
+  private appsSearchInputBox() {
+    Row({ space: Spacing.SM }) {
+      SymbolGlyph($r('sys.symbol.magnifyingglass'))
+        .fontSize(IconSize.SM)
+        .fontColor([$r('sys.color.icon_tertiary')])
+      TextInput({
+        placeholder: tr('搜索应用名称或包名...', 'Search apps or packages...', this.appLang),
+        text: this.searchQuery
+      })
+        .layoutWeight(1)
+        .height(ControlSize.INPUT_H)
+        .fontSize(FontSize.BODY_MD)
+        .fontColor($r('sys.color.font_primary'))
+        .placeholderColor($r('sys.color.font_tertiary'))
+        .backgroundColor(Color.Transparent)
+        .padding({ left: 0, right: 0 })
+        .onChange((val: string) => {
+          this.searchQuery = val;
+        })
+    }
+    .width('100%')
+    .height(ControlSize.BTN_MD)
+    .padding({ left: Spacing.LG, right: Spacing.MD })
+    .borderRadius(Radius.CAPSULE)
+    .backgroundColor($r('sys.color.comp_background_primary'))
+    .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  private appsFilterActionGroup() {
+    Row({ space: Spacing.SM }) {
+      Row({ space: Spacing.XS }) {
+        Button(tr('全部', 'All', this.appLang), { type: ButtonType.Normal })
+          .height(28)
+          .padding({ left: Spacing.MD, right: Spacing.MD })
+          .borderRadius(14)
+          .fontSize(FontSize.CAPTION)
+          .fontColor(this.appFilter === 'all' ? $r('sys.color.font_on_primary') : $r('sys.color.font_secondary'))
+          .backgroundColor(this.appFilter === 'all' ? $r('sys.color.brand') : Color.Transparent)
+          .animation({ duration: Motion.DUR_MICRO, curve: Motion.STD_CURVE })
+          .onClick(() => {
+            this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => { this.appFilter = 'all'; });
+          })
+        Button(tr('第三方', 'User', this.appLang), { type: ButtonType.Normal })
+          .height(28)
+          .padding({ left: Spacing.MD, right: Spacing.MD })
+          .borderRadius(14)
+          .fontSize(FontSize.CAPTION)
+          .fontColor(this.appFilter === 'user' ? $r('sys.color.font_on_primary') : $r('sys.color.font_secondary'))
+          .backgroundColor(this.appFilter === 'user' ? $r('sys.color.brand') : Color.Transparent)
+          .animation({ duration: Motion.DUR_MICRO, curve: Motion.STD_CURVE })
+          .onClick(() => {
+            this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => { this.appFilter = 'user'; });
+          })
+        Button(tr('系统', 'System', this.appLang), { type: ButtonType.Normal })
+          .height(28)
+          .padding({ left: Spacing.MD, right: Spacing.MD })
+          .borderRadius(14)
+          .fontSize(FontSize.CAPTION)
+          .fontColor(this.appFilter === 'system' ? $r('sys.color.font_on_primary') : $r('sys.color.font_secondary'))
+          .backgroundColor(this.appFilter === 'system' ? $r('sys.color.brand') : Color.Transparent)
+          .animation({ duration: Motion.DUR_MICRO, curve: Motion.STD_CURVE })
+          .onClick(() => {
+            this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => { this.appFilter = 'system'; });
+          })
+      }
+      .padding(3)
+      .borderRadius(Radius.CAPSULE)
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+
+      if (this.bp === 'sm') {
+        Blank()
+      }
+
+      Button({ type: ButtonType.Capsule }) {
+        Row({ space: Spacing.XS + 2 }) {
+          SymbolGlyph($r('sys.symbol.plus_square'))
             .fontSize(IconSize.SM)
-            .fontColor([$r('sys.color.icon_tertiary')])
-          TextInput({ placeholder: this.bp === 'sm' ? '搜索应用...' : '搜索已安装的 Android 应用名称或包名...', text: this.searchQuery })
-            .layoutWeight(1)
-            .height(ControlSize.INPUT_H)
-            .fontSize(FontSize.BODY_MD)
-            .fontColor($r('sys.color.font_primary'))
-            .placeholderColor($r('sys.color.font_tertiary'))
-            .backgroundColor(Color.Transparent)
-            .padding({ left: 0, right: 0 })
-            .onChange((val: string) => {
-              this.searchQuery = val;
-            })
-        }
-        .width(this.bp === 'sm' ? '100%' : undefined)
-        .flexGrow(this.bp === 'sm' ? 0 : 1)
-        .constraintSize({ minWidth: 200 })
-        .height(ControlSize.BTN_MD)
-        .padding({ left: Spacing.LG, right: Spacing.MD })
-        .borderRadius(Radius.CAPSULE)
-        .backgroundColor($r('sys.color.comp_background_primary'))
-        .border({ width: 0.6, color: $r('sys.color.comp_divider') })
-        .alignItems(VerticalAlign.Center)
-
-        Row({ space: Spacing.SM }) {
-          Row({ space: Spacing.XS }) {
-            Button('全部', { type: ButtonType.Normal })
-              .height(28)
-              .padding({ left: Spacing.MD, right: Spacing.MD })
-              .borderRadius(14)
+            .fontColor([this.running ? $r('sys.color.icon_emphasize') : $r('sys.color.icon_tertiary')])
+          if (this.bp !== 'sm') {
+            Text(this.installingApk
+              ? tr('安装中...', 'Installing...', this.appLang)
+              : tr('安装 APK', 'Install APK', this.appLang))
               .fontSize(FontSize.CAPTION)
-              .fontColor(this.appFilter === 'all' ? $r('sys.color.font_on_primary') : $r('sys.color.font_secondary'))
-              .backgroundColor(this.appFilter === 'all' ? $r('sys.color.brand') : Color.Transparent)
-              .animation({ duration: Motion.DUR_MICRO, curve: Motion.STD_CURVE })
-              .onClick(() => {
-                this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => { this.appFilter = 'all'; });
-              })
-            Button('第三方', { type: ButtonType.Normal })
-              .height(28)
-              .padding({ left: Spacing.MD, right: Spacing.MD })
-              .borderRadius(14)
-              .fontSize(FontSize.CAPTION)
-              .fontColor(this.appFilter === 'user' ? $r('sys.color.font_on_primary') : $r('sys.color.font_secondary'))
-              .backgroundColor(this.appFilter === 'user' ? $r('sys.color.brand') : Color.Transparent)
-              .animation({ duration: Motion.DUR_MICRO, curve: Motion.STD_CURVE })
-              .onClick(() => {
-                this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => { this.appFilter = 'user'; });
-              })
-            Button('系统', { type: ButtonType.Normal })
-              .height(28)
-              .padding({ left: Spacing.MD, right: Spacing.MD })
-              .borderRadius(14)
-              .fontSize(FontSize.CAPTION)
-              .fontColor(this.appFilter === 'system' ? $r('sys.color.font_on_primary') : $r('sys.color.font_secondary'))
-              .backgroundColor(this.appFilter === 'system' ? $r('sys.color.brand') : Color.Transparent)
-              .animation({ duration: Motion.DUR_MICRO, curve: Motion.STD_CURVE })
-              .onClick(() => {
-                this.runAnimated(Motion.SPRING_SNAPPY, Motion.DUR_SHORT, () => { this.appFilter = 'system'; });
-              })
+              .fontColor(this.running ? $r('sys.color.font_emphasize') : $r('sys.color.font_tertiary'))
           }
-          .padding(3)
-          .borderRadius(Radius.CAPSULE)
-          .backgroundColor($r('sys.color.comp_background_primary'))
-          .border({ width: 0.6, color: $r('sys.color.comp_divider') })
-
-          Button({ type: ButtonType.Capsule }) {
-            Row({ space: Spacing.XS + 2 }) {
-              SymbolGlyph($r('sys.symbol.plus_square'))
-                .fontSize(IconSize.SM)
-                .fontColor([this.running ? $r('sys.color.icon_emphasize') : $r('sys.color.icon_tertiary')])
-              if (this.bp !== 'sm') {
-                Text(this.installingApk ? '安装中...' : '安装 APK')
-                  .fontSize(FontSize.CAPTION)
-                  .fontColor(this.running ? $r('sys.color.font_emphasize') : $r('sys.color.font_tertiary'))
-              }
-            }
-          }
-          .height(ControlSize.BTN_MD)
-          .padding({ left: Spacing.MD, right: Spacing.MD })
-          .backgroundColor($r('sys.color.comp_background_primary'))
-          .border({ width: 0.6, color: $r('sys.color.comp_divider') })
-          .enabled(this.running && !this.installingApk)
-          .opacity(this.running ? 1.0 : 0.55)
-          .hoverEffect(HoverEffect.Highlight)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-          .onClick(() => {
-            this.pickAndInstallOfflineApk();
-          })
-
-          Button({ type: ButtonType.Capsule }) {
-            Row({ space: Spacing.XS + 2 }) {
-              SymbolGlyph($r('sys.symbol.arrow_clockwise'))
-                .fontSize(IconSize.SM)
-                .fontColor([$r('sys.color.icon_primary')])
-              if (this.bp !== 'sm') {
-                Text('刷新')
-                  .fontSize(FontSize.CAPTION)
-                  .fontColor($r('sys.color.font_primary'))
-              }
-            }
-          }
-          .height(ControlSize.BTN_MD)
-          .padding({ left: Spacing.MD, right: Spacing.MD })
-          .backgroundColor($r('sys.color.comp_background_primary'))
-          .border({ width: 0.6, color: $r('sys.color.comp_divider') })
-          .enabled(this.wmAgentReady && !this.loadingApps)
-          .hoverEffect(HoverEffect.Highlight)
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-          .onClick(() => {
-            this.refreshApps(true);
-          })
         }
       }
-      .width('100%')
+      .height(ControlSize.BTN_MD)
+      .padding({ left: Spacing.MD, right: Spacing.MD })
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+      .enabled(this.running && !this.installingApk)
+      .opacity(this.running ? 1.0 : 0.55)
+      .hoverEffect(HoverEffect.Highlight)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+      .onClick(() => {
+        this.pickAndInstallOfflineApk();
+      })
+
+      Button({ type: ButtonType.Capsule }) {
+        Row({ space: Spacing.XS + 2 }) {
+          SymbolGlyph($r('sys.symbol.arrow_clockwise'))
+            .fontSize(IconSize.SM)
+            .fontColor([$r('sys.color.icon_primary')])
+          if (this.bp !== 'sm') {
+            Text(tr('刷新', 'Refresh', this.appLang))
+              .fontSize(FontSize.CAPTION)
+              .fontColor($r('sys.color.font_primary'))
+          }
+        }
+      }
+      .height(ControlSize.BTN_MD)
+      .padding({ left: Spacing.MD, right: Spacing.MD })
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+      .enabled(this.wmAgentReady && !this.loadingApps)
+      .hoverEffect(HoverEffect.Highlight)
+      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+      .onClick(() => {
+        this.refreshApps(true);
+      })
+    }
+    .width(this.bp === 'sm' ? '100%' : undefined)
+    .flexShrink(0)
+    .alignItems(VerticalAlign.Center)
+  }
+
+  @Builder
+  private appsWorkspace() {
+    Column({ space: this.bp === 'sm' ? Spacing.MD : Spacing.LG }) {
+      if (this.bp === 'sm') {
+        Column({ space: Spacing.SM }) {
+          this.appsSearchInputBox()
+          this.appsFilterActionGroup()
+        }
+        .width('100%')
+      } else {
+        Row({ space: Spacing.SM }) {
+          Row() {
+            this.appsSearchInputBox()
+          }
+          .layoutWeight(1)
+          .constraintSize({ minWidth: 160 })
+
+          this.appsFilterActionGroup()
+        }
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
+      }
 
       if (!this.wmAgentReady && this.appList.length > 0) {
         Row({ space: Spacing.SM }) {
@@ -3416,14 +3625,18 @@ struct Index {
               .width(16)
               .height(16)
               .color($r('sys.color.brand'))
-            Text('Android 14 正在启动，即将同步最新应用列表...')
+            Text(tr('Android 14 正在启动，即将同步最新应用列表...', 'Starting Android 14, syncing apps shortly...', this.appLang))
               .fontSize(FontSize.CAPTION)
               .fontColor($r('sys.color.font_emphasize'))
           } else {
             SymbolGlyph($r('sys.symbol.info_circle'))
               .fontSize(IconSize.SM)
               .fontColor([$r('sys.color.icon_emphasize')])
-            Text('离线应用列表（融合模式）：点击任意应用图标即可自动启动融合设备并在独立原生窗口中运行')
+            Text(tr(
+              '离线应用列表（融合模式）：点击任意应用图标即可自动启动融合设备并在独立原生窗口中运行',
+              'Offline App List (Fusion Mode): click any app to auto-start and open in its own window',
+              this.appLang
+            ))
               .fontSize(FontSize.CAPTION)
               .fontColor($r('sys.color.font_emphasize'))
               .layoutWeight(1)
@@ -3442,21 +3655,26 @@ struct Index {
               .width(ControlSize.BTN_MD)
               .height(ControlSize.BTN_MD)
               .color($r('sys.color.brand'))
-            Text('Android 14 正在启动，应用列表即将自动同步...')
+            Text(tr('Android 14 正在启动，应用列表即将自动同步...', 'Starting Android 14, syncing app list...', this.appLang))
               .fontSize(FontSize.BODY_LG)
               .fontColor($r('sys.color.font_secondary'))
           } else {
             SymbolGlyph($r('sys.symbol.square_grid_2x2'))
               .fontSize(IconSize.XL)
               .fontColor([$r('sys.color.icon_tertiary')])
-            Text('尚未缓存离线应用列表')
+            Text(tr('尚未缓存离线应用列表', 'No Cached Apps Yet', this.appLang))
               .fontSize(FontSize.TITLE_SM)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.font_primary'))
-            Text('首次启动设备完成应用同步后，关机状态下也可直接在此点击应用自动开机并打开独立窗口')
+            Text(tr(
+              '首次启动设备完成应用同步后，关机状态下也可直接在此点击应用自动开机并打开独立窗口',
+              'After the first boot syncs apps, you can launch any app directly from here even when stopped',
+              this.appLang
+            ))
               .fontSize(FontSize.CAPTION)
               .fontColor($r('sys.color.font_tertiary'))
-            Button('返回设备列表启动', { type: ButtonType.Capsule })
+              .textAlign(TextAlign.Center)
+            Button(tr('返回设备列表启动', 'Go to Devices', this.appLang), { type: ButtonType.Capsule })
               .height(ControlSize.BTN_MD)
               .padding({ left: Spacing.XL, right: Spacing.XL })
               .fontSize(FontSize.BODY_MD)
@@ -3472,7 +3690,9 @@ struct Index {
         .justifyContent(FlexAlign.Center)
       } else if (this.getFilteredApps().length === 0) {
         Column({ space: Spacing.SM }) {
-          Text(this.loadingApps ? '正在同步应用与图标...' : '没有找到匹配的 Android 应用')
+          Text(this.loadingApps
+            ? tr('正在同步应用与图标...', 'Syncing apps and icons...', this.appLang)
+            : tr('没有找到匹配的 Android 应用', 'No matching Android apps found', this.appLang))
             .fontSize(FontSize.BODY_LG)
             .fontColor($r('sys.color.font_secondary'))
         }
@@ -3523,26 +3743,32 @@ struct Index {
                     this.openAndroidAppWindow(app.packageName, app.component, app.label, -1);
                   })
 
-                  Row({ space: Spacing.SM }) {
+                  Row({ space: Spacing.XS + 2 }) {
                     Button({ type: ButtonType.Normal }) {
-                      Row({ space: Spacing.XS }) {
+                      Row({ space: 3 }) {
                         SymbolGlyph($r('sys.symbol.screen_rotation'))
                           .fontSize(IconSize.XS)
                           .fontColor([$r('sys.color.icon_secondary')])
+                          .flexShrink(0)
                         Text(this.getEffectiveModeLabel(app))
                           .fontSize(FontSize.BADGE)
                           .fontColor($r('sys.color.font_secondary'))
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .flexShrink(1)
                       }
+                      .alignItems(VerticalAlign.Center)
                     }
                     .height(ControlSize.BTN_XS)
-                    .padding({ left: Spacing.SM, right: Spacing.SM })
+                    .padding({ left: 7, right: 7 })
+                    .flexShrink(1)
                     .borderRadius(Radius.MD)
                     .backgroundColor($r('sys.color.background_secondary'))
                     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
                     .bindMenu(this.appCardSettingsMenuBuilder(app))
 
                     Button({ type: ButtonType.Normal }) {
-                      Row({ space: Spacing.XS }) {
+                      Row({ space: 3 }) {
                         SymbolGlyph(this.isAppPinned(app.packageName) ? $r('sys.symbol.pin_fill') : $r('sys.symbol.pin'))
                           .fontSize(IconSize.XS)
                           .fontColor([
@@ -3550,17 +3776,25 @@ struct Index {
                               ? $r('sys.color.confirm')
                               : $r('sys.color.icon_emphasize')
                           ])
-                        Text(this.isAppPinned(app.packageName) ? '已加桌' : '加桌')
+                          .flexShrink(0)
+                        Text(this.isAppPinned(app.packageName)
+                          ? tr('已加桌', 'Pinned', this.appLang)
+                          : tr('加桌', 'Pin', this.appLang))
                           .fontSize(FontSize.BADGE)
                           .fontColor(
                             this.isAppPinned(app.packageName)
                               ? $r('sys.color.confirm')
                               : $r('sys.color.font_emphasize')
                           )
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .flexShrink(1)
                       }
+                      .alignItems(VerticalAlign.Center)
                     }
                     .height(ControlSize.BTN_XS)
-                    .padding({ left: Spacing.SM, right: Spacing.SM })
+                    .padding({ left: 7, right: 7 })
+                    .flexShrink(1)
                     .borderRadius(Radius.MD)
                     .backgroundColor(
                       this.isAppPinned(app.packageName)
@@ -3570,10 +3804,11 @@ struct Index {
                     .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.94 })
                     .onClick(() => { this.toggleDesktopShortcut(app); })
                   }
-                  .justifyContent(FlexAlign.Center)
+                  .width('100%')
+                  .justifyContent(FlexAlign.SpaceBetween)
                 }
                 .width('100%')
-                .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.LG, bottom: Spacing.MD })
+                .padding({ left: 10, right: 10, top: Spacing.LG, bottom: Spacing.MD })
                 .borderRadius(Radius.CARD)
                 .backgroundColor($r('sys.color.comp_background_primary'))
                 .border({
@@ -3590,7 +3825,7 @@ struct Index {
                 })
               }
             },
-            (app: AndroidAppItem): string => `${app.packageName}_${app.label}_${app.iconFile}_${this.prefEpoch}_${this.isAppPinned(app.packageName) ? '1' : '0'}`
+            (app: AndroidAppItem): string => `${app.packageName}_${app.label}_${app.iconFile}_${this.prefEpoch}_${this.isAppPinned(app.packageName) ? '1' : '0'}_${this.appLang}`
           )
         }
         .columnsTemplate(this.getAppsColumnsTemplate())
@@ -3703,7 +3938,7 @@ struct Index {
           SymbolGlyph($r('sys.symbol.display'))
             .fontSize(IconSize.XS)
             .fontColor([this.activeWorkbenchTab === 'manager' ? $r('sys.color.icon_on_primary') : $r('sys.color.icon_secondary')])
-          Text('设备管理')
+          Text(tr('设备管理', 'Devices', this.appLang))
             .fontSize(FontSize.CAPTION)
             .fontWeight(FontWeight.Medium)
             .fontColor(this.activeWorkbenchTab === 'manager' ? $r('sys.color.font_on_primary') : $r('sys.color.font_secondary'))
@@ -3766,7 +4001,7 @@ struct Index {
             Row({ space: Spacing.XS + 2 }) {
               Circle({ width: 6, height: 6 })
                 .fill($r('sys.color.confirm'))
-              Text(this.getInstanceById(this.activeInstanceId)?.name ?? '运行中设备')
+              Text(this.getInstanceById(this.activeInstanceId)?.name ?? tr('运行中设备', 'Running Device', this.appLang))
                 .fontSize(FontSize.CAPTION)
                 .fontWeight(this.activeWorkbenchTab === this.activeInstanceId ? FontWeight.Medium : FontWeight.Normal)
                 .fontColor(this.activeWorkbenchTab === this.activeInstanceId ? $r('sys.color.font_on_primary') : $r('sys.color.font_primary'))
@@ -3797,7 +4032,7 @@ struct Index {
             SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right'))
               .fontSize(IconSize.XS)
               .fontColor([$r('sys.color.icon_emphasize')])
-            Text('全屏')
+            Text(tr('全屏', 'Fullscreen', this.appLang))
               .fontSize(FontSize.CAPTION)
               .fontWeight(FontWeight.Medium)
               .fontColor($r('sys.color.font_emphasize'))
@@ -3934,7 +4169,7 @@ struct Index {
             SymbolGlyph($r('sys.symbol.arrow_down_right_and_arrow_up_left'))
               .fontSize(IconSize.XS)
               .fontColor(['#FFFFFF'])
-            Text('退出全屏')
+            Text(tr('退出全屏', 'Exit Fullscreen', this.appLang))
               .fontSize(FontSize.CAPTION)
               .fontWeight(FontWeight.Medium)
               .fontColor('#FFFFFF')
@@ -3974,7 +4209,7 @@ struct Index {
                 .fontSize(IconSize.SM)
                 .fontColor([$r('sys.color.icon_on_primary')])
             }
-            Text('Android 空间')
+            Text(tr('Android 空间', 'Android Space', this.appLang))
               .fontSize(FontSize.TITLE_SM)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('sys.color.font_primary'))
@@ -3982,7 +4217,7 @@ struct Index {
               .textOverflow({ overflow: TextOverflow.Ellipsis })
 
             if (this.bp !== 'sm') {
-              Text(getDeviceFormLabel())
+              Text(this.getLocalizedDeviceFormLabel())
                 .fontSize(FontSize.BADGE)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_emphasize'))
@@ -3998,7 +4233,11 @@ struct Index {
             Row({ space: Spacing.SM }) {
               Circle({ width: 7, height: 7 })
                 .fill(this.paused ? $r('sys.color.alert') : $r('sys.color.confirm'))
-              Text(`${this.refreshRate}Hz · CPU ${Math.round(this.cpuPercent)}% · 内存 ${this.memMb} MB`)
+              Text(tr(
+                `${this.refreshRate}Hz · CPU ${Math.round(this.cpuPercent)}% · 内存 ${this.memMb} MB`,
+                `${this.refreshRate}Hz · CPU ${Math.round(this.cpuPercent)}% · RAM ${this.memMb} MB`,
+                this.appLang
+              ))
                 .fontSize(FontSize.MICRO)
                 .fontColor($r('sys.color.font_secondary'))
             }
@@ -4054,11 +4293,11 @@ struct Index {
                 .animation({ duration: Motion.DUR_SHORT, curve: Motion.SPRING_SNAPPY })
 
               Column({ space: NAV_RAIL_ITEM_GAP }) {
-                this.navRailItem('devices', '设备', $r('sys.symbol.display'), 0)
+                this.navRailItem('devices', tr('设备', 'Devices', this.appLang), $r('sys.symbol.display'), 0)
                 if (supportsConcurrentRunning()) {
-                  this.navRailItem('wall', '多开墙', $r('sys.symbol.rectangle_on_rectangle'), this.wallInstanceIds.length)
+                  this.navRailItem('wall', tr('多开墙', 'Wall', this.appLang), $r('sys.symbol.rectangle_on_rectangle'), this.wallInstanceIds.length)
                 }
-                this.navRailItem('apps', '应用', $r('sys.symbol.square_grid_2x2'), this.appList.length)
+                this.navRailItem('apps', tr('应用', 'Apps', this.appLang), $r('sys.symbol.square_grid_2x2'), this.appList.length)
               }
               .width('100%')
             }
@@ -4081,7 +4320,7 @@ struct Index {
                 this.openGlobalSettingsSheet();
               })
 
-              Text('设置')
+              Text(tr('设置', 'Settings', this.appLang))
                 .fontSize(FontSize.MICRO)
                 .fontColor($r('sys.color.font_tertiary'))
             }
@@ -4134,7 +4373,7 @@ struct Index {
                     this.workbenchFullscreen = false;
                     daemonClient.removeFromWall(inst.id);
                     native.daemonSetDisplayVisible(inst.id, 0, false);
-                    this.showToast(`「${inst.name}」已转入后台继续运行`);
+                    this.showToast(tr(`「${inst.name}」已转入后台继续运行`, `"${inst.name}" moved to background`, this.appLang));
                   },
                   onStopInstance: (inst: DeviceInstance) => {
                     this.workbenchFullscreen = false;
@@ -4155,7 +4394,7 @@ struct Index {
                         }
                       }
                     }
-                    this.showToast(`多开墙统一分辨率已设为 ${wp.w}×${wp.h}`);
+                    this.showToast(tr(`多开墙统一分辨率已设为 ${wp.w}×${wp.h}`, `Multi-Wall resolution set to ${wp.w}×${wp.h}`, this.appLang));
                   },
                   onChangeWallCols: (cols: number) => {
                     const next: GlobalSettings = instanceManager.getGlobalSettings(this.getSandboxFilesDir());
@@ -4217,7 +4456,10 @@ struct Index {
         blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
         dragBar: this.bp === 'sm',
         showClose: true,
-        title: { title: '新建 Android 设备', subtitle: '选择系统版本与配置方案，每台设备拥有独立存储空间' },
+        title: {
+          title: tr('新建 Android 设备', 'New Android Device', this.appLang),
+          subtitle: tr('选择系统版本与配置方案，每台设备拥有独立存储空间', 'Choose system version and preset; each device has isolated storage', this.appLang)
+        },
         shadow: ShadowStyle.OUTER_DEFAULT_LG
       })
 
@@ -4226,13 +4468,13 @@ struct Index {
       if (!this.workbenchFullscreen) {
         if (this.bp === 'sm') {
           Row() {
-            this.mobileBottomTabItem('devices', '设备', $r('sys.symbol.display'), 0, () => {
+            this.mobileBottomTabItem('devices', tr('设备', 'Devices', this.appLang), $r('sys.symbol.display'), 0, () => {
               this.switchNavAnimated('devices');
             })
-            this.mobileBottomTabItem('apps', '应用', $r('sys.symbol.square_grid_2x2'), this.appList.length, () => {
+            this.mobileBottomTabItem('apps', tr('应用', 'Apps', this.appLang), $r('sys.symbol.square_grid_2x2'), this.appList.length, () => {
               this.switchNavAnimated('apps');
             })
-            this.mobileBottomTabItem('settings', '设置', $r('sys.symbol.gearshape'), 0, () => {
+            this.mobileBottomTabItem('settings', tr('设置', 'Settings', this.appLang), $r('sys.symbol.gearshape'), 0, () => {
               this.switchNavAnimated('settings');
             })
           }
@@ -4249,38 +4491,44 @@ struct Index {
             dragBar: true,
             showClose: true,
             title: {
-              title: '备份与还原',
+              title: tr('备份与还原', 'Backup & Restore', this.appLang),
               subtitle: this.editingInstance ? `${this.editingInstance.name} (#${this.editingInstance.index})` : ''
             },
             shadow: ShadowStyle.OUTER_DEFAULT_LG
           })
         } else {
           Row({ space: Spacing.MD }) {
-            Text(`共 ${this.instances.length} 台设备 · ${this.getRunningInstanceCount() > 0 ? `${this.getRunningInstanceCount()} 台运行中` : '全部已停止'}`)
+            Text(tr(
+              `共 ${this.instances.length} 台设备 · ${this.getRunningInstanceCount() > 0 ? `${this.getRunningInstanceCount()} 台运行中` : '全部已停止'}`,
+              `${this.instances.length} Devices · ${this.getRunningInstanceCount() > 0 ? `${this.getRunningInstanceCount()} Running` : 'All Stopped'}`,
+              this.appLang
+            ))
               .fontSize(FontSize.MICRO)
               .fontColor($r('sys.color.font_secondary'))
 
             if (this.cloningBusy) {
               Row({ space: Spacing.XS + 2 }) {
                 LoadingProgress().width(14).height(14).color($r('sys.color.brand'))
-                Text('正在复制设备数据...')
+                Text(tr('正在复制设备数据...', 'Cloning device data...', this.appLang))
                   .fontSize(FontSize.MICRO)
                   .fontColor($r('sys.color.font_emphasize'))
               }
               .transition(Motion.pillPopTransition())
-            } else if (this.statusText.length > 0) {
-              Text(`· ${this.statusText === 'Idle' ? '就绪' : this.statusText}`)
+            } else {
+              Text(`· ${this.getFooterStatusText()}`)
                 .fontSize(FontSize.MICRO)
                 .fontColor($r('sys.color.font_tertiary'))
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .layoutWeight(1)
-            } else {
-              Blank()
             }
 
             if (this.bp === 'lg' && this.hostCap) {
-              Text(`${formatPerfTierLabel(this.hostCap.perfTier)} · 可同时运行 ${getMaxConcurrentSlots(this.hostCap)} 台 · 安全配额 ${formatMbToGb(this.hostCap.safeMemBudgetMb)}`)
+              Text(tr(
+                `本机预估性能 · 可同时运行 ${getMaxConcurrentSlots(this.hostCap)} 台 · 安全配额 ${formatMbToGb(this.hostCap.safeMemBudgetMb)}`,
+                `Host Capacity · Up to ${getMaxConcurrentSlots(this.hostCap)} devices · Safe RAM ${formatMbToGb(this.hostCap.safeMemBudgetMb)}`,
+                this.appLang
+              ))
                 .fontSize(FontSize.MICRO)
                 .fontColor($r('sys.color.font_tertiary'))
                 .maxLines(1)
@@ -4300,7 +4548,7 @@ struct Index {
             dragBar: false,
             showClose: true,
             title: {
-              title: '备份与还原',
+              title: tr('备份与还原', 'Backup & Restore', this.appLang),
               subtitle: this.editingInstance ? `${this.editingInstance.name} (#${this.editingInstance.index})` : ''
             },
             shadow: ShadowStyle.OUTER_DEFAULT_LG

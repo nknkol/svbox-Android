@@ -1,6 +1,7 @@
 import { common, wantAgent } from '@kit.AbilityKit';
 import { notificationManager } from '@kit.NotificationKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { tr } from './I18n';
 
 const TAG: string = 'SvboxNotifBridge';
 
@@ -67,7 +68,9 @@ class NotificationBridgeService {
       const displayTitle: string = appName.length > 0
         ? (title.length > 0 && title !== appName ? `${appName} · ${title}` : appName)
         : (title.length > 0 ? title : pkg);
-      const displayText: string = text.length > 0 ? text : (title.length > 0 ? title : '收到一条新消息');
+      const displayText: string = text.length > 0
+        ? text
+        : (title.length > 0 ? title : tr('收到一条新消息', 'New notification'));
       const req: notificationManager.NotificationRequest = {
         id: nid,
         content: {
@@ -75,7 +78,7 @@ class NotificationBridgeService {
           normal: {
             title: displayTitle,
             text: displayText,
-            additionalText: 'Android 空间',
+            additionalText: tr('Android 空间', 'Android Space'),
           },
         },
         wantAgent: agent,

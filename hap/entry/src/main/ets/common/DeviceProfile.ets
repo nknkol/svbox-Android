@@ -1,6 +1,7 @@
 import { deviceInfo } from '@kit.BasicServicesKit';
 import { display, window } from '@kit.ArkUI';
 import native, { HostCapabilityInfo } from 'libentry.so';
+import { tr } from './I18n';
 
 export type DeviceFormFactor = 'pc' | 'tablet' | 'foldable' | 'phone';
 
@@ -177,16 +178,20 @@ export function supportsPcKeymap(): boolean {
   return form === 'pc' || form === 'tablet';
 }
 
-export function getDeviceFormLabel(): string {
+export function getDeviceFormLabel(lang?: string): string {
   const f: DeviceFormFactor = getDeviceFormFactor();
-  if (f === 'pc') return 'HarmonyOS 电脑';
+  if (f === 'pc') return tr('HarmonyOS 电脑', 'HarmonyOS PC', lang);
   if (f === 'tablet') {
-    return isSystemFreeformWindow() ? 'HarmonyOS 平板 · 自由多窗' : 'HarmonyOS 平板';
+    return isSystemFreeformWindow()
+      ? tr('HarmonyOS 平板 · 自由多窗', 'HarmonyOS Tablet · Freeform', lang)
+      : tr('HarmonyOS 平板', 'HarmonyOS Tablet', lang);
   }
   if (f === 'foldable') {
-    return isFoldableExpanded() ? 'HarmonyOS 折叠屏 · 展开态' : 'HarmonyOS 折叠屏';
+    return isFoldableExpanded()
+      ? tr('HarmonyOS 折叠屏 · 展开态', 'HarmonyOS Foldable · Expanded', lang)
+      : tr('HarmonyOS 折叠屏', 'HarmonyOS Foldable', lang);
   }
-  return 'HarmonyOS 手机';
+  return tr('HarmonyOS 手机', 'HarmonyOS Phone', lang);
 }
 
 export function getHostCapability(filesDir: string): HostCapabilityInfo {
@@ -211,8 +216,8 @@ export function getHostCapability(filesDir: string): HostCapabilityInfo {
   }
 }
 
-export function formatPerfTierLabel(_tier: string): string {
-  return '本机预估性能';
+export function formatPerfTierLabel(_tier: string, lang?: string): string {
+  return tr('本机预估性能', 'Estimated Host Performance', lang);
 }
 
 /**
@@ -254,7 +259,8 @@ export function formatMbToGb(mb: number): string {
 export function checkLaunchMemoryBudget(
   runningList: RunningMemSummary[],
   nextMemLimitMb: number,
-  cap: HostCapabilityInfo
+  cap: HostCapabilityInfo,
+  lang?: string
 ): MemoryBudgetCheckResult {
   const maxSlots: number = getMaxConcurrentSlots(cap);
   let runningCount: number = 0;
@@ -270,8 +276,16 @@ export function checkLaunchMemoryBudget(
 
   if (runningCount >= maxSlots) {
     const reason: string = maxSlots <= 1
-      ? '当前设备仅支持同时运行 1 台虚拟设备，请先停止正在运行的设备后再启动。'
-      : `已达到本机最大同时运行数量（${maxSlots} 台），请先停止部分设备后再启动。`;
+      ? tr(
+          '当前设备仅支持同时运行 1 台虚拟设备，请先停止正在运行的设备后再启动。',
+          'This device supports running 1 virtual device at a time. Please stop the running device first.',
+          lang
+        )
+      : tr(
+          `已达到本机最大同时运行数量（${maxSlots} 台），请先停止部分设备后再启动。`,
+          `Maximum concurrent device limit (${maxSlots}) reached. Please stop a running device first.`,
+          lang
+        );
     return {
       allowed: false,
       reason: reason,
@@ -285,7 +299,11 @@ export function checkLaunchMemoryBudget(
   if (runningCount > 0 && (usedBudgetMb + nextMemLimitMb) > totalBudgetMb) {
     return {
       allowed: false,
-      reason: `内存配额不足：已运行设备占用 ${formatMbToGb(usedBudgetMb)}，再启动需 ${formatMbToGb(nextMemLimitMb)}，超出本机安全上限 ${formatMbToGb(totalBudgetMb)}。请调低设备内存上限或停止部分设备。`,
+      reason: tr(
+        `内存配额不足：已运行设备占用 ${formatMbToGb(usedBudgetMb)}，再启动需 ${formatMbToGb(nextMemLimitMb)}，超出本机安全上限 ${formatMbToGb(totalBudgetMb)}。请调低设备内存上限或停止部分设备。`,
+        `Insufficient memory budget: running devices use ${formatMbToGb(usedBudgetMb)} and launching requires ${formatMbToGb(nextMemLimitMb)}, exceeding the safe limit of ${formatMbToGb(totalBudgetMb)}. Lower the device RAM limit or stop another device.`,
+        lang
+      ),
       usedBudgetMb: usedBudgetMb,
       totalBudgetMb: totalBudgetMb,
       runningCount: runningCount,
@@ -296,7 +314,11 @@ export function checkLaunchMemoryBudget(
   if (cap.memAvailableMb > 0 && cap.memAvailableMb < 1024) {
     return {
       allowed: false,
-      reason: `本机当前可用内存仅剩 ${formatMbToGb(cap.memAvailableMb)}（低于 1 GB 安全线），为避免系统异常已暂缓启动。`,
+      reason: tr(
+        `本机当前可用内存仅剩 ${formatMbToGb(cap.memAvailableMb)}（低于 1 GB 安全线），为避免系统异常已暂缓启动。`,
+        `Available host memory is only ${formatMbToGb(cap.memAvailableMb)} (below the 1 GB safety threshold). Launch paused to keep the system stable.`,
+        lang
+      ),
       usedBudgetMb: usedBudgetMb,
       totalBudgetMb: totalBudgetMb,
       runningCount: runningCount,
@@ -326,7 +348,8 @@ function align16(val: number): number {
  */
 export function buildSameAspectResolutionPresets(
   cap: HostCapabilityInfo,
-  preferLandscape: boolean
+  preferLandscape: boolean,
+  lang?: string
 ): AspectResolutionPreset[] {
   const form: DeviceFormFactor = getDeviceFormFactor();
   let rawW: number = AppStorage.get<number>('nativeScreenW') ?? 0;
@@ -358,10 +381,34 @@ export function buildSameAspectResolutionPresets(
   }
 
   const specs: ScaleSpec[] = [
-    { label: '省电多开', tag: '推荐多开', scale: 0.50, minShort: 544, isNative: false },
-    { label: '标准均衡', tag: '默认推荐', scale: 0.68, minShort: 720, isNative: false },
-    { label: '高清画质', tag: '清晰细腻', scale: 0.84, minShort: 960, isNative: false },
-    { label: '原生分辨率', tag: '旗舰专享', scale: 1.0, minShort: 1080, isNative: true },
+    {
+      label: tr('省电多开', 'Eco Multi-Open', lang),
+      tag: tr('推荐多开', 'Multi-Open', lang),
+      scale: 0.50,
+      minShort: 544,
+      isNative: false,
+    },
+    {
+      label: tr('标准均衡', 'Balanced', lang),
+      tag: tr('默认推荐', 'Recommended', lang),
+      scale: 0.68,
+      minShort: 720,
+      isNative: false,
+    },
+    {
+      label: tr('高清画质', 'HD Quality', lang),
+      tag: tr('清晰细腻', 'Crisp', lang),
+      scale: 0.84,
+      minShort: 960,
+      isNative: false,
+    },
+    {
+      label: tr('原生分辨率', 'Native Resolution', lang),
+      tag: tr('旗舰专享', 'Flagship', lang),
+      scale: 1.0,
+      minShort: 1080,
+      isNative: true,
+    },
   ];
 
   const out: AspectResolutionPreset[] = [];

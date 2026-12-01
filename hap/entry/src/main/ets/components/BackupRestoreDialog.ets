@@ -7,6 +7,7 @@ import {
   Radius,
   Spacing
 } from '../common/DesignTokens';
+import { getAppLang, tr } from '../common/I18n';
 import { DeviceInstance } from '../model/InstanceModel';
 
 @Component
@@ -18,6 +19,7 @@ export struct BackupRestoreSheet {
   onFinished: (msg: string) => void = (): void => {};
   onClose: () => void = (): void => {};
 
+  @StorageProp('appLang') appLang: string = getAppLang();
   @State private compressBackup: boolean = true;
   @State private busy: boolean = false;
   @State private busyText: string = '';
@@ -43,7 +45,7 @@ export struct BackupRestoreSheet {
   private async runBackup(): Promise<void> {
     if (!this.instance || this.busy) return;
     this.busy = true;
-    this.busyText = '正在打包备份设备数据，请稍候...';
+    this.busyText = tr('正在打包备份设备数据，请稍候...', 'Creating device backup, please wait...', this.appLang);
     const d: Date = new Date();
     const stamp: string = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}_${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
     const ext: string = this.compressBackup ? 'tar.gz' : 'tar';
@@ -58,12 +60,12 @@ export struct BackupRestoreSheet {
       );
       if (res.startsWith('OK:')) {
         this.refreshBackups();
-        this.onFinished(`备份完成：${safeName}`);
+        this.onFinished(tr(`备份完成：${safeName}`, `Backup complete: ${safeName}`, this.appLang));
       } else {
-        this.onFinished(`备份失败：${res}`);
+        this.onFinished(tr(`备份失败：${res}`, `Backup failed: ${res}`, this.appLang));
       }
     } catch (e) {
-      this.onFinished(`备份异常：${String(e)}`);
+      this.onFinished(tr(`备份异常：${String(e)}`, `Backup error: ${String(e)}`, this.appLang));
     } finally {
       this.busy = false;
       this.busyText = '';
@@ -73,11 +75,15 @@ export struct BackupRestoreSheet {
   private async runRestore(): Promise<void> {
     if (!this.instance || this.busy || this.selectedBackup.length === 0) return;
     if (this.isInstanceRunning) {
-      this.onFinished('请先关闭该设备后再执行还原');
+      this.onFinished(tr('请先关闭该设备后再执行还原', 'Please stop this device before restoring', this.appLang));
       return;
     }
     this.busy = true;
-    this.busyText = `正在从 ${this.selectedBackup} 还原数据...`;
+    this.busyText = tr(
+      `正在从 ${this.selectedBackup} 还原数据...`,
+      `Restoring data from ${this.selectedBackup}...`,
+      this.appLang
+    );
     const inPath: string = `${this.backupDir}/${this.selectedBackup}`;
     try {
       const res: string = await native.restoreInstanceAsync(
@@ -86,13 +92,13 @@ export struct BackupRestoreSheet {
         inPath
       );
       if (res === 'OK') {
-        this.onFinished(`已成功还原：${this.selectedBackup}`);
+        this.onFinished(tr(`已成功还原：${this.selectedBackup}`, `Restored: ${this.selectedBackup}`, this.appLang));
         this.onClose();
       } else {
-        this.onFinished(`还原失败：${res}`);
+        this.onFinished(tr(`还原失败：${res}`, `Restore failed: ${res}`, this.appLang));
       }
     } catch (e) {
-      this.onFinished(`还原异常：${String(e)}`);
+      this.onFinished(tr(`还原异常：${String(e)}`, `Restore error: ${String(e)}`, this.appLang));
     } finally {
       this.busy = false;
       this.busyText = '';
@@ -106,11 +112,11 @@ export struct BackupRestoreSheet {
         Column({ space: Spacing.MD }) {
           Row({ space: Spacing.MD }) {
             Column({ space: Spacing.XS }) {
-              Text('备份设备数据')
+              Text(tr('备份设备数据', 'Backup Device Data', this.appLang))
                 .fontSize(FontSize.TITLE_SM)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_primary'))
-              Text(`备份路径：${this.backupDir}`)
+              Text(tr(`备份路径：${this.backupDir}`, `Backup folder: ${this.backupDir}`, this.appLang))
                 .fontSize(FontSize.MICRO)
                 .fontColor($r('sys.color.font_tertiary'))
                 .maxLines(1)
@@ -119,7 +125,7 @@ export struct BackupRestoreSheet {
             .layoutWeight(1)
             .alignItems(HorizontalAlign.Start)
 
-            Button('立即备份', { type: ButtonType.Capsule })
+            Button(tr('立即备份', 'Backup Now', this.appLang), { type: ButtonType.Capsule })
               .height(ControlSize.BTN_MD)
               .padding({ left: Spacing.LG, right: Spacing.LG })
               .fontSize(FontSize.BODY_MD)
@@ -144,7 +150,7 @@ export struct BackupRestoreSheet {
               .onChange((checked: boolean) => {
                 this.compressBackup = checked;
               })
-            Text('启用 gzip 压缩（占用空间更小，耗时略增加）')
+            Text(tr('压缩备份文件（节省空间）', 'Compress backup (saves storage)', this.appLang))
               .fontSize(FontSize.CAPTION)
               .fontColor($r('sys.color.font_secondary'))
           }
@@ -161,18 +167,20 @@ export struct BackupRestoreSheet {
         Column({ space: Spacing.MD }) {
           Row({ space: Spacing.MD }) {
             Column({ space: Spacing.XS }) {
-              Text('从已有备份还原')
+              Text(tr('从已有备份还原', 'Restore from Backup', this.appLang))
                 .fontSize(FontSize.TITLE_SM)
                 .fontWeight(FontWeight.Medium)
                 .fontColor($r('sys.color.font_primary'))
-              Text(this.isInstanceRunning ? '设备正在运行中，请先停止后再还原' : '还原将覆盖当前设备的全部应用与数据')
+              Text(this.isInstanceRunning
+                ? tr('设备正在运行中，请先停止后再还原', 'Device is running — stop it first before restoring', this.appLang)
+                : tr('还原将覆盖当前设备的全部应用与数据', 'Restoring will overwrite all apps and data on this device', this.appLang))
                 .fontSize(FontSize.MICRO)
                 .fontColor(this.isInstanceRunning ? $r('sys.color.alert') : $r('sys.color.font_tertiary'))
             }
             .alignItems(HorizontalAlign.Start)
             .layoutWeight(1)
 
-            Button('刷新列表', { type: ButtonType.Capsule })
+            Button(tr('刷新列表', 'Refresh', this.appLang), { type: ButtonType.Capsule })
               .height(ControlSize.BTN_SM)
               .padding({ left: Spacing.MD, right: Spacing.MD })
               .fontSize(FontSize.CAPTION)
@@ -191,7 +199,7 @@ export struct BackupRestoreSheet {
               SymbolGlyph($r('sys.symbol.archivebox'))
                 .fontSize(IconSize.LG)
                 .fontColor([$r('sys.color.icon_tertiary')])
-              Text('暂无历史备份文件')
+              Text(tr('暂无历史备份文件', 'No backup files found', this.appLang))
                 .fontSize(FontSize.BODY_MD)
                 .fontColor($r('sys.color.font_tertiary'))
             }
@@ -256,7 +264,7 @@ export struct BackupRestoreSheet {
 
           Row() {
             Blank()
-            Button('还原所选备份', { type: ButtonType.Capsule })
+            Button(tr('还原所选备份', 'Restore Selected', this.appLang), { type: ButtonType.Capsule })
               .height(ControlSize.BTN_MD)
               .padding({ left: Spacing.LG, right: Spacing.LG })
               .fontSize(FontSize.BODY_MD)

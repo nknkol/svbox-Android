@@ -9,6 +9,7 @@ import {
   Radius,
   Spacing
 } from '../common/DesignTokens';
+import { getAppLang, tr } from '../common/I18n';
 import {
   ImageDownloadProgress,
   ImageItemStatus,
@@ -40,6 +41,7 @@ export struct FirmwareManagerSheet {
   onToast: (msg: string) => void = (_msg: string): void => {};
   onFirmwareChanged: () => void = (): void => {};
 
+  @StorageProp('appLang') appLang: string = getAppLang();
   @State private status64: ImageItemStatus = emptyFwStatus('redroid14', false);
   @State private status3264: ImageItemStatus = emptyFwStatus('redroid14_3264', true);
   @State private statusGoogle: ImageItemStatus = emptyFwStatus('aosp14_play', false);
@@ -73,7 +75,7 @@ export struct FirmwareManagerSheet {
     this.progressPct = 0;
     this.receivedMb = 0;
     this.totalMb = 0;
-    this.detailText = '正在连接高速下载节点...';
+    this.detailText = tr('正在连接高速下载节点...', 'Connecting to high-speed mirror...', this.appLang);
 
     const res: string = await imageManager.downloadAndInstall(
       itemId,
@@ -93,9 +95,9 @@ export struct FirmwareManagerSheet {
     this.onFirmwareChanged();
 
     if (res === 'OK') {
-      this.onToast('系统固件安装完成，现在可以启动设备了');
+      this.onToast(tr('系统固件安装完成，现在可以启动设备了', 'Firmware installed. You can now start your device.', this.appLang));
     } else if (res === 'CANCELLED') {
-      this.onToast('已取消下载');
+      this.onToast(tr('已取消下载', 'Download cancelled', this.appLang));
     } else {
       this.onToast(res.replace('ERR:', ''));
     }
@@ -108,7 +110,7 @@ export struct FirmwareManagerSheet {
       const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
       const opts: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
       opts.maxSelectNumber = 1;
-      opts.fileSuffixFilters = ['系统固件包|.tar,.gz,.tgz,.zip'];
+      opts.fileSuffixFilters = [tr('系统固件包|.tar,.gz,.tgz,.zip', 'Firmware Package|.tar,.gz,.tgz,.zip', this.appLang)];
       const uris: string[] = await docPicker.select(opts);
       if (!uris || uris.length === 0 || !uris[0]) {
         return;
@@ -117,7 +119,7 @@ export struct FirmwareManagerSheet {
       this.progressPct = 5;
       this.receivedMb = 0;
       this.totalMb = 0;
-      this.detailText = '正在读取本地固件包...';
+      this.detailText = tr('正在读取本地固件包...', 'Reading local firmware package...', this.appLang);
       const res: string = await imageManager.importLocalFirmware(
         itemId,
         uris[0],
@@ -133,13 +135,13 @@ export struct FirmwareManagerSheet {
       await this.refreshStatuses();
       this.onFirmwareChanged();
       if (res === 'OK') {
-        this.onToast('本地固件导入完成，现在可以启动设备了');
+        this.onToast(tr('本地固件导入完成，现在可以启动设备了', 'Local firmware imported. You can now start your device.', this.appLang));
       } else {
         this.onToast(res.replace('ERR:', ''));
       }
     } catch (e) {
       this.activeId = '';
-      this.onToast(`选择文件失败：${String(e)}`);
+      this.onToast(tr(`选择文件失败：${String(e)}`, `Failed to pick file: ${String(e)}`, this.appLang));
     }
   }
 
@@ -148,7 +150,9 @@ export struct FirmwareManagerSheet {
     const ok: boolean = await imageManager.deleteInstalled(st);
     await this.refreshStatuses();
     this.onFirmwareChanged();
-    this.onToast(ok ? '已清理系统固件' : '清理失败');
+    this.onToast(ok
+      ? tr('已清理系统固件', 'Firmware removed', this.appLang)
+      : tr('清理失败', 'Failed to remove firmware', this.appLang));
   }
 
   @Builder
@@ -179,14 +183,16 @@ export struct FirmwareManagerSheet {
               .borderRadius(Radius.BADGE)
               .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
             if (st.installed) {
-              Text(st.installedMb > 0.05 ? `已安装 · ${formatDiskSize(st.installedMb)}` : '已安装')
+              Text(st.installedMb > 0.05
+                ? tr(`已安装 · ${formatDiskSize(st.installedMb)}`, `Installed · ${formatDiskSize(st.installedMb)}`, this.appLang)
+                : tr('已安装', 'Installed', this.appLang))
                 .fontSize(FontSize.MICRO)
                 .fontColor($r('sys.color.confirm'))
                 .padding({ left: 6, right: 6, top: 2, bottom: 2 })
                 .borderRadius(Radius.BADGE)
                 .backgroundColor('#1F64BB5C')
             } else {
-              Text(`未安装 · ${estLabel}`)
+              Text(tr(`未安装 · ${estLabel}`, `Not Installed · ${estLabel}`, this.appLang))
                 .fontSize(FontSize.MICRO)
                 .fontColor($r('sys.color.alert'))
                 .padding({ left: 6, right: 6, top: 2, bottom: 2 })
@@ -220,7 +226,7 @@ export struct FirmwareManagerSheet {
                 .fontColor($r('sys.color.font_secondary'))
                 .flexShrink(0)
             }
-            Button('取消', { type: ButtonType.Normal })
+            Button(tr('取消', 'Cancel', this.appLang), { type: ButtonType.Normal })
               .height(24)
               .padding({ left: Spacing.SM, right: Spacing.SM })
               .fontSize(FontSize.MICRO)
@@ -248,7 +254,12 @@ export struct FirmwareManagerSheet {
           wrap: FlexWrap.Wrap,
           space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
         }) {
-          Button(st.installed ? '重新下载校验' : '一键下载安装', { type: ButtonType.Capsule })
+          Button(
+            st.installed
+              ? tr('重新下载校验', 'Re-download & Verify', this.appLang)
+              : tr('一键下载安装', 'Download & Install', this.appLang),
+            { type: ButtonType.Capsule }
+          )
             .height(ControlSize.BTN_SM)
             .padding({ left: Spacing.MD, right: Spacing.MD })
             .fontSize(FontSize.CAPTION)
@@ -262,7 +273,7 @@ export struct FirmwareManagerSheet {
               this.handleDownload(itemId);
             })
 
-          Button('从本地导入 (.tar/.tar.gz)', { type: ButtonType.Capsule })
+          Button(tr('从本地导入 (.tar/.tar.gz)', 'Import Local (.tar/.tar.gz)', this.appLang), { type: ButtonType.Capsule })
             .height(ControlSize.BTN_SM)
             .padding({ left: Spacing.MD, right: Spacing.MD })
             .fontSize(FontSize.CAPTION)
@@ -276,7 +287,7 @@ export struct FirmwareManagerSheet {
             })
 
           if (st.installed && st.canDeleteInstalled) {
-            Button('删除固件', { type: ButtonType.Capsule })
+            Button(tr('删除固件', 'Delete Firmware', this.appLang), { type: ButtonType.Capsule })
               .height(ControlSize.BTN_SM)
               .padding({ left: Spacing.MD, right: Spacing.MD })
               .fontSize(FontSize.CAPTION)
@@ -306,11 +317,15 @@ export struct FirmwareManagerSheet {
     Column({ space: 0 }) {
       Row({ space: Spacing.SM }) {
         Column({ space: 2 }) {
-          Text('系统固件管理')
+          Text(tr('系统固件管理', 'Firmware Manager', this.appLang))
             .fontSize(FontSize.TITLE_MD)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('sys.color.font_primary'))
-          Text('首次使用需下载对应版本的 Android 14 系统固件（国内高速节点自动加速）')
+          Text(tr(
+            '首次使用需下载对应版本的 Android 14 系统固件（国内高速节点自动加速）',
+            'Download an Android 14 firmware image before first launch (auto-accelerated mirrors)',
+            this.appLang
+          ))
             .fontSize(FontSize.MICRO)
             .fontColor($r('sys.color.font_tertiary'))
             .maxLines(2)
@@ -343,7 +358,11 @@ export struct FirmwareManagerSheet {
               SymbolGlyph($r('sys.symbol.info_circle'))
                 .fontSize(IconSize.SM)
                 .fontColor([$r('sys.color.icon_emphasize')])
-              Text(`「${this.promptDeviceName}」尚未安装系统固件，请点击下方「一键下载安装」或从本地导入后再启动设备。`)
+              Text(tr(
+                `「${this.promptDeviceName}」尚未安装系统固件，请点击下方「一键下载安装」或从本地导入后再启动设备。`,
+                `"${this.promptDeviceName}" needs a system firmware image. Click "Download & Install" or import a local package below before starting.`,
+                this.appLang
+              ))
                 .fontSize(FontSize.CAPTION)
                 .fontColor($r('sys.color.font_emphasize'))
                 .layoutWeight(1)
@@ -358,32 +377,48 @@ export struct FirmwareManagerSheet {
 
           this.firmwareCard(
             'redroid14',
-            'Android 14 标准版',
-            '默认设备推荐固件：轻量纯净 64 位，原生硬件图形加速，内存占用更低、启动更快。',
-            '64 位',
-            '约 643 MB',
+            tr('Android 14 标准版', 'Android 14 Standard', this.appLang),
+            tr(
+              '默认设备推荐固件：轻量纯净 64 位，原生硬件图形加速，内存占用更低、启动更快。',
+              'Recommended default firmware: lightweight 64-bit with hardware graphics acceleration, lower RAM usage, and faster boot.',
+              this.appLang
+            ),
+            tr('64 位', '64-bit', this.appLang),
+            tr('约 643 MB', '~643 MB', this.appLang),
             this.status64
           )
 
           this.firmwareCard(
             'redroid14_3264',
-            'Android 14 兼容版',
-            '同时兼容 32 位与 64 位应用及游戏，适合运行较老的 32 位手游与经典应用。',
-            '32/64 位',
-            '约 763 MB',
+            tr('Android 14 兼容版', 'Android 14 Compatible', this.appLang),
+            tr(
+              '同时兼容 32 位与 64 位应用及游戏，适合运行较老的 32 位手游与经典应用。',
+              'Supports both 32-bit and 64-bit apps and games, ideal for legacy 32-bit titles.',
+              this.appLang
+            ),
+            tr('32/64 位', '32/64-bit', this.appLang),
+            tr('约 763 MB', '~763 MB', this.appLang),
             this.status3264
           )
 
           this.firmwareCard(
             'aosp14_play',
-            'Android 14 · Google 原版 (含 Google Play)',
-            'Google 官方发布原版系统镜像，内置完整 Google Play 商店与 GMS 框架，适合海外应用与谷歌服务场景。',
-            'Google 原版',
-            '约 1.48 GB',
+            tr('Android 14 · Google 原版 (含 Google Play)', 'Android 14 · Google Stock (with Play Store)', this.appLang),
+            tr(
+              'Google 官方发布原版系统镜像，内置完整 Google Play 商店与 GMS 框架，适合海外应用与谷歌服务场景。',
+              'Official Google system image with built-in Google Play Store and GMS framework for international apps.',
+              this.appLang
+            ),
+            tr('Google 原版', 'Google Stock', this.appLang),
+            tr('约 1.48 GB', '~1.48 GB', this.appLang),
             this.statusGoogle
           )
 
-          Text('下载完成后固件会供本机所有同版本设备共用，无需重复下载；离线环境也可直接通过「从本地导入」载入 .tar / .tar.gz 固件包。')
+          Text(tr(
+            '下载完成后固件会供本机所有同版本设备共用，无需重复下载；离线环境也可直接通过「从本地导入」载入 .tar / .tar.gz 固件包。',
+            'Downloaded firmware is shared across all matching devices without re-downloading. Offline packages (.tar / .tar.gz) can also be imported locally.',
+            this.appLang
+          ))
             .fontSize(FontSize.MICRO)
             .fontColor($r('sys.color.font_tertiary'))
             .lineHeight(17)

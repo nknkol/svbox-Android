@@ -8,6 +8,7 @@ import {
   ResolutionPresetItem
 } from '../common/AppWindowPrefs';
 import { getDeviceFormFactor, getHostCapability } from '../common/DeviceProfile';
+import { initAppLang, normalizeLangPref, tr } from '../common/I18n';
 import { HostCapabilityInfo } from 'libentry.so';
 
 export interface DeviceModelPreset {
@@ -41,14 +42,14 @@ export function normalizeBaseImageId(id: string | undefined): string {
   return 'redroid14';
 }
 
-export function formatBaseImageLabel(id: string): string {
-  if (id === 'redroid14_3264') return 'Android 14 兼容版 (32/64位)';
-  if (id === 'aosp14_play') return 'Android 14 Play 版 (64位)';
-  return 'Android 14 标准版 (64位)';
+export function formatBaseImageLabel(id: string, lang?: string): string {
+  if (id === 'redroid14_3264') return tr('Android 14 兼容版 (32/64位)', 'Android 14 Compat (32/64-bit)', lang);
+  if (id === 'aosp14_play') return tr('Android 14 Play 版 (64位)', 'Android 14 Play (64-bit)', lang);
+  return tr('Android 14 标准版 (64位)', 'Android 14 Standard (64-bit)', lang);
 }
 
-export function formatRunModeLabel(runMode: string): string {
-  return runMode === 'multiwindow' ? '融合模式' : '传统模式';
+export function formatRunModeLabel(runMode: string, lang?: string): string {
+  return runMode === 'multiwindow' ? tr('融合模式', 'Fusion Mode', lang) : tr('传统模式', 'Classic Mode', lang);
 }
 
 export function normalizeGmsMode(mode: string | undefined, legacyEnableGms?: boolean): string {
@@ -58,10 +59,10 @@ export function normalizeGmsMode(mode: string | undefined, legacyEnableGms?: boo
   return legacyEnableGms === true ? 'full' : 'none';
 }
 
-export function formatGmsModeLabel(mode: string): string {
-  if (mode === 'full') return '完整 GMS';
-  if (mode === 'microg') return '轻量 microG';
-  return '未启用';
+export function formatGmsModeLabel(mode: string, lang?: string): string {
+  if (mode === 'full') return tr('完整 Google 服务', 'Full GMS', lang);
+  if (mode === 'microg') return tr('轻量 microG', 'Lightweight microG', lang);
+  return tr('未启用', 'Disabled', lang);
 }
 
 export interface DeviceInstance {
@@ -132,6 +133,7 @@ export interface GlobalSettings {
   bridgeNotifications: boolean;     // 融合模式 Android 通知桥接至鸿蒙系统通知栏
   wallResolutionKey: string;        // 嵌入管理器多开墙统一分辨率/比例
   wallColumns: number;              // 0=自动, 2=2列, 3=3列
+  language?: string;                // 'auto' | 'zh' | 'en'
 }
 
 interface PersistedStateV2 {
@@ -154,6 +156,7 @@ export function defaultGlobalSettings(): GlobalSettings {
     bridgeNotifications: true,
     wallResolutionKey: '960x540',
     wallColumns: 0,
+    language: 'auto',
   };
 }
 
@@ -164,8 +167,10 @@ export function normalizeDisplayHost(host: string | undefined, scenario?: string
   return scenario === 'multiopen' || scenario === 'extreme' ? 'embedded' : 'standalone';
 }
 
-export function formatDisplayHostLabel(host: string | undefined): string {
-  return host === 'embedded' ? '嵌入管理器（多开墙）' : '独立单窗口';
+export function formatDisplayHostLabel(host: string | undefined, lang?: string): string {
+  return host === 'embedded'
+    ? tr('嵌入管理器（多开墙）', 'Embedded (Multi-Wall)', lang)
+    : tr('独立单窗口', 'Standalone Window', lang);
 }
 
 export function normalizeCloseAction(action: string | undefined): string {
@@ -175,11 +180,11 @@ export function normalizeCloseAction(action: string | undefined): string {
   return 'background';
 }
 
-export function formatCloseActionLabel(action: string | undefined): string {
+export function formatCloseActionLabel(action: string | undefined, lang?: string): string {
   const norm: string = normalizeCloseAction(action);
-  if (norm === 'background') return '关闭窗口保留设备运行';
-  if (norm === 'ask') return '每次关闭时询问';
-  return '关闭窗口并停止设备';
+  if (norm === 'background') return tr('关闭窗口保留设备运行', 'Close window, keep running', lang);
+  if (norm === 'ask') return tr('每次关闭时询问', 'Ask every time', lang);
+  return tr('关闭窗口并停止设备', 'Close window & stop device', lang);
 }
 
 export function normalizeRefreshRate(hz: number | undefined): number {
@@ -245,10 +250,10 @@ export function cpuCoresToProfile(cores: number): string {
   return 'Balanced';
 }
 
-export function formatGpuModeLabel(gpuMode: string): string {
+export function formatGpuModeLabel(gpuMode: string, lang?: string): string {
   if (gpuMode === 'vulkan') return 'Vulkan';
   if (gpuMode === 'gles') return 'OpenGL ES';
-  return 'CPU 软渲';
+  return tr('CPU 软件渲染', 'CPU Software', lang);
 }
 
 export function normalizeSyscallMode(mode: string | undefined): string {
@@ -258,11 +263,11 @@ export function normalizeSyscallMode(mode: string | undefined): string {
   return 'adaptive';
 }
 
-export function formatSyscallModeLabel(mode: string): string {
-  if (mode === 'pure_seccomp') return '纯净模式';
-  if (mode === 'hybrid') return '混合模式';
-  if (mode === 'inline') return '原版内联';
-  return '自适应';
+export function formatSyscallModeLabel(mode: string, lang?: string): string {
+  if (mode === 'pure_seccomp') return tr('纯净模式', 'Pure Seccomp', lang);
+  if (mode === 'hybrid') return tr('混合模式', 'Hybrid', lang);
+  if (mode === 'inline') return tr('原版内联', 'Inline', lang);
+  return tr('自适应', 'Adaptive', lang);
 }
 
 export function normalizeArm32TranslatorMode(mode: string | undefined): string {
@@ -272,12 +277,14 @@ export function normalizeArm32TranslatorMode(mode: string | undefined): string {
   return 'auto';
 }
 
-export function formatArm32TranslatorModeLabel(mode: string): string {
-  return mode === 'qemu' ? '内置通用兼容引擎' : '自动（优先高性能加速引擎）';
+export function formatArm32TranslatorModeLabel(mode: string, lang?: string): string {
+  return mode === 'qemu'
+    ? tr('内置通用兼容引擎', 'Built-in Compat Engine', lang)
+    : tr('自动（优先高性能加速引擎）', 'Auto (High-Speed Engine First)', lang);
 }
 
-export function formatDiskSize(mb: number): string {
-  if (mb <= 0.05) return '未初始化';
+export function formatDiskSize(mb: number, lang?: string): string {
+  if (mb <= 0.05) return tr('未初始化', 'Not initialized', lang);
   if (mb >= 1024) {
     return `${(mb / 1024).toFixed(2)} GB`;
   }
@@ -322,7 +329,7 @@ class InstanceManagerStore {
     return {
       id: 'inst_0',
       index: 0,
-      name: 'Android 14 · 默认设备',
+      name: tr('Android 14 · 默认设备', 'Android 14 · Default'),
       deviceType: isTablet ? 'tablet' : 'phone',
       androidVersion: 'Android 14',
       baseImageId: 'redroid14',
@@ -402,8 +409,10 @@ class InstanceManagerStore {
                 bridgeNotifications: parsed.globalSettings.bridgeNotifications ?? def.bridgeNotifications,
                 wallResolutionKey: parsed.globalSettings.wallResolutionKey ?? def.wallResolutionKey,
                 wallColumns: parsed.globalSettings.wallColumns ?? def.wallColumns,
+                language: normalizeLangPref(parsed.globalSettings.language),
               };
             }
+            initAppLang(this.settings.language);
             this.syncFusionRunModes();
             return;
           }
@@ -607,7 +616,7 @@ class InstanceManagerStore {
     const copy: DeviceInstance = cloneInstanceRecord(src);
     copy.id = id;
     copy.index = idx;
-    copy.name = `${src.name} 副本`;
+    copy.name = `${src.name} ${tr('副本', 'Copy')}`;
     copy.dataSubdir = `instances/${id}`;
     copy.runMode = 'emulator';
     copy.adbPort = this.allocateAdbPort();
@@ -704,11 +713,13 @@ class InstanceManagerStore {
       bridgeNotifications: this.settings.bridgeNotifications,
       wallResolutionKey: this.settings.wallResolutionKey,
       wallColumns: this.settings.wallColumns,
+      language: normalizeLangPref(this.settings.language),
     };
   }
 
   public saveGlobalSettings(filesDir: string, next: GlobalSettings): void {
     this.ensureLoaded(filesDir);
+    const nextLang: string = normalizeLangPref(next.language);
     this.settings = {
       autoBootDefault: next.autoBootDefault,
       batchStartIntervalSec: next.batchStartIntervalSec,
@@ -721,7 +732,9 @@ class InstanceManagerStore {
       bridgeNotifications: next.bridgeNotifications !== false,
       wallResolutionKey: next.wallResolutionKey && next.wallResolutionKey.length > 0 ? next.wallResolutionKey : '960x540',
       wallColumns: next.wallColumns ?? 0,
+      language: nextLang,
     };
+    initAppLang(nextLang);
     this.syncFusionRunModes();
     this.persist();
   }
