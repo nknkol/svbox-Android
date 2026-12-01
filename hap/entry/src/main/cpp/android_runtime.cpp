@@ -1935,27 +1935,142 @@ std::string AndroidRuntime::IconsHostDir() const {
     return iconsHostDir_;
 }
 
+pid_t AndroidRuntime::SpawnWmAgentProcess(const std::string& logDir) {
+    std::vector<std::string> wmArgv = BaseSvboxArgs();
+    // Run SvboxWmAgent as SHELL_UID (2000, com.android.shell) so ClipboardService
+    // (READ_CLIPBOARD_IN_BACKGROUND), DisplayManager, InputManager, and ActivityTaskManager
+    // grant full scrcpy-equivalent privileges without focus denials.
+    for (size_t ui = 0; ui + 1 < wmArgv.size(); ++ui) {
+        if (wmArgv[ui] == "-u") {
+            wmArgv[ui + 1] = "2000:2000";
+            break;
+        }
+    }
+    wmArgv.push_back("-e");
+    wmArgv.push_back("CLASSPATH=/data/local/tmp/svbox_wm/svbox-wm-agent.jar");
+    wmArgv.push_back("--");
+    wmArgv.push_back("system/bin/app_process64");
+    wmArgv.push_back("-Xms4m");
+    wmArgv.push_back("-Xmx64m");
+    wmArgv.push_back("-Xusejit:false");
+    wmArgv.push_back("-Dsvbox.jni.dir=/data/local/tmp/svbox_wm");
+    wmArgv.push_back("/system/bin");
+    wmArgv.push_back("org.svbox.wm.SvboxWmAgent");
+    wmArgv.push_back("/ipc/wm_agent.sock");
+    wmArgv.push_back("/ipc/gfxstream.sock.present");
+    wmArgv.push_back("/ipc/icons");
+    pid_t pid = Spawn(wmArgv, false, logDir + "/wm_agent.log");
+    wmAgentPid_.store(pid);
+    return pid;
+}
+
+bool AndroidRuntime::TryRespawnWmAgentIfDead() {
+    if (!running_.load() || !wmAgentReady_.load()) return false;
+    std::lock_guard<std::mutex> rlk(wmAgentRespawnMu_);
+    if (!running_.load()) return false;
+
+    std::string sockPath;
+    std::string logDir;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        sockPath = wmSockPath_;
+        logDir = wmAgentLogDir_;
+    }
+    if (sockPath.empty() || logDir.empty()) return false;
+
+    // Quick check if another thread already respawned SvboxWmAgent and it's reachable now.
+    if (FileExists(sockPath)) {
+        int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (probe >= 0) {
+            struct sockaddr_un sa = {};
+            sa.sun_family = AF_UNIX;
+            std::strncpy(sa.sun_path, sockPath.c_str(), sizeof(sa.sun_path) - 1);
+            if (connect(probe, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) == 0) {
+                close(probe);
+                return true;
+            }
+            close(probe);
+        }
+    }
+
+    pid_t curPid = wmAgentPid_.load();
+    bool dead = (curPid <= 0);
+    if (curPid > 0) {
+        int st = 0;
+        pid_t wr = waitpid(curPid, &st, WNOHANG);
+        if (wr == curPid) {
+            OH_LOG_WARN(LOG_APP, "SvboxWmAgent (pid=%d, status=0x%x) exited unexpectedly; respawning",
+                        static_cast<int>(curPid), st);
+            dead = true;
+        } else if (kill(curPid, 0) != 0 && errno == ESRCH) {
+            OH_LOG_WARN(LOG_APP, "SvboxWmAgent (pid=%d) vanished; respawning", static_cast<int>(curPid));
+            dead = true;
+        }
+    }
+    if (!dead) return false;
+
+    int count = wmAgentRespawns_.fetch_add(1) + 1;
+    if (count > 8) {
+        OH_LOG_ERROR(LOG_APP, "SvboxWmAgent respawn limit reached (%d)", count);
+        return false;
+    }
+
+    unlink(sockPath.c_str());
+    pid_t newPid = SpawnWmAgentProcess(logDir);
+    if (newPid <= 0) return false;
+    OH_LOG_INFO(LOG_APP, "Respawned SvboxWmAgent pid=%d (#%d)", static_cast<int>(newPid), count);
+
+    for (int i = 0; i < 40 && running_.load(); ++i) {
+        if (!SleepCancelableMs(250)) return false;
+        if (FileExists(sockPath)) {
+            std::string pong = WmRpc("PING", 2000);
+            if (pong.find("\"ok\":true") != std::string::npos) {
+                OH_LOG_INFO(LOG_APP, "Respawned SvboxWmAgent online (#%d)", count);
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 std::string AndroidRuntime::WmRpc(const std::string& cmd, int timeoutMs) {
     std::string sockPath;
     {
         std::lock_guard<std::mutex> lk(mu_);
         sockPath = wmSockPath_;
     }
-    if (!running_.load() || sockPath.empty() || !FileExists(sockPath)) {
+    if (!running_.load() || sockPath.empty()) {
         return "{\"ok\":false,\"error\":\"wm_agent not ready\"}";
     }
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        return "{\"ok\":false,\"error\":\"socket failed\"}";
+    const bool allowRespawn = (cmd != "PING") && wmAgentReady_.load();
+    if (!FileExists(sockPath)) {
+        if (!allowRespawn || !TryRespawnWmAgentIfDead() || !FileExists(sockPath)) {
+            return "{\"ok\":false,\"error\":\"wm_agent not ready\"}";
+        }
     }
-    struct timeval tv = { timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-    struct sockaddr_un sa = {};
-    sa.sun_family = AF_UNIX;
-    std::strncpy(sa.sun_path, sockPath.c_str(), sizeof(sa.sun_path) - 1);
-    if (connect(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) < 0) {
+    int fd = -1;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) {
+            return "{\"ok\":false,\"error\":\"socket failed\"}";
+        }
+        struct timeval tv = { timeoutMs / 1000, (timeoutMs % 1000) * 1000 };
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        struct sockaddr_un sa = {};
+        sa.sun_family = AF_UNIX;
+        std::strncpy(sa.sun_path, sockPath.c_str(), sizeof(sa.sun_path) - 1);
+        if (connect(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) == 0) {
+            break;
+        }
         close(fd);
+        fd = -1;
+        if (attempt == 0 && allowRespawn && TryRespawnWmAgentIfDead()) {
+            continue;
+        }
+        return "{\"ok\":false,\"error\":\"connect wm_agent failed\"}";
+    }
+    if (fd < 0) {
         return "{\"ok\":false,\"error\":\"connect wm_agent failed\"}";
     }
     std::string line = cmd + "\n";
@@ -2066,7 +2181,10 @@ void AndroidRuntime::WmEventLoop(std::string sockPath) {
         std::strncpy(sa.sun_path, sockPath.c_str(), sizeof(sa.sun_path) - 1);
         if (connect(fd, reinterpret_cast<struct sockaddr*>(&sa), sizeof(sa)) < 0) {
             close(fd);
-            if (!SleepCancelableMs(300)) return;
+            if (wmAgentReady_.load()) {
+                TryRespawnWmAgentIfDead();
+            }
+            if (!SleepCancelableMs(400)) return;
             continue;
         }
         const char* sub = "SUBSCRIBE_EVENTS\n";
@@ -2948,6 +3066,8 @@ void AndroidRuntime::FastKillForExit() {
     running_.store(false);
     paused_.store(false);
     wmAgentReady_.store(false);
+    wmAgentPid_.store(-1);
+    wmAgentRespawns_.store(0);
     bootanimPid_.store(-1);
     zygotePid_.store(-1);
     zygote32Pid_.store(-1);
@@ -5413,14 +5533,72 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         const int maxCachedProcs = (memTierPost <= 2048) ? 8
                                  : (memTierPost <= 4096) ? 12
                                  : (memTierPost <= 6144) ? 16 : 24;
-        std::thread([this, zygPid, targetHz, allowRoot, hasWmAgent, gmsActive, maxCachedProcs, wmSockCopy, logDir]() {
+        std::thread([this, zygPid, zygCmd, zfd, ufd, targetHz, allowRoot, hasWmAgent, gmsActive, maxCachedProcs, wmSockCopy, logDir]() mutable {
+            int zygRetries = 0;
             auto checkZygoteDead = [&]() -> bool {
                 if (zygPid <= 0 || !running_.load()) return false;
                 int zst = 0;
                 pid_t wr = waitpid(zygPid, &zst, WNOHANG);
                 if (wr == zygPid || (kill(zygPid, 0) != 0 && errno == ESRCH)) {
-                    OH_LOG_ERROR(LOG_APP, "Zygote64 (pid=%d) exited unexpectedly during boot (status=0x%x)",
-                                 static_cast<int>(zygPid), zst);
+                    std::string zLog;
+                    {
+                        std::ifstream zf(logDir + "/zygote64.log");
+                        if (zf) {
+                            std::string content((std::istreambuf_iterator<char>(zf)),
+                                                 std::istreambuf_iterator<char>());
+                            zLog = content.size() > 600 ? content.substr(content.size() - 600) : content;
+                        }
+                    }
+                    std::string lcLog;
+                    {
+                        std::ifstream lf(logDir + "/logcat.txt");
+                        std::string ln;
+                        std::vector<std::string> hits;
+                        while (std::getline(lf, ln)) {
+                            if (ln.find("zygote") != std::string::npos ||
+                                ln.find("Zygote") != std::string::npos ||
+                                ln.find("FATAL") != std::string::npos ||
+                                ln.find("abort") != std::string::npos ||
+                                ln.find("Check failed") != std::string::npos ||
+                                ln.find("CANNOT LINK") != std::string::npos) {
+                                hits.push_back(ln);
+                                if (hits.size() > 10) hits.erase(hits.begin());
+                            }
+                        }
+                        for (const auto& h : hits) {
+                            lcLog += h + " | ";
+                        }
+                    }
+                    OH_LOG_ERROR(LOG_APP, "Zygote64 (pid=%{public}d) exited unexpectedly during boot (status=0x%{public}x, retry=%{public}d) zlog=%{public}s logcat=%{public}s",
+                                 static_cast<int>(zygPid), zst, zygRetries, zLog.c_str(), lcLog.c_str());
+                    if (zygRetries < 2 && running_.load() && zfd >= 0 && ufd >= 0) {
+                        zygRetries++;
+                        if (!SleepCancelableMs(400)) return true;
+                        std::vector<std::string> retryArgv = BaseSvboxArgs();
+                        bool hasDoubleDash = false;
+                        for (const auto& tok : zygCmd) {
+                            if (tok == "--") { hasDoubleDash = true; break; }
+                        }
+                        if (!hasDoubleDash) {
+                            // Insert "--" right before the guest binary path ("system/bin/app_process64")
+                            for (const auto& tok : zygCmd) {
+                                if (tok == "system/bin/app_process64") {
+                                    retryArgv.push_back("--");
+                                }
+                                retryArgv.push_back(tok);
+                            }
+                        } else {
+                            retryArgv.insert(retryArgv.end(), zygCmd.begin(), zygCmd.end());
+                        }
+                        pid_t nextZyg = Spawn(retryArgv, false, logDir + "/zygote64.log", { zfd, ufd });
+                        if (nextZyg > 0) {
+                            zygPid = nextZyg;
+                            zygotePid_.store(nextZyg);
+                            OH_LOG_WARN(LOG_APP, "Respawned Zygote64 (pid=%{public}d, retry=%{public}d)",
+                                        static_cast<int>(nextZyg), zygRetries);
+                            return false;
+                        }
+                    }
                     SetStatus("Zygote64 启动异常退出，请点击重启设备");
                     return true;
                 }
@@ -5475,30 +5653,12 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             };
 
             if (hasWmAgent) {
-                std::vector<std::string> wmArgv = BaseSvboxArgs();
-                // Run SvboxWmAgent as SHELL_UID (2000, com.android.shell) so ClipboardService
-                // (READ_CLIPBOARD_IN_BACKGROUND), DisplayManager, InputManager, and ActivityTaskManager
-                // grant full scrcpy-equivalent privileges without focus denials.
-                for (size_t ui = 0; ui + 1 < wmArgv.size(); ++ui) {
-                    if (wmArgv[ui] == "-u") {
-                        wmArgv[ui + 1] = "2000:2000";
-                        break;
-                    }
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    wmAgentLogDir_ = logDir;
                 }
-                wmArgv.push_back("-e");
-                wmArgv.push_back("CLASSPATH=/data/local/tmp/svbox_wm/svbox-wm-agent.jar");
-                wmArgv.push_back("--");
-                wmArgv.push_back("system/bin/app_process64");
-                wmArgv.push_back("-Xms4m");
-                wmArgv.push_back("-Xmx32m");
-                wmArgv.push_back("-Xusejit:false");
-                wmArgv.push_back("-Dsvbox.jni.dir=/data/local/tmp/svbox_wm");
-                wmArgv.push_back("/system/bin");
-                wmArgv.push_back("org.svbox.wm.SvboxWmAgent");
-                wmArgv.push_back("/ipc/wm_agent.sock");
-                wmArgv.push_back("/ipc/gfxstream.sock.present");
-                wmArgv.push_back("/ipc/icons");
-                Spawn(wmArgv, false, logDir + "/wm_agent.log");
+                wmAgentRespawns_.store(0);
+                SpawnWmAgentProcess(logDir);
 
                 // Wait up to 60s (240 * 250ms) for SvboxWmAgent + system_server core services
                 for (int i = 0; i < 240 && running_.load(); ++i) {
@@ -5638,6 +5798,8 @@ std::string AndroidRuntime::Stop() {
     running_.store(false);
     paused_.store(false);
     wmAgentReady_.store(false);
+    wmAgentPid_.store(-1);
+    wmAgentRespawns_.store(0);
     bootanimPid_.store(-1);
     zygotePid_.store(-1);
     zygote32Pid_.store(-1);

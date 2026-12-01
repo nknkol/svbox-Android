@@ -1248,17 +1248,79 @@ public class SvboxWmAgent {
         return "{\"ok\":true,\"frames\":" + frames + ",\"base\":" + baseFrames + "}";
     }
 
+    private String dumpWindowDisplaysDirect() {
+        Object readPfd = null;
+        Object writePfd = null;
+        java.io.InputStream is = null;
+        try {
+            Object binder = null;
+            if (windowMgr != null) {
+                try {
+                    binder = windowMgr.getClass().getMethod("asBinder").invoke(windowMgr);
+                } catch (Throwable ignored) {}
+            }
+            if (binder == null) {
+                Class<?> smCls = Class.forName("android.os.ServiceManager");
+                binder = smCls.getMethod("getService", String.class).invoke(null, "window");
+            }
+            if (binder == null) return null;
+
+            Class<?> pfdCls = Class.forName("android.os.ParcelFileDescriptor");
+            Object[] pipe = (Object[]) pfdCls.getMethod("createPipe").invoke(null);
+            if (pipe == null || pipe.length < 2) return null;
+            readPfd = pipe[0];
+            writePfd = pipe[1];
+
+            java.io.FileDescriptor writeFd = (java.io.FileDescriptor) pfdCls.getMethod("getFileDescriptor").invoke(writePfd);
+            java.io.FileDescriptor readFd = (java.io.FileDescriptor) pfdCls.getMethod("getFileDescriptor").invoke(readPfd);
+
+            // Non-blocking Binder dumpAsync: zero fork(), zero /system/bin/sh, zero dumpsys subprocess!
+            binder.getClass().getMethod("dumpAsync", java.io.FileDescriptor.class, String[].class)
+                    .invoke(binder, writeFd, new String[] { "displays" });
+
+            // Close our write end immediately so readFd receives EOF once WindowManagerService finishes dumping.
+            pfdCls.getMethod("close").invoke(writePfd);
+            writePfd = null;
+
+            is = new java.io.FileInputStream(readFd);
+            byte[] buf = new byte[4096];
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(16384);
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                int take = Math.min(n, 131072 - baos.size());
+                if (take > 0) baos.write(buf, 0, take);
+                if (baos.size() >= 131072) break;
+            }
+            return baos.toString("UTF-8");
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (is != null) {
+                try { is.close(); } catch (Throwable ignored) {}
+            }
+            if (writePfd != null) {
+                try { writePfd.getClass().getMethod("close").invoke(writePfd); } catch (Throwable ignored) {}
+            }
+            if (readPfd != null) {
+                try { readPfd.getClass().getMethod("close").invoke(readPfd); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     private void systemBarWatchLoop() {
         log("systemBarWatchLoop started");
         while (true) {
             try {
-                Thread.sleep(300);
+                Thread.sleep(600);
                 List<DisplaySlot> active;
                 synchronized (slotLock) {
                     if (slotsByIdx.isEmpty()) continue;
                     active = new ArrayList<DisplaySlot>(slotsByIdx.values());
                 }
-                String dump = runShellQuick("dumpsys window displays");
+                String dump = dumpWindowDisplaysDirect();
+                if (dump == null || dump.isEmpty()) {
+                    dump = runShellQuick("dumpsys window displays");
+                }
                 if (dump == null || dump.isEmpty()) continue;
 
                 for (DisplaySlot ds : active) {
@@ -1313,9 +1375,12 @@ public class SvboxWmAgent {
     }
 
     private String runShellQuick(String sh) {
+        Process p = null;
+        BufferedReader br = null;
         try {
-            Process p = new ProcessBuilder("/system/bin/sh", "-c", sh).redirectErrorStream(true).start();
-            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+            p = new ProcessBuilder("/system/bin/sh", "-c", sh).redirectErrorStream(true).start();
+            try { p.getOutputStream().close(); } catch (Throwable ignored) {}
+            br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
             StringBuilder sb = new StringBuilder();
             String line;
             while ((line = br.readLine()) != null) {
@@ -1323,10 +1388,22 @@ public class SvboxWmAgent {
                 sb.append(line);
                 if (sb.length() > 65536) break;
             }
-            p.waitFor(2000, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!p.waitFor(2000, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly();
+            }
             return sb.toString();
         } catch (Throwable t) {
             return "";
+        } finally {
+            if (br != null) {
+                try { br.close(); } catch (Throwable ignored) {}
+            }
+            if (p != null) {
+                try { p.getInputStream().close(); } catch (Throwable ignored) {}
+                try { p.getErrorStream().close(); } catch (Throwable ignored) {}
+                try { p.getOutputStream().close(); } catch (Throwable ignored) {}
+                try { p.destroyForcibly(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -1973,14 +2050,22 @@ public class SvboxWmAgent {
             if (imeFd >= 0 && booted) {
                 return;
             }
+            Process p = null;
             try {
-                Process p = new ProcessBuilder("/system/bin/sh", "-c",
+                p = new ProcessBuilder("/system/bin/sh", "-c",
                         "ime enable org.svbox.ime/.SvboxHostImeService >/dev/null 2>&1; "
                                 + "ime set org.svbox.ime/.SvboxHostImeService >/dev/null 2>&1")
                         .redirectErrorStream(true).start();
-                p.waitFor();
+                p.waitFor(5000, java.util.concurrent.TimeUnit.MILLISECONDS);
             } catch (Throwable t) {
                 log("ensureHostImeActiveLoop warn: " + t);
+            } finally {
+                if (p != null) {
+                    try { p.getInputStream().close(); } catch (Throwable ignored) {}
+                    try { p.getErrorStream().close(); } catch (Throwable ignored) {}
+                    try { p.getOutputStream().close(); } catch (Throwable ignored) {}
+                    try { p.destroyForcibly(); } catch (Throwable ignored) {}
+                }
             }
         }
     }
@@ -2209,8 +2294,7 @@ public class SvboxWmAgent {
             String cmd = rot < 0
                     ? "wm fixed-to-user-rotation default; wm user-rotation free"
                     : ("wm fixed-to-user-rotation default; wm user-rotation lock " + r);
-            Process p = new ProcessBuilder("/system/bin/sh", "-c", cmd).redirectErrorStream(true).start();
-            p.waitFor();
+            runShellQuick(cmd);
             return "{\"ok\":true,\"rotation\":" + queryDisplay0Rotation() + ",\"via\":\"shell\"}";
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":" + jsonStr(String.valueOf(t)) + "}";
