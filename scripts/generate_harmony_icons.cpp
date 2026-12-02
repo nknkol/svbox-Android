@@ -357,11 +357,11 @@ int main() {
     });
     savePng(outDir + "/startIcon.png", 256, 256, start256);
 
-    // 4. AppGallery full-bleed opaque store icons (512x512 & 216x216)
-    auto comp512 = renderSSAA(512, 512, 3, [](double x, double y) {
+    // 4. AppGallery full-bleed opaque right-angle store icons (1024x1024 & 216x216 — exact AGC spec)
+    auto comp1024 = renderSSAA(1024, 1024, 3, [](double x, double y) {
         return over(evalBackground(x, y), evalForeground(x, y));
     });
-    savePng(outDir + "/appgallery-icon-512.png", 512, 512, comp512);
+    savePng(outDir + "/appgallery-icon-1024.png", 1024, 1024, comp1024);
 
     auto comp216 = renderSSAA(216, 216, 4, [](double x, double y) {
         return over(evalBackground(x, y), evalForeground(x, y));

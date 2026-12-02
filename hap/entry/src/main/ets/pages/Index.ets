@@ -4336,16 +4336,11 @@ struct Index {
       if (!this.workbenchFullscreen) {
         Row({ space: Spacing.SM }) {
           Row({ space: Spacing.SM }) {
-            Stack({ alignContent: Alignment.Center }) {
-              Column()
-                .width(28)
-                .height(28)
-                .borderRadius(Radius.SM)
-                .backgroundColor($r('sys.color.brand'))
-              SymbolGlyph($r('sys.symbol.pad_fill'))
-                .fontSize(IconSize.SM)
-                .fontColor([$r('sys.color.icon_on_primary')])
-            }
+            Image($r('app.media.startIcon'))
+              .width(28)
+              .height(28)
+              .objectFit(ImageFit.Contain)
+              .draggable(false)
             Text(tr('SVBox 模拟器', 'SVBox Emulator', this.appLang))
               .fontSize(FontSize.TITLE_SM)
               .fontWeight(FontWeight.Bold)
