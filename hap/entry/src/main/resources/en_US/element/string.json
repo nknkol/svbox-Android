@@ -1,9 +1,9 @@
 {
   "string": [
-    { "name": "module_desc", "value": "Android Space Runtime" },
-    { "name": "EntryAbility_desc", "value": "Android Space" },
-    { "name": "EntryAbility_label", "value": "Android Space" },
-    { "name": "tray_panel_desc", "value": "Android Space System Tray Panel" },
+    { "name": "module_desc", "value": "SVBox Emulator Runtime" },
+    { "name": "EntryAbility_desc", "value": "SVBox Emulator" },
+    { "name": "EntryAbility_label", "value": "SVBox Emulator" },
+    { "name": "tray_panel_desc", "value": "SVBox Emulator System Tray Panel" },
     { "name": "perm_internet", "value": "Provide network access for Android apps" },
     { "name": "perm_pasteboard", "value": "Sync clipboard text between HarmonyOS and Android apps" },
     { "name": "perm_download_dir", "value": "Share files with Android apps and store device backups in Download" },

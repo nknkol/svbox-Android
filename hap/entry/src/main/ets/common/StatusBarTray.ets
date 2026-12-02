@@ -80,8 +80,8 @@ export class StatusBarTray {
       this.iconOn = await this.loadIcons(true);
       this.iconKey = 'off';
       const lang: string = getAppLang();
-      const title: string = tr('Android 空间', 'Android Space', lang);
-      const hover: string = tr('Android 空间 · 空闲', 'Android Space · Idle', lang);
+      const title: string = tr('SVBox 模拟器', 'SVBox Emulator', lang);
+      const hover: string = tr('SVBox 模拟器 · 空闲', 'SVBox Emulator · Idle', lang);
       const item: statusBarManager.StatusBarItem = {
         icons: this.iconOff,
         quickOperation: {
@@ -434,9 +434,9 @@ export class StatusBarTray {
   private syncHover(runningCount: number, totalMemMb: number, lang: string): void {
     if (this.context === null) return;
     const text: string = runningCount > 0
-      ? tr(`Android 空间 · ${runningCount} 台运行中 (${totalMemMb} MB)`,
-           `Android Space · ${runningCount} running (${totalMemMb} MB)`, lang)
-      : tr('Android 空间 · 空闲', 'Android Space · Idle', lang);
+      ? tr(`SVBox 模拟器 · ${runningCount} 台运行中 (${totalMemMb} MB)`,
+           `SVBox Emulator · ${runningCount} running (${totalMemMb} MB)`, lang)
+      : tr('SVBox 模拟器 · 空闲', 'SVBox Emulator · Idle', lang);
     if (text === this.hoverText) return;
     const clipped: string = text.length > 100 ? text.substring(0, 100) : text;
     statusBarManager.updateStatusBarHoverTips(this.context, clipped).then((): void => {
@@ -457,7 +457,7 @@ export class StatusBarTray {
 
   private buildMenus(active: boolean, lang: string): statusBarManager.StatusBarGroupMenu[] {
     const openItem: statusBarManager.StatusBarMenuItem = {
-      title: tr('打开 Android 空间', 'Open Android Space', lang),
+      title: tr('打开 SVBox 模拟器', 'Open SVBox Emulator', lang),
       menuCode: MENU_OPEN,
       menuAction: { abilityName: 'EntryAbility', notifyOnly: true },
     };

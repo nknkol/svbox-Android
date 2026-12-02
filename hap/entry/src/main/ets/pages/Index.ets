@@ -4346,7 +4346,7 @@ struct Index {
                 .fontSize(IconSize.SM)
                 .fontColor([$r('sys.color.icon_on_primary')])
             }
-            Text(tr('Android 空间', 'Android Space', this.appLang))
+            Text(tr('SVBox 模拟器', 'SVBox Emulator', this.appLang))
               .fontSize(FontSize.TITLE_SM)
               .fontWeight(FontWeight.Bold)
               .fontColor($r('sys.color.font_primary'))
