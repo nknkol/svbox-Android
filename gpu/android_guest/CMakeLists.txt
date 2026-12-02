@@ -12,15 +12,30 @@ get_filename_component(REPO_ROOT "${GPU_ROOT}/.." ABSOLUTE)
 set(GF_ROOT "${GPU_ROOT}/third_party/goldfish-opengl-r")
 set(AOSP_HDR "${GPU_ROOT}/third_party/aosp_headers")
 set(NDK_SYSROOT "${GPU_ROOT}/ndk_sysroot/sysroot")
-set(ROOTFS_DIR "${REPO_ROOT}/rootfs")
 
-# Verify required Android 11 rootfs libraries exist for exact ABI linking
-set(A_LIBCXX "${ROOTFS_DIR}/vendor/lib64/libc++_shared.so")
-set(A_LIBCUTILS "${ROOTFS_DIR}/system/apex/com.android.vndk.current/lib64/libcutils.so")
-set(A_LIBLOG "${ROOTFS_DIR}/system/lib64/liblog.so")
-set(A_LIBNATIVEWINDOW "${ROOTFS_DIR}/system/lib64/libnativewindow.so")
-set(A_LIBSYNC "${ROOTFS_DIR}/system/lib64/libsync.so")
-set(A_LIBUTILS "${ROOTFS_DIR}/system/apex/com.android.vndk.current/lib64/libutils.so")
+if(NOT DEFINED SVBOX_GUEST_ARCH)
+    set(SVBOX_GUEST_ARCH "arm64")
+endif()
+
+if(SVBOX_GUEST_ARCH STREQUAL "arm32")
+    if(DEFINED SVBOX_ROOTFS32_DIR)
+        set(ROOTFS_DIR "${SVBOX_ROOTFS32_DIR}")
+    else()
+        set(ROOTFS_DIR "${REPO_ROOT}/rootfs14_3264")
+    endif()
+    set(A_LIBDIR "lib")
+else()
+    set(ROOTFS_DIR "${REPO_ROOT}/rootfs")
+    set(A_LIBDIR "lib64")
+endif()
+
+# Verify required Android rootfs libraries exist for exact ABI linking
+set(A_LIBCXX "${ROOTFS_DIR}/vendor/${A_LIBDIR}/libc++_shared.so")
+set(A_LIBCUTILS "${ROOTFS_DIR}/system/apex/com.android.vndk.current/${A_LIBDIR}/libcutils.so")
+set(A_LIBLOG "${ROOTFS_DIR}/system/${A_LIBDIR}/liblog.so")
+set(A_LIBNATIVEWINDOW "${ROOTFS_DIR}/system/${A_LIBDIR}/libnativewindow.so")
+set(A_LIBSYNC "${ROOTFS_DIR}/system/${A_LIBDIR}/libsync.so")
+set(A_LIBUTILS "${ROOTFS_DIR}/system/apex/com.android.vndk.current/${A_LIBDIR}/libutils.so")
 
 foreach(_lib ${A_LIBCXX} ${A_LIBCUTILS} ${A_LIBLOG} ${A_LIBNATIVEWINDOW} ${A_LIBSYNC} ${A_LIBUTILS})
     if(NOT EXISTS "${_lib}")
@@ -84,8 +99,8 @@ add_compile_options(
     -Wno-macro-redefined
 )
 
-# Output staging layout matching Android /vendor/lib64/{,egl,hw}
-set(OUT_LIB64 "${CMAKE_BINARY_DIR}/out/lib64")
+# Output staging layout matching Android /vendor/{lib64,lib}/{,egl,hw}
+set(OUT_LIB64 "${CMAKE_BINARY_DIR}/out/${A_LIBDIR}")
 set(OUT_EGL "${OUT_LIB64}/egl")
 set(OUT_HW "${OUT_LIB64}/hw")
 
@@ -105,7 +120,19 @@ function(svbox_android_so target_name subdir)
         -Wl,--no-undefined
         -Wl,--exclude-libs,ALL
     )
-    target_link_libraries(${target_name} PRIVATE ${A_LIBCXX} dl m)
+    if(SVBOX_GUEST_ARCH STREQUAL "arm32")
+        target_link_libraries(${target_name} PRIVATE
+            ${SVBOX_ARM32_CRTBEGIN}
+            ${A_LIBCXX}
+            ${SVBOX_ARM32_BUILTINS}
+            ${SVBOX_ARM32_LIBC}
+            ${SVBOX_ARM32_LIBM}
+            ${SVBOX_ARM32_LIBDL}
+            ${SVBOX_ARM32_CRTEND}
+        )
+    else()
+        target_link_libraries(${target_name} PRIVATE ${A_LIBCXX} dl m)
+    endif()
 endfunction()
 
 # =============================================================================

@@ -847,8 +847,15 @@ void InputBridge::InjectTouch(int32_t fingerId, int action, float x, float y) {
 }
 
 void InputBridge::InjectTouchForDisplay(int displaySlot, int32_t fingerId, int action, float x, float y) {
-    if (!running_.load()) return;
+    TouchPointInput pt{ fingerId, action, x, y };
+    InjectTouchFrameForDisplay(displaySlot, &pt, 1, 0);
+}
+
+void InputBridge::InjectTouchFrameForDisplay(int displaySlot, const TouchPointInput* pts, int count,
+                                             int64_t timeStampNs) {
+    if (!running_.load() || !pts || count <= 0) return;
     if (displaySlot < 0 || displaySlot > kMaxSecondaryDisplays) return;
+    if (count > 10) count = 10;
 
     EvdevServer* targetSrv = &touchSrv_;
     std::mutex* stateMu = &touchStateMu_;
@@ -859,13 +866,10 @@ void InputBridge::InjectTouchForDisplay(int displaySlot, int32_t fingerId, int a
     int64_t* lastMouseDownUsPtr = &lastMouseDownUs_;
     int* lastMouseAxPtr = &lastMouseAx_;
     int* lastMouseAyPtr = &lastMouseAy_;
-    int ax = 0;
-    int ay = 0;
+    int32_t secSurfW = 1000;
+    int32_t secSurfH = 1000;
 
-    if (displaySlot == 0) {
-        ax = MapCoordX(x);
-        ay = MapCoordY(y);
-    } else {
+    if (displaySlot > 0) {
         int idx = displaySlot - 1;
         targetSrv = &secondaryTouchSrvs_[idx];
         auto& st = secondaryTouchState_[idx];
@@ -877,74 +881,163 @@ void InputBridge::InjectTouchForDisplay(int displaySlot, int32_t fingerId, int a
         lastMouseDownUsPtr = &st.lastMouseDownUs;
         lastMouseAxPtr = &st.lastMouseAx;
         lastMouseAyPtr = &st.lastMouseAy;
-        ax = MapSecondaryCoord(x, st.surfaceW.load());
-        ay = MapSecondaryCoord(y, st.surfaceH.load());
+        secSurfW = st.surfaceW.load();
+        secSurfH = st.surfaceH.load();
     }
 
     struct timeval tv = NowMonotonicTv();
     int64_t nowUs = static_cast<int64_t>(tv.tv_sec) * 1000000LL + static_cast<int64_t>(tv.tv_usec);
+    if (timeStampNs > 0) {
+        int64_t tsUs = timeStampNs / 1000LL;
+        int64_t delta = nowUs - tsUs;
+        if (delta >= -50000LL && delta <= 250000LL) {
+            tv.tv_sec = static_cast<time_t>(tsUs / 1000000LL);
+            tv.tv_usec = static_cast<suseconds_t>(tsUs % 1000000LL);
+        }
+    }
+
     std::vector<struct input_event> evs;
-    evs.reserve(10);
+    evs.reserve(static_cast<size_t>(count) * 7u + 4u);
 
     std::lock_guard<std::mutex> lk(*stateMu);
-    // Drop synthetic touch DOWN duplicated alongside an active mouse click at the same coordinate
-    // so Chromium/WebView does not misclassify a single mouse click as a 2-finger pinch gesture.
-    if (fingerId != 9000 && action == 0 && *mouseLeftDownPtr &&
-        (nowUs - *lastMouseDownUsPtr) >= 0 && (nowUs - *lastMouseDownUsPtr) < 40000 &&
-        std::abs(ax - *lastMouseAxPtr) <= 6 && std::abs(ay - *lastMouseAyPtr) <= 6) {
-        return;
-    }
-    int slot = -1;
     int activeBefore = 0;
     for (int i = 0; i < 10; ++i) {
         if (slotFinger[i] >= 0) activeBefore++;
-        if (slotFinger[i] == fingerId) slot = i;
     }
 
-    if (action == 0) {
-        lastPtrX_[displaySlot].store(x);
-        lastPtrY_[displaySlot].store(y);
-        if (slot < 0) {
-            for (int i = 0; i < 10; ++i) {
-                if (slotFinger[i] < 0) { slot = i; break; }
+    bool anyCancel = false;
+    for (int p = 0; p < count; ++p) {
+        if (pts[p].action == 3) {
+            anyCancel = true;
+            break;
+        }
+    }
+
+    if (anyCancel) {
+        for (int i = 0; i < 10; ++i) {
+            if (slotFinger[i] >= 0) {
+                slotFinger[i] = -1;
+                slotTrack[i] = -1;
+                PushEv(evs, tv, EV_ABS, ABS_MT_SLOT, i);
+                PushEv(evs, tv, EV_ABS, ABS_MT_TRACKING_ID, -1);
             }
         }
-        if (slot < 0) return;
-        int32_t tid = (*nextTid)++;
-        if (*nextTid > 65000) *nextTid = 1;
-        slotFinger[slot] = fingerId;
-        slotTrack[slot] = tid;
-        PushEv(evs, tv, EV_ABS, ABS_MT_SLOT, slot);
-        PushEv(evs, tv, EV_ABS, ABS_MT_TRACKING_ID, tid);
-        PushEv(evs, tv, EV_ABS, ABS_MT_POSITION_X, ax);
-        PushEv(evs, tv, EV_ABS, ABS_MT_POSITION_Y, ay);
-        PushEv(evs, tv, EV_ABS, ABS_MT_TOUCH_MAJOR, 16);
-        PushEv(evs, tv, EV_ABS, ABS_MT_PRESSURE, 128);
-        if (activeBefore == 0) PushEv(evs, tv, EV_KEY, BTN_TOUCH, 1);
-        PushEv(evs, tv, EV_SYN, SYN_REPORT, 0);
-    } else if (action == 1) {
-        if (slot < 0) return;
-        PushEv(evs, tv, EV_ABS, ABS_MT_SLOT, slot);
-        PushEv(evs, tv, EV_ABS, ABS_MT_POSITION_X, ax);
-        PushEv(evs, tv, EV_ABS, ABS_MT_POSITION_Y, ay);
-        PushEv(evs, tv, EV_SYN, SYN_REPORT, 0);
-    } else {
-        if (slot < 0) return;
-        slotFinger[slot] = -1;
-        slotTrack[slot] = -1;
-        int activeAfter = 0;
-        for (int i = 0; i < 10; ++i) {
-            if (slotFinger[i] >= 0) activeAfter++;
+        if (activeBefore > 0) {
+            PushEv(evs, tv, EV_KEY, BTN_TOUCH, 0);
         }
-        PushEv(evs, tv, EV_ABS, ABS_MT_SLOT, slot);
-        PushEv(evs, tv, EV_ABS, ABS_MT_TRACKING_ID, -1);
-        if (activeAfter == 0) PushEv(evs, tv, EV_KEY, BTN_TOUCH, 0);
-        PushEv(evs, tv, EV_SYN, SYN_REPORT, 0);
+        if (!evs.empty()) {
+            PushEv(evs, tv, EV_SYN, SYN_REPORT, 0);
+            BroadcastEvents(targetSrv, evs.data(), evs.size() * sizeof(struct input_event));
+        }
+        return;
     }
 
-    if (!evs.empty()) {
-        BroadcastEvents(targetSrv, evs.data(), evs.size() * sizeof(struct input_event));
+    int activeNow = activeBefore;
+    bool emitted = false;
+
+    for (int p = 0; p < count; ++p) {
+        const int32_t fingerId = pts[p].fingerId;
+        const int action = pts[p].action;
+        const float x = pts[p].x;
+        const float y = pts[p].y;
+        const int ax = (displaySlot == 0) ? MapCoordX(x) : MapSecondaryCoord(x, secSurfW);
+        const int ay = (displaySlot == 0) ? MapCoordY(y) : MapSecondaryCoord(y, secSurfH);
+
+        // Drop synthetic touch DOWN duplicated alongside an active mouse click at the same coordinate
+        if (fingerId != 9000 && action == 0 && *mouseLeftDownPtr &&
+            (nowUs - *lastMouseDownUsPtr) >= 0 && (nowUs - *lastMouseDownUsPtr) < 40000 &&
+            std::abs(ax - *lastMouseAxPtr) <= 6 && std::abs(ay - *lastMouseAyPtr) <= 6) {
+            continue;
+        }
+
+        int slot = -1;
+        for (int i = 0; i < 10; ++i) {
+            if (slotFinger[i] == fingerId) {
+                slot = i;
+                break;
+            }
+        }
+
+        if (action == 0) {
+            lastPtrX_[displaySlot].store(x);
+            lastPtrY_[displaySlot].store(y);
+            if (slot < 0) {
+                for (int i = 0; i < 10; ++i) {
+                    if (slotFinger[i] < 0) {
+                        slot = i;
+                        break;
+                    }
+                }
+                if (slot < 0) continue;
+                int32_t tid = (*nextTid)++;
+                if (*nextTid > 65000) *nextTid = 1;
+                slotFinger[slot] = fingerId;
+                slotTrack[slot] = tid;
+                activeNow++;
+                PushEv(evs, tv, EV_ABS, ABS_MT_SLOT, slot);
+                PushEv(evs, tv, EV_ABS, ABS_MT_TRACKING_ID, tid);
+                PushEv(evs, tv, EV_ABS, ABS_MT_POSITION_X, ax);
+                PushEv(evs, tv, EV_ABS, ABS_MT_POSITION_Y, ay);
+                PushEv(evs, tv, EV_ABS, ABS_MT_TOUCH_MAJOR, 16);
+                PushEv(evs, tv, EV_ABS, ABS_MT_PRESSURE, 128);
+                emitted = true;
+            } else {
+                // Already down -> update coordinates without duplicating tracking ID
+                PushEv(evs, tv, EV_ABS, ABS_MT_SLOT, slot);
+                PushEv(evs, tv, EV_ABS, ABS_MT_POSITION_X, ax);
+                PushEv(evs, tv, EV_ABS, ABS_MT_POSITION_Y, ay);
+                emitted = true;
+            }
+        } else if (action == 1) {
+            if (slot < 0) {
+                // Finger appeared mid-gesture (e.g. second finger entered during multi-touch):
+                // auto-assign a slot so multi-touch never silently drops a pointer.
+                for (int i = 0; i < 10; ++i) {
+                    if (slotFinger[i] < 0) {
+                        slot = i;
+                        break;
+                    }
+                }
+                if (slot < 0) continue;
+                int32_t tid = (*nextTid)++;
+                if (*nextTid > 65000) *nextTid = 1;
+                slotFinger[slot] = fingerId;
+                slotTrack[slot] = tid;
+                activeNow++;
+                PushEv(evs, tv, EV_ABS, ABS_MT_SLOT, slot);
+                PushEv(evs, tv, EV_ABS, ABS_MT_TRACKING_ID, tid);
+                PushEv(evs, tv, EV_ABS, ABS_MT_POSITION_X, ax);
+                PushEv(evs, tv, EV_ABS, ABS_MT_POSITION_Y, ay);
+                PushEv(evs, tv, EV_ABS, ABS_MT_TOUCH_MAJOR, 16);
+                PushEv(evs, tv, EV_ABS, ABS_MT_PRESSURE, 128);
+                emitted = true;
+            } else {
+                PushEv(evs, tv, EV_ABS, ABS_MT_SLOT, slot);
+                PushEv(evs, tv, EV_ABS, ABS_MT_POSITION_X, ax);
+                PushEv(evs, tv, EV_ABS, ABS_MT_POSITION_Y, ay);
+                emitted = true;
+            }
+        } else {
+            // action == 2 (UP)
+            if (slot < 0) continue;
+            slotFinger[slot] = -1;
+            slotTrack[slot] = -1;
+            if (activeNow > 0) activeNow--;
+            PushEv(evs, tv, EV_ABS, ABS_MT_SLOT, slot);
+            PushEv(evs, tv, EV_ABS, ABS_MT_TRACKING_ID, -1);
+            emitted = true;
+        }
     }
+
+    if (!emitted) return;
+
+    if (activeBefore == 0 && activeNow > 0) {
+        PushEv(evs, tv, EV_KEY, BTN_TOUCH, 1);
+    } else if (activeBefore > 0 && activeNow == 0) {
+        PushEv(evs, tv, EV_KEY, BTN_TOUCH, 0);
+    }
+    PushEv(evs, tv, EV_SYN, SYN_REPORT, 0);
+    BroadcastEvents(targetSrv, evs.data(), evs.size() * sizeof(struct input_event));
 }
 
 void InputBridge::InjectMouse(int action, int button, float x, float y) {

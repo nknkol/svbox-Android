@@ -1992,5 +1992,222 @@ static HostConnection* createOrGetHostConnection() {
             VK_SAMPLER_YCBCR_MODEL_CONVERSION_RGB_IDENTITY;""",
     )
 
+    # Coalesce small/medium GLES2/3 texture and buffer uploads directly into the
+    # 4 MiB IOStream buffer without forcing per-call stream->flush() + 3 send()s.
+    patch_file(
+        "system/GLESv2_enc/IOStream2.cpp",
+        """        if (startOffset == 0 &&
+                pixelRowSize == totalRowSize) {
+            // fast path
+            writeFully(pixels, pixelDataSize);
+        } else if (pixelRowSize == totalRowSize && (pixelRowSize == width * bpp)) {
+            // fast path but with skip in the beginning
+            std::vector<char> paddingToDiscard(startOffset, 0);
+            writeFully(&paddingToDiscard[0], startOffset);
+            writeFully((char*)pixels + startOffset, pixelDataSize - startOffset);
+        } else {
+            int totalReadback = 0;""",
+        """        if (startOffset == 0 &&
+                pixelRowSize == totalRowSize) {
+            // Coalesce small/medium tightly-packed texture uploads (glyph atlases,
+            // UI icons, tiles <= 512 KiB) directly into the 4 MiB IOStream buffer
+            // without flushing; flush first only for large zero-copy writeFully().
+            if (pixelDataSize <= 524288) {
+                unsigned char* dst = alloc(pixelDataSize);
+                if (dst) {
+                    memcpy(dst, pixels, pixelDataSize);
+                } else {
+                    flush();
+                    writeFully(pixels, pixelDataSize);
+                }
+            } else {
+                flush();
+                writeFully(pixels, pixelDataSize);
+            }
+        } else if (pixelRowSize == totalRowSize && (pixelRowSize == width * bpp)) {
+            flush();
+            // fast path but with skip in the beginning
+            std::vector<char> paddingToDiscard(startOffset, 0);
+            writeFully(&paddingToDiscard[0], startOffset);
+            writeFully((char*)pixels + startOffset, pixelDataSize - startOffset);
+        } else {
+            flush();
+            int totalReadback = 0;""",
+    )
+    patch_file(
+        "system/GLESv2_enc/IOStream2.cpp",
+        """    } else {
+        int bpp = 0;
+        int startOffset = 0;""",
+        """    } else {
+        flush();
+        int bpp = 0;
+        int startOffset = 0;""",
+    )
+    patch_file(
+        "system/GLESv2_enc/gl2_enc.cpp",
+        """\tbuf = stream->alloc(8 + 4 + 4);
+\tptr = buf;
+\tint tmp = OP_glBufferData;memcpy(ptr, &tmp, 4); ptr += 4;
+\tmemcpy(ptr, &totalSize, 4);  ptr += 4;
+
+\t\tmemcpy(ptr, &target, 4); ptr += 4;
+\t\tmemcpy(ptr, &size, 4); ptr += 4;
+
+\tif (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+\tstream->flush();
+\tstream->writeFully(&__size_data,4);
+\tif (useChecksum) checksumCalculator->addBuffer(&__size_data,4);
+\tif (data != NULL) {
+\t\tstream->writeFully(data, __size_data);
+\t\tif (useChecksum) checksumCalculator->addBuffer(data, __size_data);
+\t}""",
+        """\tbuf = stream->alloc(8 + 4 + 4 + 4);
+\tptr = buf;
+\tint tmp = OP_glBufferData;memcpy(ptr, &tmp, 4); ptr += 4;
+\tmemcpy(ptr, &totalSize, 4);  ptr += 4;
+
+\t\tmemcpy(ptr, &target, 4); ptr += 4;
+\t\tmemcpy(ptr, &size, 4); ptr += 4;
+\t\tmemcpy(ptr, &__size_data, 4); ptr += 4;
+
+\tif (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+\tif (data != NULL && __size_data > 0) {
+\t\tif (__size_data <= 1048576) {
+\t\t\tunsigned char *dst = stream->alloc(__size_data);
+\t\t\tif (dst) {
+\t\t\t\tmemcpy(dst, data, __size_data);
+\t\t\t} else {
+\t\t\t\tstream->flush();
+\t\t\t\tstream->writeFully(data, __size_data);
+\t\t\t}
+\t\t} else {
+\t\t\tstream->flush();
+\t\t\tstream->writeFully(data, __size_data);
+\t\t}
+\t\tif (useChecksum) checksumCalculator->addBuffer(data, __size_data);
+\t}""",
+    )
+    patch_file(
+        "system/GLESv2_enc/gl2_enc.cpp",
+        """\tbuf = stream->alloc(8 + 4 + 4 + 4);
+\tptr = buf;
+\tint tmp = OP_glBufferSubData;memcpy(ptr, &tmp, 4); ptr += 4;
+\tmemcpy(ptr, &totalSize, 4);  ptr += 4;
+
+\t\tmemcpy(ptr, &target, 4); ptr += 4;
+\t\tmemcpy(ptr, &offset, 4); ptr += 4;
+\t\tmemcpy(ptr, &size, 4); ptr += 4;
+
+\tif (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+\tstream->flush();
+\tstream->writeFully(&__size_data,4);
+\tif (useChecksum) checksumCalculator->addBuffer(&__size_data,4);
+\tif (data != NULL) {
+\t\tstream->writeFully(data, __size_data);
+\t\tif (useChecksum) checksumCalculator->addBuffer(data, __size_data);
+\t}""",
+        """\tbuf = stream->alloc(8 + 4 + 4 + 4 + 4);
+\tptr = buf;
+\tint tmp = OP_glBufferSubData;memcpy(ptr, &tmp, 4); ptr += 4;
+\tmemcpy(ptr, &totalSize, 4);  ptr += 4;
+
+\t\tmemcpy(ptr, &target, 4); ptr += 4;
+\t\tmemcpy(ptr, &offset, 4); ptr += 4;
+\t\tmemcpy(ptr, &size, 4); ptr += 4;
+\t\tmemcpy(ptr, &__size_data, 4); ptr += 4;
+
+\tif (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+\tif (data != NULL && __size_data > 0) {
+\t\tif (__size_data <= 1048576) {
+\t\t\tunsigned char *dst = stream->alloc(__size_data);
+\t\t\tif (dst) {
+\t\t\t\tmemcpy(dst, data, __size_data);
+\t\t\t} else {
+\t\t\t\tstream->flush();
+\t\t\t\tstream->writeFully(data, __size_data);
+\t\t\t}
+\t\t} else {
+\t\t\tstream->flush();
+\t\t\tstream->writeFully(data, __size_data);
+\t\t}
+\t\tif (useChecksum) checksumCalculator->addBuffer(data, __size_data);
+\t}""",
+    )
+    patch_file(
+        "system/GLESv2_enc/gl2_enc.cpp",
+        """\tbuf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+\tptr = buf;
+\tint tmp = OP_glTexImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
+\tmemcpy(ptr, &totalSize, 4);  ptr += 4;
+
+\t\tmemcpy(ptr, &target, 4); ptr += 4;
+\t\tmemcpy(ptr, &level, 4); ptr += 4;
+\t\tmemcpy(ptr, &internalformat, 4); ptr += 4;
+\t\tmemcpy(ptr, &width, 4); ptr += 4;
+\t\tmemcpy(ptr, &height, 4); ptr += 4;
+\t\tmemcpy(ptr, &border, 4); ptr += 4;
+\t\tmemcpy(ptr, &format, 4); ptr += 4;
+\t\tmemcpy(ptr, &type, 4); ptr += 4;
+
+\tif (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+\tstream->flush();
+\tstream->writeFully(&__size_pixels,4);
+\tif (useChecksum) checksumCalculator->addBuffer(&__size_pixels,4);""",
+        """\tbuf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+\tptr = buf;
+\tint tmp = OP_glTexImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
+\tmemcpy(ptr, &totalSize, 4);  ptr += 4;
+
+\t\tmemcpy(ptr, &target, 4); ptr += 4;
+\t\tmemcpy(ptr, &level, 4); ptr += 4;
+\t\tmemcpy(ptr, &internalformat, 4); ptr += 4;
+\t\tmemcpy(ptr, &width, 4); ptr += 4;
+\t\tmemcpy(ptr, &height, 4); ptr += 4;
+\t\tmemcpy(ptr, &border, 4); ptr += 4;
+\t\tmemcpy(ptr, &format, 4); ptr += 4;
+\t\tmemcpy(ptr, &type, 4); ptr += 4;
+\t\tmemcpy(ptr, &__size_pixels, 4); ptr += 4;
+
+\tif (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);""",
+    )
+    patch_file(
+        "system/GLESv2_enc/gl2_enc.cpp",
+        """\tbuf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+\tptr = buf;
+\tint tmp = OP_glTexSubImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
+\tmemcpy(ptr, &totalSize, 4);  ptr += 4;
+
+\t\tmemcpy(ptr, &target, 4); ptr += 4;
+\t\tmemcpy(ptr, &level, 4); ptr += 4;
+\t\tmemcpy(ptr, &xoffset, 4); ptr += 4;
+\t\tmemcpy(ptr, &yoffset, 4); ptr += 4;
+\t\tmemcpy(ptr, &width, 4); ptr += 4;
+\t\tmemcpy(ptr, &height, 4); ptr += 4;
+\t\tmemcpy(ptr, &format, 4); ptr += 4;
+\t\tmemcpy(ptr, &type, 4); ptr += 4;
+
+\tif (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);
+\tstream->flush();
+\tstream->writeFully(&__size_pixels,4);
+\tif (useChecksum) checksumCalculator->addBuffer(&__size_pixels,4);""",
+        """\tbuf = stream->alloc(8 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4 + 4);
+\tptr = buf;
+\tint tmp = OP_glTexSubImage2D;memcpy(ptr, &tmp, 4); ptr += 4;
+\tmemcpy(ptr, &totalSize, 4);  ptr += 4;
+
+\t\tmemcpy(ptr, &target, 4); ptr += 4;
+\t\tmemcpy(ptr, &level, 4); ptr += 4;
+\t\tmemcpy(ptr, &xoffset, 4); ptr += 4;
+\t\tmemcpy(ptr, &yoffset, 4); ptr += 4;
+\t\tmemcpy(ptr, &width, 4); ptr += 4;
+\t\tmemcpy(ptr, &height, 4); ptr += 4;
+\t\tmemcpy(ptr, &format, 4); ptr += 4;
+\t\tmemcpy(ptr, &type, 4); ptr += 4;
+\t\tmemcpy(ptr, &__size_pixels, 4); ptr += 4;
+
+\tif (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);""",
+    )
+
 if __name__ == "__main__":
     main()

@@ -60,6 +60,9 @@ GfxstreamBridge::~GfxstreamBridge() {
     }
     std::lock_guard<std::mutex> lk(mu_);
     ClearPendingWindowLocked();
+    for (int32_t i = 1; i < SVBOX_GFX_MAX_DISPLAYS; ++i) {
+        ClearPendingDisplayWindowLocked(i);
+    }
 }
 
 void GfxstreamBridge::ClearPendingWindowLocked() {
@@ -79,6 +82,30 @@ void GfxstreamBridge::SetPendingWindowLocked(OHNativeWindow* window, int32_t w, 
     }
     pendingW_ = w;
     pendingH_ = h;
+}
+
+void GfxstreamBridge::ClearPendingDisplayWindowLocked(int32_t slot) {
+    if (slot < 1 || slot >= SVBOX_GFX_MAX_DISPLAYS) return;
+    auto& p = pendingDisplayWindows_[slot];
+    if (p.window) {
+        NativeWinUnref(p.window);
+        p.window = nullptr;
+    }
+    p.w = 0;
+    p.h = 0;
+}
+
+void GfxstreamBridge::SetPendingDisplayWindowLocked(int32_t slot, OHNativeWindow* window,
+                                                    int32_t w, int32_t h) {
+    if (slot < 1 || slot >= SVBOX_GFX_MAX_DISPLAYS) return;
+    auto& p = pendingDisplayWindows_[slot];
+    if (p.window != window) {
+        NativeWinRef(window);
+        NativeWinUnref(p.window);
+        p.window = window;
+    }
+    p.w = w;
+    p.h = h;
 }
 
 void GfxstreamBridge::EnsureWinWorkerLocked() {
@@ -124,13 +151,20 @@ void GfxstreamBridge::WinWorkerLoop() {
                 }
             } else if (op.slot >= 1 && op.slot < SVBOX_GFX_MAX_DISPLAYS) {
                 if (op.kind == WindowOp::Kind::Set) {
-                    if (EnsureLoadedLocked() && fnSetDisplayWindow_) {
+                    SetPendingDisplayWindowLocked(op.slot, op.window, op.w, op.h);
+                    if (active_.load(std::memory_order_acquire) && EnsureLoadedLocked() &&
+                        fnSetDisplayWindow_ && op.window) {
                         int rc = fnSetDisplayWindow_(op.slot, op.window, op.w, op.h);
                         OB_LOG_INFO("SvboxGfxBridge", "gfxstream SetDisplayWindow(slot=%d, %p, %dx%d) -> %d",
                                     op.slot, static_cast<void*>(op.window), op.w, op.h, rc);
+                    } else if (op.window) {
+                        OB_LOG_INFO("SvboxGfxBridge",
+                                    "gfxstream queued pending SetDisplayWindow(slot=%d, %p, %dx%d) until Start()",
+                                    op.slot, static_cast<void*>(op.window), op.w, op.h);
                     }
                 } else {
-                    if (fnClearDisplayWindow_) {
+                    ClearPendingDisplayWindowLocked(op.slot);
+                    if (active_.load(std::memory_order_acquire) && fnClearDisplayWindow_) {
                         fnClearDisplayWindow_(op.slot);
                         OB_LOG_INFO("SvboxGfxBridge", "gfxstream ClearDisplayWindow(slot=%d) done", op.slot);
                     }
@@ -274,6 +308,17 @@ bool GfxstreamBridge::Start(const std::string& sockPath, int32_t width, int32_t 
     }
 
     active_.store(true, std::memory_order_release);
+    if (fnSetDisplayWindow_) {
+        for (int32_t slot = 1; slot < SVBOX_GFX_MAX_DISPLAYS; ++slot) {
+            const auto& p = pendingDisplayWindows_[slot];
+            if (p.window) {
+                int drc = fnSetDisplayWindow_(slot, p.window, p.w, p.h);
+                OB_LOG_INFO("SvboxGfxBridge",
+                            "Replayed pending SetDisplayWindow(slot=%d, %p, %dx%d) -> %d",
+                            slot, static_cast<void*>(p.window), p.w, p.h, drc);
+            }
+        }
+    }
     SvboxGfxStats st{};
     fnGetStats_(&st);
     OB_LOG_INFO("SvboxGfxBridge", "gfxstream started: mode=%d renderer=%s version=%s",
@@ -341,7 +386,7 @@ void GfxstreamBridge::SetVisible(bool visible) {
 }
 
 void GfxstreamBridge::SetRefreshRate(int32_t hz) {
-    if (hz != 60 && hz != 90 && hz != 120) hz = 60;
+    if (hz != 30 && hz != 45 && hz != 60 && hz != 90 && hz != 120) hz = 60;
     std::lock_guard<std::mutex> lk(mu_);
     targetHz_ = hz;
     if (active_.load(std::memory_order_acquire) && fnSetVsyncHz_) {

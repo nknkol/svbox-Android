@@ -16,8 +16,11 @@
 #include <sched.h>
 #include <sstream>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/sysinfo.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 
 namespace SchedQos {
 
@@ -152,6 +155,50 @@ bool TryReadSysCapacity(int cpu, int& outCap) {
     return false;
 }
 
+std::vector<int32_t> QueryAllOnlineCpus() {
+    std::vector<int32_t> online;
+    const char* paths[] = {
+        "/sys/devices/system/cpu/online",
+        "/sys/devices/system/cpu/present",
+    };
+    for (const char* path : paths) {
+        std::ifstream f(path);
+        std::string spec;
+        if (f && std::getline(f, spec) && !spec.empty()) {
+            size_t i = 0;
+            while (i < spec.size()) {
+                while (i < spec.size() && (spec[i] == ',' || spec[i] == ' ' || spec[i] == '\r' || spec[i] == '\n')) ++i;
+                if (i >= spec.size()) break;
+                if (spec[i] < '0' || spec[i] > '9') break;
+                int a = 0;
+                while (i < spec.size() && spec[i] >= '0' && spec[i] <= '9') a = a * 10 + (spec[i++] - '0');
+                int b = a;
+                if (i < spec.size() && spec[i] == '-') {
+                    ++i;
+                    b = 0;
+                    while (i < spec.size() && spec[i] >= '0' && spec[i] <= '9') b = b * 10 + (spec[i++] - '0');
+                }
+                if (a > b) std::swap(a, b);
+                for (int c = a; c <= b && c < 64; ++c) {
+                    if (c >= 0 && std::find(online.begin(), online.end(), c) == online.end()) {
+                        online.push_back(c);
+                    }
+                }
+            }
+            if (!online.empty()) {
+                std::sort(online.begin(), online.end());
+                return online;
+            }
+        }
+    }
+    long n = sysconf(_SC_NPROCESSORS_CONF);
+    if (n <= 0) n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n <= 0) n = 4;
+    if (n > 64) n = 64;
+    for (int c = 0; c < n; ++c) online.push_back(c);
+    return online;
+}
+
 std::vector<int32_t> QueryAllowedCpus() {
     std::vector<int32_t> allowed;
     cpu_set_t orig;
@@ -162,10 +209,7 @@ std::vector<int32_t> QueryAllowedCpus() {
         }
     }
     if (allowed.empty()) {
-        long n = sysconf(_SC_NPROCESSORS_ONLN);
-        if (n <= 0) n = 4;
-        if (n > 64) n = 64;
-        for (int c = 0; c < n; ++c) allowed.push_back(c);
+        return QueryAllOnlineCpus();
     }
     return allowed;
 }
@@ -175,8 +219,13 @@ void RunProbeWorker() {
     cpu_set_t orig;
     CPU_ZERO(&orig);
     bool hasOrig = (sched_getaffinity(0, sizeof(orig), &orig) == 0);
+    // Probe full online SoC topology via sysfs first so HarmonyOS startup/background
+    // cgroups (which temporarily mask prime/big cores like cpu8-11 on tablets) never
+    // permanently blind the topology cache.
+    std::vector<int32_t> onlineCpus = QueryAllOnlineCpus();
     std::vector<int32_t> allowed = QueryAllowedCpus();
-    if (allowed.empty()) {
+    if (onlineCpus.empty()) onlineCpus = allowed;
+    if (onlineCpus.empty()) {
         std::lock_guard<std::mutex> lk(g_topoMu);
         g_probeDone = true;
         g_topoCv.notify_all();
@@ -188,10 +237,10 @@ void RunProbeWorker() {
         double score;
     };
     std::vector<CoreScore> scores;
-    scores.reserve(allowed.size());
+    scores.reserve(onlineCpus.size());
 
     bool sysOk = true;
-    for (int32_t c : allowed) {
+    for (int32_t c : onlineCpus) {
         int cap = 0;
         if (TryReadSysCapacity(c, cap)) {
             scores.push_back({ c, static_cast<double>(cap) });
@@ -200,9 +249,11 @@ void RunProbeWorker() {
             break;
         }
     }
+    std::vector<int32_t> probedCpus = onlineCpus;
     if (!sysOk) {
+        probedCpus = allowed;
         scores.clear();
-        for (int32_t c : allowed) {
+        for (int32_t c : probedCpus) {
             scores.push_back({ c, MeasureCoreThroughput(c) });
         }
         if (hasOrig) {
@@ -218,14 +269,14 @@ void RunProbeWorker() {
 
     CoreTopology topo;
     topo.probed = true;
-    topo.totalCores = static_cast<int32_t>(allowed.size());
+    topo.totalCores = static_cast<int32_t>(probedCpus.size());
 
     if (maxScore <= 0.0 || (maxScore - minScore) / maxScore < 0.08) {
-        size_t n = allowed.size();
+        size_t n = probedCpus.size();
         for (size_t i = 0; i < n; ++i) {
-            if (i < n / 4) topo.littleCores.push_back(allowed[i]);
-            else if (i < (n * 3) / 5) topo.mediumCores.push_back(allowed[i]);
-            else topo.bigCores.push_back(allowed[i]);
+            if (i < n / 4) topo.littleCores.push_back(probedCpus[i]);
+            else if (i < (n * 3) / 5) topo.mediumCores.push_back(probedCpus[i]);
+            else topo.bigCores.push_back(probedCpus[i]);
         }
     } else {
         // Sort scores descending so highest-capacity cores are picked first inside each tier.
@@ -270,7 +321,7 @@ void RunProbeWorker() {
         // Keep littleCores ascending (lowest-power first) and mediumCores descending (stronger mid first).
         std::reverse(topo.littleCores.begin(), topo.littleCores.end());
         if (topo.bigCores.empty()) {
-            topo.bigCores = allowed;
+            topo.bigCores = probedCpus;
         }
     }
 
@@ -360,7 +411,8 @@ std::string ResolveCpuset(const std::string& profile,
                           const std::string& customCpuset,
                           int32_t targetCores,
                           int32_t* outNice,
-                          std::string* outSched) {
+                          std::string* outSched,
+                          int32_t instanceSlot) {
     if (outNice) *outNice = 0x7fffffff;
     if (outSched) outSched->clear();
     if (!customCpuset.empty()) {
@@ -399,8 +451,10 @@ std::string ResolveCpuset(const std::string& profile,
     want = std::clamp<int32_t>(want, 1, maxGuest);
 
     if (p == "eco") {
-        if (outNice) *outNice = 10;
-        if (outSched) *outSched = "batch";
+        // Gentle nice bias without SCHED_BATCH starvation so Android boot & UI
+        // stay responsive on mobile/tablet multi-open presets.
+        if (outNice) *outNice = 2;
+        if (outSched) *outSched = "other";
     }
 
     std::vector<int32_t> ranked;
@@ -413,18 +467,44 @@ std::string ResolveCpuset(const std::string& profile,
         }
     };
 
+    size_t fastCount = 0;
     if (topo.probed && (!topo.bigCores.empty() || !topo.mediumCores.empty() || !topo.littleCores.empty())) {
         if (p == "eco") {
+            // Prefer medium cores (or lower big cores on 2-tier SoCs) ahead of
+            // slow efficiency cores so 1c/2c presets boot and render smoothly.
+            appendUnique(topo.mediumCores);
+            if (!topo.bigCores.empty()) {
+                const size_t startIdx = topo.bigCores.size() > 2 ? 1 : 0;
+                for (size_t i = startIdx; i < topo.bigCores.size(); ++i) {
+                    if (std::find(ranked.begin(), ranked.end(), topo.bigCores[i]) == ranked.end()) {
+                        ranked.push_back(topo.bigCores[i]);
+                    }
+                }
+            }
+            appendUnique(topo.bigCores);
+            fastCount = ranked.size();
             appendUnique(topo.littleCores);
-            appendUnique(topo.mediumCores);
-            appendUnique(topo.bigCores);
         } else if (p == "balanced") {
+            // On 3-tier SoCs with plenty of big cores (e.g. Kirin X90: L=4 M=8 B=8),
+            // give balanced workloads a mix of big cores (reserving the top 2 big
+            // cores for host UI/compositor) + medium cores so single-threaded game
+            // loops aren't trapped exclusively on medium cores.
+            if (topo.bigCores.size() >= 4 && want >= 2) {
+                const size_t reserveBig = 2;
+                const size_t availBig = topo.bigCores.size() - reserveBig;
+                const size_t takeBig = std::min<size_t>(availBig, static_cast<size_t>(want / 2));
+                for (size_t i = 0; i < takeBig; ++i) {
+                    ranked.push_back(topo.bigCores[reserveBig + i]);
+                }
+            }
             appendUnique(topo.mediumCores);
             appendUnique(topo.bigCores);
+            fastCount = ranked.size();
             appendUnique(topo.littleCores);
         } else {
             appendUnique(topo.bigCores);
             appendUnique(topo.mediumCores);
+            fastCount = ranked.size();
             appendUnique(topo.littleCores);
         }
     } else {
@@ -439,12 +519,53 @@ std::string ResolveCpuset(const std::string& profile,
     appendUnique(allowed);
 
     if (static_cast<int32_t>(ranked.size()) > want) {
-        ranked.resize(static_cast<size_t>(want));
+        // Stagger core slices across concurrent multi-open instances so multiple
+        // low-core instances (e.g. 1-core / 2-core game windows) spread across
+        // distinct host cores instead of colliding on the same cores. Keep the
+        // stagger pool within fast (medium+big) cores whenever enough exist so
+        // slot>0 instances never wrap onto slow efficiency cores unnecessarily.
+        const size_t poolSz = (fastCount >= static_cast<size_t>(want)) ? fastCount : ranked.size();
+        if (instanceSlot > 0 && want < static_cast<int32_t>(poolSz)) {
+            const size_t offset = (static_cast<size_t>(instanceSlot) * static_cast<size_t>(want)) % poolSz;
+            std::vector<int32_t> slice;
+            slice.reserve(static_cast<size_t>(want));
+            for (int32_t k = 0; k < want; ++k) {
+                slice.push_back(ranked[(offset + static_cast<size_t>(k)) % poolSz]);
+            }
+            ranked = std::move(slice);
+        } else {
+            ranked.resize(static_cast<size_t>(want));
+        }
     }
     std::string result = FormatCpuList(ranked);
-    OB_LOG_INFO("SvboxQos", "ResolveCpuset(profile=" QOS_FMT_S ", target=" QOS_FMT_D ", host=" QOS_FMT_D "c) -> " QOS_FMT_S,
-                p.c_str(), targetCores, total, result.c_str());
+    OB_LOG_INFO("SvboxQos", "ResolveCpuset(profile=" QOS_FMT_S ", target=" QOS_FMT_D ", slot=" QOS_FMT_D ", host=" QOS_FMT_D "c) -> " QOS_FMT_S,
+                p.c_str(), targetCores, instanceSlot, total, result.c_str());
     return result;
+}
+
+std::string ResolveBootCpuset() {
+    EnsureCoreTopologyProbed(600);
+    CoreTopology topo = GetCoreTopology();
+    std::vector<int32_t> fast;
+    auto appendUnique = [&](const std::vector<int32_t>& src) {
+        for (int32_t c : src) {
+            if (std::find(fast.begin(), fast.end(), c) == fast.end()) {
+                fast.push_back(c);
+            }
+        }
+    };
+    if (topo.probed && (!topo.bigCores.empty() || !topo.mediumCores.empty())) {
+        appendUnique(topo.bigCores);
+        appendUnique(topo.mediumCores);
+        // Only include little cores if fast cluster has < 4 cores (e.g. low-end 4c/6c SoC).
+        if (fast.size() < 4) {
+            appendUnique(topo.littleCores);
+        }
+    }
+    if (fast.empty()) {
+        fast = QueryAllOnlineCpus();
+    }
+    return FormatCpuList(fast);
 }
 
 namespace {
@@ -720,9 +841,12 @@ int ReassertFastAffinity(const std::string& profile,
         closedir(td);
     }
 
-    // 2. Same-UID child container processes (svbox / surfaceflinger / hwcomposer / games)
+    // 2. Descendant container processes of THIS host process only (never clobber
+    // sibling concurrent instances' cpusets in multi-instance PC mode).
     const uid_t myUid = getuid();
     const pid_t myPid = getpid();
+    std::unordered_map<pid_t, pid_t> ppidMap;
+    std::vector<pid_t> sameUidPids;
     if (DIR* pd = opendir("/proc")) {
         struct dirent* pent = nullptr;
         while ((pent = readdir(pd)) != nullptr) {
@@ -733,19 +857,50 @@ int ReassertFastAffinity(const std::string& profile,
             snprintf(ppath, sizeof(ppath), "/proc/%d", static_cast<int>(pid));
             struct stat st = {};
             if (stat(ppath, &st) != 0 || st.st_uid != myUid) continue;
-            char tdirPath[80];
-            snprintf(tdirPath, sizeof(tdirPath), "/proc/%d/task", static_cast<int>(pid));
-            if (DIR* td = opendir(tdirPath)) {
-                struct dirent* tent = nullptr;
-                while ((tent = readdir(td)) != nullptr) {
-                    if (tent->d_name[0] < '1' || tent->d_name[0] > '9') continue;
-                    pid_t tid = static_cast<pid_t>(std::atoi(tent->d_name));
-                    if (tid > 0 && maybePinTid(tid)) ++repinned;
+            char statPath[80];
+            snprintf(statPath, sizeof(statPath), "/proc/%d/stat", static_cast<int>(pid));
+            if (FILE* sf = fopen(statPath, "r")) {
+                char sbuf[512] = {};
+                size_t sn = fread(sbuf, 1, sizeof(sbuf) - 1, sf);
+                fclose(sf);
+                sbuf[sn] = '\0';
+                char* rp = std::strrchr(sbuf, ')');
+                if (rp) {
+                    char stateCh = 0;
+                    int pp = 0;
+                    if (sscanf(rp + 1, " %c %d", &stateCh, &pp) == 2 && pp > 0) {
+                        ppidMap[pid] = static_cast<pid_t>(pp);
+                        sameUidPids.push_back(pid);
+                    }
                 }
-                closedir(td);
             }
         }
         closedir(pd);
+    }
+    auto isDescendant = [&](pid_t pid) -> bool {
+        pid_t cur = pid;
+        for (int depth = 0; depth < 32; ++depth) {
+            auto it = ppidMap.find(cur);
+            if (it == ppidMap.end()) return false;
+            if (it->second == myPid) return true;
+            if (it->second <= 1 || it->second == cur) return false;
+            cur = it->second;
+        }
+        return false;
+    };
+    for (pid_t pid : sameUidPids) {
+        if (!isDescendant(pid)) continue;
+        char tdirPath[80];
+        snprintf(tdirPath, sizeof(tdirPath), "/proc/%d/task", static_cast<int>(pid));
+        if (DIR* td = opendir(tdirPath)) {
+            struct dirent* tent = nullptr;
+            while ((tent = readdir(td)) != nullptr) {
+                if (tent->d_name[0] < '1' || tent->d_name[0] > '9') continue;
+                pid_t tid = static_cast<pid_t>(std::atoi(tent->d_name));
+                if (tid > 0 && maybePinTid(tid)) ++repinned;
+            }
+            closedir(td);
+        }
     }
 
     g_affinitySweepBusy.store(false, std::memory_order_release);
@@ -761,6 +916,99 @@ int ReassertFastAffinity(const std::string& profile,
         }
     }
     return repinned;
+}
+
+int SettleGuestCpuset(const std::string& cpuset) {
+    if (cpuset.empty()) return 0;
+    cpu_set_t targetMask;
+    if (!ParseCpuListToMask(cpuset, targetMask)) return 0;
+
+    // Intersect with currently allowed host CPUs so sched_setaffinity never fails
+    // with EINVAL if HarmonyOS cgroups restrict some cores.
+    cpu_set_t allowedMask;
+    CPU_ZERO(&allowedMask);
+    if (sched_getaffinity(getpid(), sizeof(allowedMask), &allowedMask) == 0) {
+        cpu_set_t effectiveMask;
+        CPU_ZERO(&effectiveMask);
+        bool any = false;
+        for (int c = 0; c < CPU_SETSIZE && c < 64; ++c) {
+            if (CPU_ISSET(c, &targetMask) && CPU_ISSET(c, &allowedMask)) {
+                CPU_SET(c, &effectiveMask);
+                any = true;
+            }
+        }
+        if (!any) return 0;
+        targetMask = effectiveMask;
+    }
+
+    const uid_t myUid = getuid();
+    const pid_t myPid = getpid();
+    std::unordered_map<pid_t, pid_t> ppidMap;
+    std::vector<pid_t> sameUidPids;
+    if (DIR* pd = opendir("/proc")) {
+        struct dirent* pent = nullptr;
+        while ((pent = readdir(pd)) != nullptr) {
+            if (pent->d_name[0] < '1' || pent->d_name[0] > '9') continue;
+            pid_t pid = static_cast<pid_t>(std::atoi(pent->d_name));
+            if (pid <= 0 || pid == myPid) continue;
+            char ppath[64];
+            snprintf(ppath, sizeof(ppath), "/proc/%d", static_cast<int>(pid));
+            struct stat st = {};
+            if (stat(ppath, &st) != 0 || st.st_uid != myUid) continue;
+            char statPath[80];
+            snprintf(statPath, sizeof(statPath), "/proc/%d/stat", static_cast<int>(pid));
+            if (FILE* sf = fopen(statPath, "r")) {
+                char sbuf[512] = {};
+                size_t sn = fread(sbuf, 1, sizeof(sbuf) - 1, sf);
+                fclose(sf);
+                sbuf[sn] = '\0';
+                char* rp = std::strrchr(sbuf, ')');
+                if (rp) {
+                    char stateCh = 0;
+                    int pp = 0;
+                    if (sscanf(rp + 1, " %c %d", &stateCh, &pp) == 2 && pp > 0) {
+                        ppidMap[pid] = static_cast<pid_t>(pp);
+                        sameUidPids.push_back(pid);
+                    }
+                }
+            }
+        }
+        closedir(pd);
+    }
+    auto isDescendant = [&](pid_t pid) -> bool {
+        pid_t cur = pid;
+        for (int depth = 0; depth < 32; ++depth) {
+            auto it = ppidMap.find(cur);
+            if (it == ppidMap.end()) return false;
+            if (it->second == myPid) return true;
+            if (it->second <= 1 || it->second == cur) return false;
+            cur = it->second;
+        }
+        return false;
+    };
+
+    int updated = 0;
+    for (pid_t pid : sameUidPids) {
+        if (!isDescendant(pid)) continue;
+        char tdirPath[80];
+        snprintf(tdirPath, sizeof(tdirPath), "/proc/%d/task", static_cast<int>(pid));
+        if (DIR* td = opendir(tdirPath)) {
+            struct dirent* tent = nullptr;
+            while ((tent = readdir(td)) != nullptr) {
+                if (tent->d_name[0] < '1' || tent->d_name[0] > '9') continue;
+                pid_t tid = static_cast<pid_t>(std::atoi(tent->d_name));
+                if (tid > 0 && sched_setaffinity(tid, sizeof(targetMask), &targetMask) == 0) {
+                    ++updated;
+                }
+            }
+            closedir(td);
+        }
+    }
+    if (updated > 0) {
+        OB_LOG_INFO("SvboxQos", "SettleGuestCpuset: settled " QOS_FMT_D " guest threads -> " QOS_FMT_S,
+                    updated, cpuset.c_str());
+    }
+    return updated;
 }
 
 static Telemetry ComputeTelemetryNow(const std::vector<pid_t>& rootPids) {
@@ -875,6 +1123,166 @@ Telemetry SampleTelemetry(const std::vector<pid_t>& rootPids, bool sync, bool al
         }
     }
     return snap;
+}
+
+namespace {
+
+bool ReadMemInfoMb(uint32_t& outTotalMb, uint32_t& outAvailMb) {
+    uint64_t totalKb = 0;
+    uint64_t availKb = 0;
+    uint64_t freeKb = 0;
+    uint64_t cachedKb = 0;
+    std::ifstream f("/proc/meminfo");
+    if (f) {
+        std::string line;
+        while (std::getline(f, line)) {
+            unsigned long long v = 0;
+            if (line.rfind("MemTotal:", 0) == 0 && sscanf(line.c_str() + 9, "%llu", &v) == 1) {
+                totalKb = v;
+            } else if (line.rfind("MemAvailable:", 0) == 0 && sscanf(line.c_str() + 13, "%llu", &v) == 1) {
+                availKb = v;
+            } else if (line.rfind("MemFree:", 0) == 0 && sscanf(line.c_str() + 8, "%llu", &v) == 1) {
+                freeKb = v;
+            } else if (line.rfind("Cached:", 0) == 0 && sscanf(line.c_str() + 7, "%llu", &v) == 1) {
+                cachedKb = v;
+            }
+        }
+    }
+    if (totalKb == 0) {
+        struct sysinfo si = {};
+        if (sysinfo(&si) == 0) {
+            uint64_t unit = si.mem_unit > 0 ? si.mem_unit : 1;
+            totalKb = (static_cast<uint64_t>(si.totalram) * unit) / 1024ull;
+            availKb = (static_cast<uint64_t>(si.freeram + si.bufferram) * unit) / 1024ull;
+        }
+    }
+    if (totalKb == 0) return false;
+    if (availKb == 0) availKb = freeKb + cachedKb;
+    outTotalMb = static_cast<uint32_t>(totalKb / 1024ull);
+    outAvailMb = static_cast<uint32_t>(availKb / 1024ull);
+    return true;
+}
+
+bool CheckVulkanSupportedOnce() {
+    static std::atomic<int> cached{-1};
+    int cur = cached.load(std::memory_order_acquire);
+    if (cur >= 0) return cur != 0;
+    void* h = dlopen("libvulkan.so", RTLD_LAZY | RTLD_LOCAL);
+    bool ok = (h != nullptr);
+    if (h) dlclose(h);
+    cached.store(ok ? 1 : 0, std::memory_order_release);
+    return ok;
+}
+
+} // namespace
+
+uint32_t ReadLiveMemAvailableMb() {
+    uint32_t tot = 0, avail = 0;
+    if (ReadMemInfoMb(tot, avail)) return avail;
+    return 4096;
+}
+
+HostCapability ProbeHostCapability(const std::string& filesDir) {
+    EnsureCoreTopologyProbed(600);
+    CoreTopology topo = GetCoreTopology();
+    std::vector<int32_t> allowed = QueryAllowedCpus();
+
+    HostCapability cap;
+    cap.totalCores = (topo.probed && topo.totalCores > 0)
+        ? topo.totalCores
+        : std::max<int32_t>(4, static_cast<int32_t>(allowed.size()));
+    cap.bigCores = static_cast<int32_t>(topo.bigCores.size());
+    cap.mediumCores = static_cast<int32_t>(topo.mediumCores.size());
+    cap.littleCores = static_cast<int32_t>(topo.littleCores.size());
+
+    int32_t hostReserve = (cap.totalCores >= 12) ? 2 : ((cap.totalCores >= 6) ? 1 : 0);
+    cap.maxGuestCores = std::max<int32_t>(1, cap.totalCores - hostReserve);
+
+    uint32_t totMb = 8192, availMb = 4096;
+    if (ReadMemInfoMb(totMb, availMb)) {
+        cap.memTotalMb = totMb;
+        cap.memAvailableMb = availMb;
+    }
+
+    // Dynamic memory budget calibrated from HarmonyOS 8GB entry tablet baseline:
+    // - 8GB (<=9216MB): 7168MB budget (allows 3x low-spec or 1G+6G, blocks 1G+6G+1G)
+    // - 12GB (<=13312MB): 10240MB budget
+    // - 16GB (<=18432MB): 13824MB budget
+    // - >16GB (24-32GB PC): ~85% of total RAM rounded down to 512MB step
+    if (cap.memTotalMb <= 6656) {
+        cap.safeMemBudgetMb = 4608;
+        cap.maxSingleInstanceMemMb = 4096;
+    } else if (cap.memTotalMb <= 9216) {
+        cap.safeMemBudgetMb = 7168;
+        cap.maxSingleInstanceMemMb = 6144;
+    } else if (cap.memTotalMb <= 13312) {
+        cap.safeMemBudgetMb = 10240;
+        cap.maxSingleInstanceMemMb = 8192;
+    } else if (cap.memTotalMb <= 18432) {
+        cap.safeMemBudgetMb = 13824;
+        cap.maxSingleInstanceMemMb = 8192;
+    } else {
+        uint32_t pct85 = (cap.memTotalMb * 85u) / 100u;
+        cap.safeMemBudgetMb = (pct85 / 512u) * 512u;
+        cap.maxSingleInstanceMemMb = 12288;
+    }
+
+    if (!filesDir.empty()) {
+        struct statvfs sv = {};
+        if (statvfs(filesDir.c_str(), &sv) == 0) {
+            uint64_t availBytes = static_cast<uint64_t>(sv.f_bavail) * static_cast<uint64_t>(sv.f_frsize);
+            cap.freeDiskMb = static_cast<uint32_t>(availBytes / (1024ull * 1024ull));
+        }
+    }
+
+    cap.vulkanSupported = CheckVulkanSupportedOnce();
+
+    // Multi-dimensional host performance estimation (cached):
+    // Combine single-thread CPU throughput micro-benchmark, big-core capacity,
+    // real hardware Vulkan acceleration, and physical + available RAM rather than
+    // relying on raw core count alone.
+    static std::atomic<double> sCachedSingleCoreScore{0.0};
+    double singleScore = sCachedSingleCoreScore.load(std::memory_order_acquire);
+    if (singleScore <= 0.0) {
+        int probeCpu = (!topo.bigCores.empty()) ? topo.bigCores.front() : 0;
+        singleScore = MeasureCoreThroughput(probeCpu);
+        sCachedSingleCoreScore.store(singleScore, std::memory_order_release);
+    }
+
+    int score = 0;
+    if (cap.vulkanSupported) score += 30;
+    if (cap.memTotalMb >= 15360) score += 30;
+    else if (cap.memTotalMb >= 11000) score += 22;
+    else if (cap.memTotalMb >= 7500) score += 14;
+    else score += 6;
+    if (cap.memAvailableMb >= 4096) score += 10;
+    else if (cap.memAvailableMb >= 2048) score += 6;
+    // Throughput score: fast modern big core (~250k xorshift iters in <0.45ms => >2200 ops/sec)
+    if (singleScore >= 2000.0) score += 20;
+    else if (singleScore >= 1200.0) score += 14;
+    else if (singleScore >= 700.0) score += 8;
+    else score += 4;
+    // Big/medium compute cores contribution (capped so high core count alone never dominates)
+    uint32_t perfCores = cap.bigCores + cap.mediumCores;
+    if (perfCores >= 6) score += 10;
+    else if (perfCores >= 4) score += 7;
+    else if (perfCores >= 2) score += 4;
+
+    if (score >= 80 && cap.vulkanSupported && cap.memTotalMb >= 11000) {
+        cap.perfTier = "flagship";
+        cap.allowNativeResolution = true;
+    } else if (score >= 62 && cap.vulkanSupported) {
+        cap.perfTier = "high";
+        cap.allowNativeResolution = false;
+    } else if (score >= 42) {
+        cap.perfTier = "standard";
+        cap.allowNativeResolution = false;
+    } else {
+        cap.perfTier = "entry";
+        cap.allowNativeResolution = false;
+    }
+
+    return cap;
 }
 
 } // namespace SchedQos

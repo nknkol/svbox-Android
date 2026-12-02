@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #include "android_runtime.h"
+#include "daemon_manager.h"
+#include "shared_app_pool.h"
+#include "xz_tiny.h"
 #include "ohos_bridge/audio_bridge.h"
 #include "ohos_bridge/gpu_bridge.h"
 #include "ohos_bridge/input_bridge.h"
@@ -78,20 +81,47 @@ std::mutex g_xcMu;
 OH_NativeXComponent* g_xcBySlot[SVBOX_GFX_MAX_DISPLAYS] = {};
 int32_t g_slotHz[SVBOX_GFX_MAX_DISPLAYS] = { 60, 60, 60, 60, 60, 60, 60, 60, 60 };
 
-int32_t DisplaySlotFromXC(OH_NativeXComponent* component) {
-    if (!component) return 0;
+std::unordered_map<std::string, OH_NativeXComponent*> g_xcByKey;
+std::unordered_map<std::string, int32_t> g_hzByKey;
+
+// Parse XComponent ID:
+//   "svbox_inst_<instanceId>__slot_<slot>" -> daemon-routed multi-instance surface
+//   "svbox_display_<slot>"                 -> legacy single-instance surface
+bool ParseXCTarget(OH_NativeXComponent* component, std::string& outInstId, int32_t& outSlot) {
+    outInstId.clear();
+    outSlot = 0;
+    if (!component) return false;
     char idBuf[OH_XCOMPONENT_ID_LEN_MAX + 1] = {};
     uint64_t idSize = OH_XCOMPONENT_ID_LEN_MAX + 1;
     if (OH_NativeXComponent_GetXComponentId(component, idBuf, &idSize) != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
-        return 0;
+        return false;
+    }
+    const char* instPrefix = "svbox_inst_";
+    const size_t iplen = std::strlen(instPrefix);
+    if (std::strncmp(idBuf, instPrefix, iplen) == 0) {
+        std::string rest(idBuf + iplen);
+        size_t pos = rest.rfind("__slot_");
+        if (pos != std::string::npos && pos > 0) {
+            outInstId = rest.substr(0, pos);
+            int32_t s = std::atoi(rest.c_str() + pos + 7);
+            if (s >= 0 && s < SVBOX_GFX_MAX_DISPLAYS) outSlot = s;
+            return true;
+        }
     }
     const char* prefix = "svbox_display_";
     const size_t plen = std::strlen(prefix);
     if (std::strncmp(idBuf, prefix, plen) == 0) {
         int32_t slot = std::atoi(idBuf + plen);
-        if (slot >= 0 && slot < SVBOX_GFX_MAX_DISPLAYS) return slot;
+        if (slot >= 0 && slot < SVBOX_GFX_MAX_DISPLAYS) outSlot = slot;
     }
-    return 0;
+    return false;
+}
+
+int32_t DisplaySlotFromXC(OH_NativeXComponent* component) {
+    std::string instId;
+    int32_t slot = 0;
+    ParseXCTarget(component, instId, slot);
+    return slot;
 }
 
 void ApplyExpectedFrameRateLocked(OH_NativeXComponent* component, int32_t hz) {
@@ -104,15 +134,31 @@ void ApplyExpectedFrameRateLocked(OH_NativeXComponent* component, int32_t hz) {
 }
 
 void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
-    int32_t slot = DisplaySlotFromXC(component);
+    std::string instId;
+    int32_t slot = 0;
+    bool isDaemonTarget = ParseXCTarget(component, instId, slot);
+    uint64_t w = 0, h = 0;
+    OH_NativeXComponent_GetXComponentSize(component, window, &w, &h);
+    if (isDaemonTarget) {
+        std::string key = instId + "#" + std::to_string(slot);
+        {
+            std::lock_guard<std::mutex> lk(g_xcMu);
+            g_xcByKey[key] = component;
+            auto hit = g_hzByKey.find(key);
+            int32_t hz = (hit != g_hzByKey.end()) ? hit->second : 120;
+            ApplyExpectedFrameRateLocked(component, hz);
+        }
+        svbox_daemon::DaemonManager::Instance().OnXComponentSurfaceCreated(
+            instId, slot, static_cast<OHNativeWindow*>(window),
+            static_cast<int32_t>(w), static_cast<int32_t>(h));
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(g_xcMu);
         g_xcBySlot[slot] = component;
         int32_t hz = (slot == 0) ? AndroidRuntime::Instance().RefreshRate() : g_slotHz[slot];
         ApplyExpectedFrameRateLocked(component, hz);
     }
-    uint64_t w = 0, h = 0;
-    OH_NativeXComponent_GetXComponentSize(component, window, &w, &h);
     InputBridge::Instance().SetDisplaySurfaceSize(slot, static_cast<int32_t>(w), static_cast<int32_t>(h));
     AndroidRuntime::Instance().OnDisplaySurfaceChanged(
         slot,
@@ -122,9 +168,17 @@ void OnSurfaceCreatedCB(OH_NativeXComponent* component, void* window) {
 }
 
 void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
-    int32_t slot = DisplaySlotFromXC(component);
+    std::string instId;
+    int32_t slot = 0;
+    bool isDaemonTarget = ParseXCTarget(component, instId, slot);
     uint64_t w = 0, h = 0;
     OH_NativeXComponent_GetXComponentSize(component, window, &w, &h);
+    if (isDaemonTarget) {
+        svbox_daemon::DaemonManager::Instance().OnXComponentSurfaceChanged(
+            instId, slot, static_cast<OHNativeWindow*>(window),
+            static_cast<int32_t>(w), static_cast<int32_t>(h));
+        return;
+    }
     InputBridge::Instance().SetDisplaySurfaceSize(slot, static_cast<int32_t>(w), static_cast<int32_t>(h));
     AndroidRuntime::Instance().OnDisplaySurfaceChanged(
         slot,
@@ -134,7 +188,22 @@ void OnSurfaceChangedCB(OH_NativeXComponent* component, void* window) {
 }
 
 void OnSurfaceDestroyedCB(OH_NativeXComponent* component, void* window) {
-    int32_t slot = DisplaySlotFromXC(component);
+    std::string instId;
+    int32_t slot = 0;
+    bool isDaemonTarget = ParseXCTarget(component, instId, slot);
+    if (isDaemonTarget) {
+        std::string key = instId + "#" + std::to_string(slot);
+        {
+            std::lock_guard<std::mutex> lk(g_xcMu);
+            auto it = g_xcByKey.find(key);
+            if (it != g_xcByKey.end() && it->second == component) {
+                g_xcByKey.erase(it);
+            }
+        }
+        svbox_daemon::DaemonManager::Instance().OnXComponentSurfaceDestroyed(
+            instId, slot, static_cast<OHNativeWindow*>(window));
+        return;
+    }
     {
         std::lock_guard<std::mutex> lk(g_xcMu);
         if (g_xcBySlot[slot] == component) {
@@ -144,43 +213,93 @@ void OnSurfaceDestroyedCB(OH_NativeXComponent* component, void* window) {
     AndroidRuntime::Instance().OnDisplaySurfaceDestroyed(slot, static_cast<OHNativeWindow*>(window));
 }
 
+int MapOhosTouchType(OH_NativeXComponent_TouchEventType t) {
+    switch (t) {
+        case OH_NATIVEXCOMPONENT_DOWN: return 0;
+        case OH_NATIVEXCOMPONENT_MOVE: return 1;
+        case OH_NATIVEXCOMPONENT_UP: return 2;
+        case OH_NATIVEXCOMPONENT_CANCEL: return 3;
+        default: return -1;
+    }
+}
+
 void DispatchTouchEventCB(OH_NativeXComponent* component, void* window) {
-    int32_t slot = DisplaySlotFromXC(component);
+    std::string instId;
+    int32_t slot = 0;
+    bool isDaemonTarget = ParseXCTarget(component, instId, slot);
     OH_NativeXComponent_TouchEvent ev = {};
     if (OH_NativeXComponent_GetTouchEvent(component, window, &ev) != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
         return;
     }
-    // On HarmonyOS PC, ArkUI delivers mouse clicks to BOTH DispatchMouseEventCB and
-    // DispatchTouchEventCB (with SOURCE_TYPE_MOUSE / TOOL_TYPE_MOUSE). Drop mouse-originated
-    // touch events here so Chromium/WebView sees a clean single-pointer tap instead of a
-    // simultaneous 2-finger pinch that cancels clicks.
     OH_NativeXComponent_EventSourceType srcType = OH_NATIVEXCOMPONENT_SOURCE_TYPE_UNKNOWN;
     if (OH_NativeXComponent_GetTouchEventSourceType(component, ev.id, &srcType) ==
             OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
         srcType == OH_NATIVEXCOMPONENT_SOURCE_TYPE_MOUSE) {
         return;
     }
-    OH_NativeXComponent_TouchPointToolType toolType = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
-    if (OH_NativeXComponent_GetTouchPointToolType(component, 0, &toolType) ==
-            OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
-        toolType == OH_NATIVEXCOMPONENT_TOOL_TYPE_MOUSE) {
+
+    svbox_daemon::DaemonManager::TouchPoint dPts[10];
+    InputBridge::TouchPointInput lPts[10];
+    int32_t outCnt = 0;
+    const uint32_t nPts = std::min<uint32_t>(ev.numPoints, OH_MAX_TOUCH_POINTS_NUMBER);
+
+    for (uint32_t i = 0; i < nPts && outCnt < 10; ++i) {
+        OH_NativeXComponent_TouchPointToolType toolType = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
+        if (OH_NativeXComponent_GetTouchPointToolType(component, i, &toolType) ==
+                OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
+            toolType == OH_NATIVEXCOMPONENT_TOOL_TYPE_MOUSE) {
+            continue;
+        }
+        const auto& tp = ev.touchPoints[i];
+        int act = MapOhosTouchType(tp.type);
+        if (act < 0) {
+            act = MapOhosTouchType(ev.type);
+        }
+        if (act < 0) continue;
+        // HarmonyOS marks non-changing fingers in multi-touch DOWN/UP frames as MOVE;
+        // ensure the primary event pointer uses ev.type if tp.id matches ev.id.
+        if (tp.id == ev.id) {
+            int evAct = MapOhosTouchType(ev.type);
+            if (evAct >= 0) act = evAct;
+        }
+        dPts[outCnt] = { tp.id, act, tp.x, tp.y };
+        lPts[outCnt] = { tp.id, act, tp.x, tp.y };
+        outCnt++;
+    }
+
+    if (outCnt == 0) {
+        OH_NativeXComponent_TouchPointToolType toolType = OH_NATIVEXCOMPONENT_TOOL_TYPE_UNKNOWN;
+        if (OH_NativeXComponent_GetTouchPointToolType(component, 0, &toolType) ==
+                OH_NATIVEXCOMPONENT_RESULT_SUCCESS &&
+            toolType == OH_NATIVEXCOMPONENT_TOOL_TYPE_MOUSE) {
+            return;
+        }
+        int act = MapOhosTouchType(ev.type);
+        if (act < 0) return;
+        dPts[0] = { ev.id, act, ev.x, ev.y };
+        lPts[0] = { ev.id, act, ev.x, ev.y };
+        outCnt = 1;
+    }
+
+    const int64_t tsNs = ev.timeStamp;
+    if (isDaemonTarget) {
+        svbox_daemon::DaemonManager::Instance().SendTouchFrame(instId, slot, dPts, outCnt, tsNs);
         return;
     }
-    int action = 1;
-    switch (ev.type) {
-        case OH_NATIVEXCOMPONENT_DOWN: action = 0; break;
-        case OH_NATIVEXCOMPONENT_MOVE: action = 1; break;
-        case OH_NATIVEXCOMPONENT_UP: action = 2; break;
-        case OH_NATIVEXCOMPONENT_CANCEL: action = 3; break;
-        default: return;
-    }
-    InputBridge::Instance().InjectTouchForDisplay(slot, ev.id, action, ev.x, ev.y);
+    InputBridge::Instance().InjectTouchFrameForDisplay(slot, lPts, outCnt, tsNs);
 }
 
 void DispatchMouseEventCB(OH_NativeXComponent* component, void* window) {
-    int32_t slot = DisplaySlotFromXC(component);
+    std::string instId;
+    int32_t slot = 0;
+    bool isDaemonTarget = ParseXCTarget(component, instId, slot);
     OH_NativeXComponent_MouseEvent ev = {};
     if (OH_NativeXComponent_GetMouseEvent(component, window, &ev) != OH_NATIVEXCOMPONENT_RESULT_SUCCESS) {
+        return;
+    }
+    if (isDaemonTarget) {
+        svbox_daemon::DaemonManager::Instance().SendMouse(
+            instId, slot, static_cast<int32_t>(ev.action), static_cast<int32_t>(ev.button), ev.x, ev.y);
         return;
     }
     if (InputBridge::Instance().HandleKeymapMouse(
@@ -289,15 +408,23 @@ napi_value ClearCtrlVHandlerNapi(napi_env env, napi_callback_info info) {
     return out;
 }
 
-void OnBlurEventCB(OH_NativeXComponent*, void*) {
+void OnBlurEventCB(OH_NativeXComponent* component, void*) {
     g_xcCtrlLeftDown.store(false);
     g_xcCtrlRightDown.store(false);
     g_xcSwallowVUp.store(false);
+    std::string instId;
+    int32_t slot = 0;
+    if (ParseXCTarget(component, instId, slot)) {
+        svbox_daemon::DaemonManager::Instance().ReleaseAllKeys(instId);
+        return;
+    }
     InputBridge::Instance().ReleaseAllKeys();
 }
 
 bool DispatchKeyEventCB(OH_NativeXComponent* component, void*) {
-    int32_t slot = DisplaySlotFromXC(component);
+    std::string instId;
+    int32_t slot = 0;
+    bool isDaemonTarget = ParseXCTarget(component, instId, slot);
     OH_NativeXComponent_KeyEvent* kev = nullptr;
     if (OH_NativeXComponent_GetKeyEvent(component, &kev) != OH_NATIVEXCOMPONENT_RESULT_SUCCESS || !kev) {
         return false;
@@ -323,6 +450,10 @@ bool DispatchKeyEventCB(OH_NativeXComponent* component, void*) {
             } else if (!down && g_xcSwallowVUp.exchange(false)) {
                 return true;
             }
+        }
+        if (isDaemonTarget) {
+            svbox_daemon::DaemonManager::Instance().SendOhosKey(instId, slot, kcode, down);
+            return true;
         }
         bool imeActive = InputBridge::Instance().IsHostImeActive(slot);
         // Never fire game touch keymaps while typing in an Android text field.
@@ -512,12 +643,23 @@ napi_value SetSyscallModeNapi(napi_env env, napi_callback_info info) {
     return out;
 }
 
+napi_value SetArm32TranslatorModeNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string mode = argc > 0 ? GetStringArg(env, args[0]) : "auto";
+    AndroidRuntime::Instance().SetArm32TranslatorMode(mode);
+    napi_value out = nullptr;
+    napi_get_boolean(env, true, &out);
+    return out;
+}
+
 napi_value SetRefreshRateNapi(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int32_t hz = argc > 0 ? GetInt32Arg(env, args[0], 60) : 60;
-    if (hz != 60 && hz != 90 && hz != 120) hz = 60;
+    if (hz != 30 && hz != 45 && hz != 60 && hz != 90 && hz != 120) hz = 60;
     AndroidRuntime::Instance().SetRefreshRate(hz);
     {
         std::lock_guard<std::mutex> lk(g_xcMu);
@@ -535,7 +677,7 @@ napi_value SetDisplayRefreshRateNapi(napi_env env, napi_callback_info info) {
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     int32_t slot = argc > 0 ? GetInt32Arg(env, args[0], 0) : 0;
     int32_t hz = argc > 1 ? GetInt32Arg(env, args[1], 60) : 60;
-    if (hz != 60 && hz != 90 && hz != 120) hz = 60;
+    if (hz != 30 && hz != 45 && hz != 60 && hz != 90 && hz != 120) hz = 60;
     if (slot == 0) {
         AndroidRuntime::Instance().SetRefreshRate(hz);
     }
@@ -1040,8 +1182,8 @@ int RunTarCmd(const std::vector<std::string>& args) {
 }
 
 napi_value SetInstanceConfigNapi(napi_env env, napi_callback_info info) {
-    size_t argc = 10;
-    napi_value args[10] = {};
+    size_t argc = 12;
+    napi_value args[12] = {};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     std::string id = argc > 0 ? GetStringArg(env, args[0]) : "inst_0";
     std::string subdir = argc > 1 ? GetStringArg(env, args[1]) : "userdata14";
@@ -1053,9 +1195,203 @@ napi_value SetInstanceConfigNapi(napi_env env, napi_callback_info info) {
     int32_t adbPort = argc > 7 ? GetInt32Arg(env, args[7], 5555) : 5555;
     bool enableGms = argc > 8 ? GetBoolArg(env, args[8], false) : false;
     std::string gmsMode = argc > 9 ? GetStringArg(env, args[9]) : "";
-    AndroidRuntime::Instance().SetInstanceConfig(id, subdir, dpi, audio, root, brand, model, adbPort, enableGms, gmsMode);
+    std::string baseImageId = argc > 10 ? GetStringArg(env, args[10]) : "";
+    bool useSharedApps = argc > 11 ? GetBoolArg(env, args[11], true) : true;
+    AndroidRuntime::Instance().SetInstanceConfig(
+        id, subdir, dpi, audio, root, brand, model, adbPort, enableGms, gmsMode, baseImageId, useSharedApps);
     napi_value out = nullptr;
     napi_get_boolean(env, true, &out);
+    return out;
+}
+
+napi_value ListRunningInstancesNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string tempDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string json = AndroidRuntime::ListRunningInstancesJson(tempDir);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, json.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value IsStopRequestedByCtrlNapi(napi_env env, napi_callback_info) {
+    napi_value out = nullptr;
+    napi_get_boolean(env, AndroidRuntime::Instance().StopRequestedByCtrl(), &out);
+    return out;
+}
+
+struct SendInstanceCtrlWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string tempDir;
+    std::string instanceId;
+    std::string cmd;
+    int timeoutMs = 15000;
+    std::string result;
+};
+
+napi_value SendInstanceCtrlAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* w = new SendInstanceCtrlWork();
+    w->tempDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    w->instanceId = argc > 1 ? GetStringArg(env, args[1]) : "";
+    w->cmd = argc > 2 ? GetStringArg(env, args[2]) : "";
+    w->timeoutMs = argc > 3 ? GetInt32Arg(env, args[3], 15000) : 15000;
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &w->deferred, &promise);
+    napi_value resName = nullptr;
+    napi_create_string_utf8(env, "SendInstanceCtrlAsync", NAPI_AUTO_LENGTH, &resName);
+    napi_create_async_work(
+        env, nullptr, resName,
+        [](napi_env, void* data) {
+            auto* ww = static_cast<SendInstanceCtrlWork*>(data);
+            ww->result = AndroidRuntime::SendInstanceCtrl(ww->tempDir, ww->instanceId, ww->cmd, ww->timeoutMs);
+        },
+        [](napi_env e, napi_status, void* data) {
+            auto* ww = static_cast<SendInstanceCtrlWork*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(e, ww->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(e, ww->deferred, val);
+            napi_delete_async_work(e, ww->work);
+            delete ww;
+        },
+        w, &w->work);
+    napi_queue_async_work(env, w->work);
+    return promise;
+}
+
+struct SharedAppAddWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string filesDir;
+    std::string srcPath;
+    std::string hintLabel;
+    std::string result;
+};
+
+napi_value AddSharedAppAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* w = new SharedAppAddWork();
+    w->filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    w->srcPath = argc > 1 ? GetStringArg(env, args[1]) : "";
+    w->hintLabel = argc > 2 ? GetStringArg(env, args[2]) : "";
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &w->deferred, &promise);
+    napi_value resName = nullptr;
+    napi_create_string_utf8(env, "AddSharedAppAsync", NAPI_AUTO_LENGTH, &resName);
+    napi_create_async_work(
+        env, nullptr, resName,
+        [](napi_env, void* data) {
+            auto* ww = static_cast<SharedAppAddWork*>(data);
+            ww->result = SharedAppPool::AddFromPackageFile(ww->filesDir, ww->srcPath, ww->hintLabel);
+        },
+        [](napi_env e, napi_status, void* data) {
+            auto* ww = static_cast<SharedAppAddWork*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(e, ww->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(e, ww->deferred, val);
+            napi_delete_async_work(e, ww->work);
+            delete ww;
+        },
+        w, &w->work);
+    napi_queue_async_work(env, w->work);
+    return promise;
+}
+
+struct ShareFromInstWork {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string filesDir;
+    std::string dataSubdir;
+    std::string pkg;
+    std::string hintLabel;
+    std::string result;
+};
+
+napi_value ShareInstanceAppAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* w = new ShareFromInstWork();
+    w->filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    w->dataSubdir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    w->pkg = argc > 2 ? GetStringArg(env, args[2]) : "";
+    w->hintLabel = argc > 3 ? GetStringArg(env, args[3]) : "";
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &w->deferred, &promise);
+    napi_value resName = nullptr;
+    napi_create_string_utf8(env, "ShareInstanceAppAsync", NAPI_AUTO_LENGTH, &resName);
+    napi_create_async_work(
+        env, nullptr, resName,
+        [](napi_env, void* data) {
+            auto* ww = static_cast<ShareFromInstWork*>(data);
+            ww->result = SharedAppPool::ShareFromInstance(ww->filesDir, ww->dataSubdir, ww->pkg, ww->hintLabel);
+        },
+        [](napi_env e, napi_status, void* data) {
+            auto* ww = static_cast<ShareFromInstWork*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(e, ww->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(e, ww->deferred, val);
+            napi_delete_async_work(e, ww->work);
+            delete ww;
+        },
+        w, &w->work);
+    napi_queue_async_work(env, w->work);
+    return promise;
+}
+
+napi_value RemoveSharedAppNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string pkg = argc > 1 ? GetStringArg(env, args[1]) : "";
+    std::string r = SharedAppPool::Remove(filesDir, pkg);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, r.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value ListSharedAppsNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string r = SharedAppPool::ListJson(filesDir);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, r.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value ListInstanceUserAppsNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string dataSubdir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    std::string r = SharedAppPool::ListInstanceUserAppsJson(filesDir, dataSubdir);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, r.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value GetSharedPkgDirNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string pkg = argc > 1 ? GetStringArg(env, args[1]) : "";
+    std::string r = SharedAppPool::GetSharedPkgDir(filesDir, pkg);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, r.c_str(), NAPI_AUTO_LENGTH, &out);
     return out;
 }
 
@@ -1496,6 +1832,8 @@ napi_value GetStatusNapi(napi_env env, napi_callback_info info) {
     setStr("profile", rt.Profile());
     setStr("gpuMode", rt.GpuMode());
     setStr("syscallMode", rt.SyscallMode());
+    setStr("arm32TranslatorMode", rt.Arm32TranslatorMode());
+    setStr("arm32TranslatorActive", rt.ActiveArm32Translator());
     setStr("gpuRenderer", useGfx ? gfx.RendererName() : "SwiftShader (CPU)");
     setStr("cpuset", rt.ActiveCpuset());
     setStr("topology", topo.summary);
@@ -1890,6 +2228,775 @@ napi_value AssembleGmsLayerAsyncNapi(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+struct ExtractArchiveAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string archivePath;
+    std::string outDir;
+    bool isTarGz = false;
+    std::string result;
+};
+
+static napi_value ExtractArchiveAsyncCommon(napi_env env, napi_callback_info info, bool isTarGz) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new ExtractArchiveAsyncCtx();
+    ctx->archivePath = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->outDir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    ctx->isTarGz = isTarGz;
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, isTarGz ? "svbox_extract_targz" : "svbox_extract_zip64",
+                            NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<ExtractArchiveAsyncCtx*>(data);
+            c->result = c->isTarGz
+                ? AndroidRuntime::Instance().ExtractTarGzSync(c->archivePath, c->outDir)
+                : AndroidRuntime::Instance().ExtractZip64Sync(c->archivePath, c->outDir);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<ExtractArchiveAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value ExtractZip64AsyncNapi(napi_env env, napi_callback_info info) {
+    return ExtractArchiveAsyncCommon(env, info, false);
+}
+
+napi_value ExtractTarGzAsyncNapi(napi_env env, napi_callback_info info) {
+    return ExtractArchiveAsyncCommon(env, info, true);
+}
+
+napi_value GetArm32TranslatorInfoNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    auto st = AndroidRuntime::Instance().GetArm32TranslatorInfo(filesDir);
+
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    auto setBool = [&](const char* k, bool v) {
+        napi_value nv = nullptr;
+        napi_get_boolean(env, v, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    auto setI64 = [&](const char* k, int64_t v) {
+        napi_value nv = nullptr;
+        napi_create_int64(env, v, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    auto setStr = [&](const char* k, const std::string& v) {
+        napi_value nv = nullptr;
+        napi_create_string_utf8(env, v.c_str(), NAPI_AUTO_LENGTH, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    setBool("installed", st.installed);
+    setStr("kind", st.kind);
+    setStr("name", st.name);
+    setStr("version", st.version);
+    setStr("license", st.license);
+    setStr("path", st.path);
+    setI64("sizeBytes", st.sizeBytes);
+    setStr("sha256Short", st.sha256Short);
+    setBool("builtinQemuReady", st.builtinQemuReady);
+    return obj;
+}
+
+struct TranslatorOpAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string filesDir;
+    std::string srcPath;
+    std::string preferredName;
+    bool removeMode = false;
+    std::string result;
+};
+
+napi_value InstallArm32TranslatorAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new TranslatorOpAsyncCtx();
+    ctx->filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->srcPath = argc > 1 ? GetStringArg(env, args[1]) : "";
+    ctx->preferredName = argc > 2 ? GetStringArg(env, args[2]) : "auto";
+    ctx->removeMode = false;
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_install_translator", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<TranslatorOpAsyncCtx*>(data);
+            c->result = AndroidRuntime::Instance().InstallArm32TranslatorSync(
+                c->filesDir, c->srcPath, c->preferredName);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<TranslatorOpAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value RemoveArm32TranslatorAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new TranslatorOpAsyncCtx();
+    ctx->filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->removeMode = true;
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_remove_translator", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<TranslatorOpAsyncCtx*>(data);
+            c->result = AndroidRuntime::Instance().RemoveArm32TranslatorSync(c->filesDir);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<TranslatorOpAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+struct DecompressXzAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::vector<uint8_t> input;
+    std::vector<uint8_t> output;
+    std::string err;
+    bool ok = false;
+};
+
+napi_value DecompressXzAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DecompressXzAsyncCtx();
+    if (argc > 0) {
+        bool isAb = false;
+        napi_is_arraybuffer(env, args[0], &isAb);
+        if (isAb) {
+            void* ptr = nullptr;
+            size_t len = 0;
+            if (napi_get_arraybuffer_info(env, args[0], &ptr, &len) == napi_ok && ptr && len > 0) {
+                ctx->input.assign(static_cast<uint8_t*>(ptr), static_cast<uint8_t*>(ptr) + len);
+            }
+        } else {
+            bool isTa = false;
+            napi_is_typedarray(env, args[0], &isTa);
+            if (isTa) {
+                napi_typedarray_type ttype;
+                size_t len = 0, byteOff = 0;
+                void* ptr = nullptr;
+                napi_value ab = nullptr;
+                if (napi_get_typedarray_info(env, args[0], &ttype, &len, &ptr, &ab, &byteOff) == napi_ok && ptr && len > 0) {
+                    ctx->input.assign(static_cast<uint8_t*>(ptr), static_cast<uint8_t*>(ptr) + len);
+                }
+            }
+        }
+    }
+
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_decompress_xz", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DecompressXzAsyncCtx*>(data);
+            if (c->input.empty()) {
+                c->ok = false;
+                c->err = "Empty XZ input buffer";
+                return;
+            }
+            c->ok = svbox::DecompressXz(c->input.data(), c->input.size(), c->output, c->err);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DecompressXzAsyncCtx*>(data);
+            if (c->ok) {
+                void* dst = nullptr;
+                napi_value ab = nullptr;
+                napi_create_arraybuffer(env, c->output.size(), &dst, &ab);
+                if (dst && !c->output.empty()) {
+                    std::memcpy(dst, c->output.data(), c->output.size());
+                }
+                napi_resolve_deferred(env, c->deferred, ab);
+            } else {
+                napi_value msg = nullptr;
+                napi_value errObj = nullptr;
+                napi_create_string_utf8(env, c->err.c_str(), NAPI_AUTO_LENGTH, &msg);
+                napi_create_error(env, nullptr, msg, &errObj);
+                napi_reject_deferred(env, c->deferred, errObj);
+            }
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value GetHostCapabilityNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filesDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    SchedQos::HostCapability cap = SchedQos::ProbeHostCapability(filesDir);
+    napi_value obj = nullptr;
+    napi_create_object(env, &obj);
+    auto setI32 = [&](const char* k, int32_t v) {
+        napi_value nv = nullptr;
+        napi_create_int32(env, v, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    auto setU32 = [&](const char* k, uint32_t v) {
+        napi_value nv = nullptr;
+        napi_create_uint32(env, v, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    auto setBool = [&](const char* k, bool v) {
+        napi_value nv = nullptr;
+        napi_get_boolean(env, v, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    auto setStr = [&](const char* k, const std::string& v) {
+        napi_value nv = nullptr;
+        napi_create_string_utf8(env, v.c_str(), NAPI_AUTO_LENGTH, &nv);
+        napi_set_named_property(env, obj, k, nv);
+    };
+    setI32("totalCores", cap.totalCores);
+    setI32("bigCores", cap.bigCores);
+    setI32("mediumCores", cap.mediumCores);
+    setI32("littleCores", cap.littleCores);
+    setI32("maxGuestCores", cap.maxGuestCores);
+    setU32("memTotalMb", cap.memTotalMb);
+    setU32("memAvailableMb", cap.memAvailableMb);
+    setU32("safeMemBudgetMb", cap.safeMemBudgetMb);
+    setU32("maxSingleInstanceMemMb", cap.maxSingleInstanceMemMb);
+    setU32("freeDiskMb", cap.freeDiskMb);
+    setBool("vulkanSupported", cap.vulkanSupported);
+    setBool("allowNativeResolution", cap.allowNativeResolution);
+    setStr("perfTier", cap.perfTier);
+    return obj;
+}
+
+// ==================== HEADLESS DAEMON MANAGER NAPI ====================
+
+std::string GetObjStrProp(napi_env env, napi_value obj, const char* key, const std::string& def = "") {
+    napi_value val = nullptr;
+    if (napi_get_named_property(env, obj, key, &val) != napi_ok || !val) return def;
+    napi_valuetype vt = napi_undefined;
+    if (napi_typeof(env, val, &vt) != napi_ok || vt != napi_string) return def;
+    return GetStringArg(env, val);
+}
+
+int32_t GetObjIntProp(napi_env env, napi_value obj, const char* key, int32_t def = 0) {
+    napi_value val = nullptr;
+    if (napi_get_named_property(env, obj, key, &val) != napi_ok || !val) return def;
+    return GetInt32Arg(env, val, def);
+}
+
+bool GetObjBoolProp(napi_env env, napi_value obj, const char* key, bool def = false) {
+    napi_value val = nullptr;
+    if (napi_get_named_property(env, obj, key, &val) != napi_ok || !val) return def;
+    return GetBoolArg(env, val, def);
+}
+
+struct DaemonStartCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    svbox_daemon::StartConfig cfg;
+    std::string result;
+};
+
+napi_value DaemonStartAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DaemonStartCtx();
+    if (argc >= 1 && args[0]) {
+        napi_value o = args[0];
+        ctx->cfg.instanceId = GetObjStrProp(env, o, "instanceId", "inst_0");
+        ctx->cfg.dataSubdir = GetObjStrProp(env, o, "dataSubdir", "userdata14");
+        ctx->cfg.dpi = GetObjIntProp(env, o, "dpi", 0);
+        ctx->cfg.enableAudio = GetObjBoolProp(env, o, "enableAudio", true);
+        ctx->cfg.enableRoot = GetObjBoolProp(env, o, "enableRoot", true);
+        ctx->cfg.deviceBrand = GetObjStrProp(env, o, "deviceBrand", "");
+        ctx->cfg.deviceModel = GetObjStrProp(env, o, "deviceModel", "");
+        ctx->cfg.adbPort = GetObjIntProp(env, o, "adbPort", 0);
+        ctx->cfg.enableGms = GetObjBoolProp(env, o, "enableGms", false);
+        ctx->cfg.gmsMode = GetObjStrProp(env, o, "gmsMode", "");
+        ctx->cfg.baseImageId = GetObjStrProp(env, o, "baseImageId", "redroid14");
+        ctx->cfg.useSharedApps = GetObjBoolProp(env, o, "useSharedApps", true);
+        ctx->cfg.profile = GetObjStrProp(env, o, "profile", "balanced");
+        ctx->cfg.customCpuset = GetObjStrProp(env, o, "customCpuset", "");
+        ctx->cfg.memLimitMb = static_cast<uint32_t>(std::max<int32_t>(0, GetObjIntProp(env, o, "memLimitMb", 4096)));
+        ctx->cfg.diskLimitGb = static_cast<uint32_t>(std::max<int32_t>(0, GetObjIntProp(env, o, "diskLimitGb", 32)));
+        ctx->cfg.cpuCores = static_cast<uint32_t>(std::max<int32_t>(0, GetObjIntProp(env, o, "cpuCores", 4)));
+        ctx->cfg.gpuMode = GetObjStrProp(env, o, "gpuMode", "vulkan");
+        ctx->cfg.syscallMode = GetObjStrProp(env, o, "syscallMode", "adaptive");
+        ctx->cfg.arm32TranslatorMode = GetObjStrProp(env, o, "arm32TranslatorMode", "auto");
+        ctx->cfg.refreshRate = GetObjIntProp(env, o, "refreshRate", 60);
+        ctx->cfg.sandboxTempDir = GetObjStrProp(env, o, "sandboxTempDir", "");
+        ctx->cfg.svboxPath = GetObjStrProp(env, o, "svboxPath", "");
+        ctx->cfg.androidDir = GetObjStrProp(env, o, "androidDir", "");
+        ctx->cfg.bootMode = GetObjStrProp(env, o, "bootMode", "full");
+        ctx->cfg.width = GetObjIntProp(env, o, "width", 720);
+        ctx->cfg.height = GetObjIntProp(env, o, "height", 1280);
+    }
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value workName = nullptr;
+    napi_create_string_utf8(env, "daemon_start", NAPI_AUTO_LENGTH, &workName);
+    napi_create_async_work(
+        env, nullptr, workName,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DaemonStartCtx*>(data);
+            c->result = svbox_daemon::DaemonManager::Instance().StartInstance(c->cfg);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DaemonStartCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+struct DaemonStrAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string instId;
+    std::string arg1;
+    std::string arg2;
+    int32_t intArg = 0;
+    std::string result;
+    bool boolResult = false;
+};
+
+napi_value DaemonStopAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DaemonStrAsyncCtx();
+    ctx->instId = argc > 0 ? GetStringArg(env, args[0]) : "";
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value workName = nullptr;
+    napi_create_string_utf8(env, "daemon_stop", NAPI_AUTO_LENGTH, &workName);
+    napi_create_async_work(
+        env, nullptr, workName,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            c->result = svbox_daemon::DaemonManager::Instance().StopInstance(c->instId);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value DaemonFastKillAllNapi(napi_env env, napi_callback_info) {
+    svbox_daemon::DaemonManager::Instance().FastKillAll();
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonIsRunningNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    napi_value out = nullptr;
+    napi_get_boolean(env, svbox_daemon::DaemonManager::Instance().IsRunning(id), &out);
+    return out;
+}
+
+napi_value DaemonGetStatusNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    bool syncTel = argc > 1 ? GetBoolArg(env, args[1], false) : false;
+    std::string json = svbox_daemon::DaemonManager::Instance().GetStatusJson(id, syncTel);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, json.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value DaemonListRunningNapi(napi_env env, napi_callback_info) {
+    std::string json = svbox_daemon::DaemonManager::Instance().ListRunningJson();
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, json.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value DaemonWmRpcAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DaemonStrAsyncCtx();
+    ctx->instId = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->arg1 = argc > 1 ? GetStringArg(env, args[1]) : "";
+    ctx->intArg = argc > 2 ? GetInt32Arg(env, args[2], 15000) : 15000;
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value workName = nullptr;
+    napi_create_string_utf8(env, "daemon_wm_rpc", NAPI_AUTO_LENGTH, &workName);
+    napi_create_async_work(
+        env, nullptr, workName,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            c->result = svbox_daemon::DaemonManager::Instance().WmRpc(c->instId, c->arg1, c->intArg);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value DaemonPollWmEventsNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string ev = svbox_daemon::DaemonManager::Instance().PollWmEventsJson(id);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, ev.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value DaemonAllocDisplaySlotNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string pkg = argc > 1 ? GetStringArg(env, args[1]) : "";
+    int32_t slot = svbox_daemon::DaemonManager::Instance().AllocDisplaySlot(id, pkg);
+    napi_value out = nullptr;
+    napi_create_int32(env, slot, &out);
+    return out;
+}
+
+napi_value DaemonReleaseDisplaySlotNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    int32_t slot = argc > 1 ? GetInt32Arg(env, args[1], -1) : -1;
+    svbox_daemon::DaemonManager::Instance().ReleaseDisplaySlot(id, slot);
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonSetDisplayVisibleNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    int32_t slot = argc > 1 ? GetInt32Arg(env, args[1], 0) : 0;
+    bool vis = argc > 2 ? GetBoolArg(env, args[2], true) : true;
+    svbox_daemon::DaemonManager::Instance().SetDisplayVisible(id, slot, vis);
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonNotifyWindowActiveNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    int32_t slot = argc > 1 ? GetInt32Arg(env, args[1], 0) : 0;
+    bool active = argc > 2 ? GetBoolArg(env, args[2], true) : true;
+    svbox_daemon::DaemonManager::Instance().NotifyWindowActive(id, slot, active);
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonSetRefreshRateNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    int32_t slot = argc > 1 ? GetInt32Arg(env, args[1], 0) : 0;
+    int32_t hz = argc > 2 ? GetInt32Arg(env, args[2], 60) : 60;
+    {
+        std::string key = id + "#" + std::to_string(slot);
+        std::lock_guard<std::mutex> lk(g_xcMu);
+        g_hzByKey[key] = hz;
+        auto it = g_xcByKey.find(key);
+        if (it != g_xcByKey.end() && it->second) {
+            ApplyExpectedFrameRateLocked(it->second, hz);
+        }
+    }
+    svbox_daemon::DaemonManager::Instance().SetRefreshRate(id, slot, hz);
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonSetMutedNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    bool muted = argc > 1 ? GetBoolArg(env, args[1], false) : false;
+    svbox_daemon::DaemonManager::Instance().SetMuted(id, muted);
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonSendNavKeyNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string key = argc > 1 ? GetStringArg(env, args[1]) : "";
+    int32_t slot = argc > 2 ? GetInt32Arg(env, args[2], 0) : 0;
+    svbox_daemon::DaemonManager::Instance().SendNavKey(id, slot, key);
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonSendScrollNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 5;
+    napi_value args[5] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    int32_t slot = argc > 1 ? GetInt32Arg(env, args[1], 0) : 0;
+    float x = argc > 2 ? static_cast<float>(GetDoubleArg(env, args[2], 0.0)) : 0.0f;
+    float y = argc > 3 ? static_cast<float>(GetDoubleArg(env, args[3], 0.0)) : 0.0f;
+    float dy = argc > 4 ? static_cast<float>(GetDoubleArg(env, args[4], 0.0)) : 0.0f;
+    svbox_daemon::DaemonManager::Instance().SendScroll(id, slot, x, y, dy);
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonSetDisplay0RotationNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    int32_t rot = argc > 1 ? GetInt32Arg(env, args[1], 0) : 0;
+    svbox_daemon::DaemonManager::Instance().SetDisplay0Rotation(id, rot);
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonSetPausedAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DaemonStrAsyncCtx();
+    ctx->instId = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->intArg = (argc > 1 && GetBoolArg(env, args[1], false)) ? 1 : 0;
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value workName = nullptr;
+    napi_create_string_utf8(env, "daemon_pause", NAPI_AUTO_LENGTH, &workName);
+    napi_create_async_work(
+        env, nullptr, workName,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            c->result = svbox_daemon::DaemonManager::Instance().SetPaused(c->instId, c->intArg != 0);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value DaemonInstallApkAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DaemonStrAsyncCtx();
+    ctx->instId = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->arg1 = argc > 1 ? GetStringArg(env, args[1]) : "";
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value workName = nullptr;
+    napi_create_string_utf8(env, "daemon_install_apk", NAPI_AUTO_LENGTH, &workName);
+    napi_create_async_work(
+        env, nullptr, workName,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            c->result = svbox_daemon::DaemonManager::Instance().InstallApkSync(c->instId, c->arg1);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value DaemonRunGuestCmdAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DaemonStrAsyncCtx();
+    ctx->instId = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->arg1 = argc > 1 ? GetStringArg(env, args[1]) : "";
+    ctx->arg2 = argc > 2 ? GetStringArg(env, args[2]) : "";
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value workName = nullptr;
+    napi_create_string_utf8(env, "daemon_guest_cmd", NAPI_AUTO_LENGTH, &workName);
+    napi_create_async_work(
+        env, nullptr, workName,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            c->boolResult = svbox_daemon::DaemonManager::Instance().RunGuestCmd(c->instId, c->arg1, c->arg2);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_get_boolean(env, c->boolResult, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value DaemonSetKeymapNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 4;
+    napi_value args[4] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    int32_t slot = argc > 1 ? GetInt32Arg(env, args[1], 0) : 0;
+    bool enabled = argc > 2 ? GetBoolArg(env, args[2], false) : false;
+    std::string rules = argc > 3 ? GetStringArg(env, args[3]) : "";
+    svbox_daemon::DaemonManager::Instance().SetKeymapConfig(id, slot, enabled, rules);
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonInjectNormTouchNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 6;
+    napi_value args[6] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    int32_t slot = argc > 1 ? GetInt32Arg(env, args[1], 0) : 0;
+    int32_t fingerId = argc > 2 ? GetInt32Arg(env, args[2], 0) : 0;
+    int32_t action = argc > 3 ? GetInt32Arg(env, args[3], 0) : 0;
+    float nx = argc > 4 ? static_cast<float>(GetDoubleArg(env, args[4], 0.5)) : 0.5f;
+    float ny = argc > 5 ? static_cast<float>(GetDoubleArg(env, args[5], 0.5)) : 0.5f;
+    svbox_daemon::DaemonManager::Instance().SendNormalizedTouch(id, slot, fingerId, action, nx, ny);
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonSetHostImeActiveNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    int32_t slot = argc > 1 ? GetInt32Arg(env, args[1], 0) : 0;
+    bool active = argc > 2 ? GetBoolArg(env, args[2], false) : false;
+    svbox_daemon::DaemonManager::Instance().SetHostImeActive(id, slot, active);
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
+napi_value DaemonGetImeStateNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string json = svbox_daemon::DaemonManager::Instance().GetImeStateJson(id);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, json.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value DaemonGetIconsDirNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string id = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string dir = svbox_daemon::DaemonManager::Instance().GetIconsDir(id);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, dir.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
 napi_value Init(napi_env env, napi_value exports) {
     SchedQos::StartCoreTopologyProbeAsync();
 
@@ -1920,9 +3027,16 @@ napi_value Init(napi_env env, napi_value exports) {
         { "getPathSizeMbAsync", nullptr, GetPathSizeMbAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "deleteManagedPathAsync", nullptr, DeleteManagedPathAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "assembleGmsLayerAsync", nullptr, AssembleGmsLayerAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "extractZip64Async", nullptr, ExtractZip64AsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "extractTarGzAsync", nullptr, ExtractTarGzAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "ensureDir", nullptr, EnsureDirNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setGpuMode", nullptr, SetGpuModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setSyscallMode", nullptr, SetSyscallModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "setArm32TranslatorMode", nullptr, SetArm32TranslatorModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getArm32TranslatorInfo", nullptr, GetArm32TranslatorInfoNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "installArm32TranslatorAsync", nullptr, InstallArm32TranslatorAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "removeArm32TranslatorAsync", nullptr, RemoveArm32TranslatorAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "decompressXzAsync", nullptr, DecompressXzAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setRefreshRate", nullptr, SetRefreshRateNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setDisplayRefreshRate", nullptr, SetDisplayRefreshRateNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setDisplayVisible", nullptr, SetDisplayVisibleNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
@@ -1957,6 +3071,42 @@ napi_value Init(napi_env env, napi_value exports) {
         { "setCtrlVHandler", nullptr, SetCtrlVHandlerNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "clearCtrlVHandler", nullptr, ClearCtrlVHandlerNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "getStatus", nullptr, GetStatusNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getHostCapability", nullptr, GetHostCapabilityNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "listRunningInstances", nullptr, ListRunningInstancesNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "sendInstanceCtrlAsync", nullptr, SendInstanceCtrlAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "isStopRequestedByCtrl", nullptr, IsStopRequestedByCtrlNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "addSharedAppAsync", nullptr, AddSharedAppAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "shareInstanceAppAsync", nullptr, ShareInstanceAppAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "removeSharedApp", nullptr, RemoveSharedAppNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "listSharedApps", nullptr, ListSharedAppsNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "listInstanceUserApps", nullptr, ListInstanceUserAppsNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getSharedPkgDir", nullptr, GetSharedPkgDirNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        // Headless NativeChildProcess Daemon Manager API
+        { "daemonStartAsync", nullptr, DaemonStartAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonStopAsync", nullptr, DaemonStopAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonFastKillAll", nullptr, DaemonFastKillAllNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonIsRunning", nullptr, DaemonIsRunningNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonGetStatus", nullptr, DaemonGetStatusNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonListRunning", nullptr, DaemonListRunningNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonWmRpcAsync", nullptr, DaemonWmRpcAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonPollWmEvents", nullptr, DaemonPollWmEventsNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonAllocDisplaySlot", nullptr, DaemonAllocDisplaySlotNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonReleaseDisplaySlot", nullptr, DaemonReleaseDisplaySlotNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonSetDisplayVisible", nullptr, DaemonSetDisplayVisibleNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonNotifyWindowActive", nullptr, DaemonNotifyWindowActiveNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonSetRefreshRate", nullptr, DaemonSetRefreshRateNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonSetMuted", nullptr, DaemonSetMutedNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonSendNavKey", nullptr, DaemonSendNavKeyNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonSendScroll", nullptr, DaemonSendScrollNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonSetDisplay0Rotation", nullptr, DaemonSetDisplay0RotationNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonSetPausedAsync", nullptr, DaemonSetPausedAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonInstallApkAsync", nullptr, DaemonInstallApkAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonRunGuestCmdAsync", nullptr, DaemonRunGuestCmdAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonSetKeymap", nullptr, DaemonSetKeymapNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonInjectNormTouch", nullptr, DaemonInjectNormTouchNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonSetHostImeActive", nullptr, DaemonSetHostImeActiveNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonGetImeState", nullptr, DaemonGetImeStateNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonGetIconsDir", nullptr, DaemonGetIconsDirNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
     };
     napi_define_properties(env, exports, sizeof(desc) / sizeof(desc[0]), desc);
 

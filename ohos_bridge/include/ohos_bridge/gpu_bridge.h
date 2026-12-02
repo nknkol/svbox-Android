@@ -59,6 +59,14 @@ private:
     void WinWorkerLoop();
     void ClearPendingWindowLocked();
     void SetPendingWindowLocked(OHNativeWindow* window, int32_t w, int32_t h);
+    void ClearPendingDisplayWindowLocked(int32_t slot);
+    void SetPendingDisplayWindowLocked(int32_t slot, OHNativeWindow* window, int32_t w, int32_t h);
+
+    struct PendingDisplayWindow {
+        OHNativeWindow* window = nullptr;
+        int32_t w = 0;
+        int32_t h = 0;
+    };
 
     struct WindowOp {
         enum class Kind { Set, Clear };
@@ -103,6 +111,7 @@ private:
     OHNativeWindow* pendingWindow_ = nullptr;
     int32_t pendingW_ = 0;
     int32_t pendingH_ = 0;
+    PendingDisplayWindow pendingDisplayWindows_[SVBOX_GFX_MAX_DISPLAYS];
     std::atomic<int32_t> fbW_{720};
     std::atomic<int32_t> fbH_{1280};
     int32_t targetHz_ = 60;

@@ -77,19 +77,31 @@ public class SvboxWmAgent {
         long readerHandle;
         Surface surface;
         IVirtualDisplayCallback.Stub callback;
+        Object barWm;
+        Object barOwnerToken;
+        Object statusBarView;
+        Object navBarView;
+        int insetTopPx;
+        int insetBottomPx;
+        int lastBarSig = -1;
+        int lastRequestedOri = Integer.MIN_VALUE;
+        volatile long launchBaseFrames = 0;
     }
 
     private final String ctrlSockPath;
     private final String presentSockPath;
     private final String iconsDir;
 
-    private Object systemContext;
-    private Object displayMgr;
-    private Object inputMgr;
-    private Object windowMgr;
-    private Object atm;
-    private Object am;
-    private Object clipboardMgr;
+    private volatile Object systemContext;
+    private volatile Object displayMgr;
+    private volatile Object inputMgr;
+    private volatile Object windowMgr;
+    private volatile Object atm;
+    private volatile Object am;
+    private volatile Object clipboardMgr;
+    private volatile Object artdKeepAlive;
+    private volatile boolean taskListenerRegistered = false;
+    private final Object serviceInitLock = new Object();
 
     private final Object slotLock = new Object();
     private final Object resizeLock = new Object();
@@ -106,6 +118,8 @@ public class SvboxWmAgent {
     private final CopyOnWriteArrayList<Integer> eventFds = new CopyOnWriteArrayList<Integer>();
     private final Set<Integer> notifiedTasks = Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
     private final Map<Integer, Long> taskFirstSeenMs = new ConcurrentHashMap<Integer, Long>();
+    private final Map<String, Long> sameTaskRerouteMs = new ConcurrentHashMap<String, Long>();
+    private final Map<String, Boolean> launchablePkgCache = new ConcurrentHashMap<String, Boolean>();
 
     public SvboxWmAgent(String ctrlSockPath, String presentSockPath, String iconsDir) {
         this.ctrlSockPath = ctrlSockPath;
@@ -129,7 +143,9 @@ public class SvboxWmAgent {
             } catch (Throwable ignored) {}
 
             initServices();
-            registerTaskListener();
+            if (!taskListenerRegistered) {
+                registerTaskListener();
+            }
 
             Thread serverThread = new Thread(new Runnable() {
                 @Override
@@ -158,6 +174,15 @@ public class SvboxWmAgent {
             imeThread.setDaemon(true);
             imeThread.start();
 
+            Thread bridgeThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    serveBridgeLoop();
+                }
+            }, "svbox-bridge-server");
+            bridgeThread.setDaemon(true);
+            bridgeThread.start();
+
             Thread imeEnsureThread = new Thread(new Runnable() {
                 @Override
                 public void run() {
@@ -176,6 +201,42 @@ public class SvboxWmAgent {
             rotWatchThread.setDaemon(true);
             rotWatchThread.start();
 
+            Thread notifWatchThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    notificationWatchLoop();
+                }
+            }, "svbox-notif-watch");
+            notifWatchThread.setDaemon(true);
+            notifWatchThread.start();
+
+            Thread sysBarWatchThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    systemBarWatchLoop();
+                }
+            }, "svbox-sysbar-watch");
+            sysBarWatchThread.setDaemon(true);
+            sysBarWatchThread.start();
+
+            Thread pkgWatchThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    packageWatchLoop();
+                }
+            }, "svbox-pkg-watch");
+            pkgWatchThread.setDaemon(true);
+            pkgWatchThread.start();
+
+            Thread dexoptThread = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    dexoptUncompiledThirdPartyAppsOnce();
+                }
+            }, "svbox-dexopt-warmup");
+            dexoptThread.setDaemon(true);
+            dexoptThread.start();
+
             log("SvboxWmAgent ready: ctrl=" + ctrlSockPath + " present=" + presentSockPath);
             looperCls.getMethod("loop").invoke(null);
         } catch (Throwable t) {
@@ -185,44 +246,195 @@ public class SvboxWmAgent {
         }
     }
 
+    private static boolean isProxyAlive(Object svc) {
+        if (svc == null) return false;
+        try {
+            Object binder = svc.getClass().getMethod("asBinder").invoke(svc);
+            if (binder == null) return false;
+            Object alive = binder.getClass().getMethod("isBinderAlive").invoke(binder);
+            return alive instanceof Boolean && ((Boolean) alive).booleanValue();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private boolean refreshServicesOnce() {
+        synchronized (serviceInitLock) {
+            boolean hasPkgSvc = false;
+            try {
+                Class<?> smCls = Class.forName("android.os.ServiceManager");
+                Method getSvc = smCls.getMethod("getService", String.class);
+
+                hasPkgSvc = (getSvc.invoke(null, "package") != null);
+                if (!isProxyAlive(displayMgr)) {
+                    displayMgr = asInterface("android.hardware.display.IDisplayManager$Stub",
+                            getSvc.invoke(null, "display"));
+                }
+                if (!isProxyAlive(inputMgr)) {
+                    inputMgr = asInterface("android.hardware.input.IInputManager$Stub",
+                            getSvc.invoke(null, "input"));
+                }
+                if (!isProxyAlive(windowMgr)) {
+                    try {
+                        windowMgr = asInterface("android.view.IWindowManager$Stub",
+                                getSvc.invoke(null, "window"));
+                    } catch (Throwable t) {
+                        log("IWindowManager init warning: " + t);
+                    }
+                }
+                if (!isProxyAlive(atm)) {
+                    Object newAtm = asInterface("android.app.IActivityTaskManager$Stub",
+                            getSvc.invoke(null, "activity_task"));
+                    if (newAtm != atm) {
+                        atm = newAtm;
+                        taskListenerRegistered = false;
+                    }
+                }
+                if (!isProxyAlive(am)) {
+                    am = asInterface("android.app.IActivityManager$Stub",
+                            getSvc.invoke(null, "activity"));
+                }
+                if (!isProxyAlive(clipboardMgr)) {
+                    try {
+                        clipboardMgr = asInterface("android.content.IClipboard$Stub",
+                                getSvc.invoke(null, "clipboard"));
+                    } catch (Throwable t) {
+                        log("IClipboard init warning: " + t);
+                    }
+                }
+                // Keep a strong IBinder reference to artd so its AServiceManager_registerLazyService
+                // sees clientCount >= 1 and never self-terminates on idle between pm install / dexopt jobs.
+                try {
+                    boolean artdAlive = false;
+                    if (artdKeepAlive != null) {
+                        Object alive = artdKeepAlive.getClass().getMethod("isBinderAlive").invoke(artdKeepAlive);
+                        artdAlive = (alive instanceof Boolean && ((Boolean) alive).booleanValue());
+                    }
+                    if (!artdAlive) {
+                        Object artdBinder = getSvc.invoke(null, "artd");
+                        if (artdBinder != null) {
+                            artdKeepAlive = artdBinder;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            } catch (Throwable t) {
+                log("ServiceManager lookup warning: " + t);
+            }
+
+            // CRITICAL: Only call ActivityThread.systemMain() AFTER ServiceManager has
+            // registered "package", "activity", and "display" — otherwise ActivityThread
+            // caches a null sPackageManager permanently!
+            if (systemContext == null && hasPkgSvc && am != null && displayMgr != null) {
+                try {
+                    Class<?> atCls = Class.forName("android.app.ActivityThread");
+                    Object at = atCls.getMethod("currentActivityThread").invoke(null);
+                    if (at == null) {
+                        at = atCls.getMethod("systemMain").invoke(null);
+                    }
+                    if (at != null) {
+                        systemContext = atCls.getMethod("getSystemContext").invoke(at);
+                    }
+                } catch (Throwable t) {
+                    log("ActivityThread.systemMain warning: " + t);
+                }
+            }
+
+            if (atm != null && !taskListenerRegistered) {
+                registerTaskListener();
+            }
+
+            return displayMgr != null && atm != null && am != null
+                    && inputMgr != null && windowMgr != null && systemContext != null;
+        }
+    }
+
+    private void ensureCoreServices() {
+        if (displayMgr != null && atm != null && am != null
+                && inputMgr != null && windowMgr != null && clipboardMgr != null
+                && systemContext != null && taskListenerRegistered
+                && isProxyAlive(displayMgr) && isProxyAlive(atm)) {
+            return;
+        }
+        refreshServicesOnce();
+    }
+
+    private boolean isSystemFullyBooted() {
+        // Check that BOTH:
+        // 1) User 0 is unlocked (queryIntentActivities(MAIN/LAUNCHER, 0) returns >1 app;
+        //    during Direct Boot before User 0 unlocks, it only returns Settings [size <= 1]), AND
+        // 2) AMS.systemReady() has completed (either sys.boot_completed == "1" OR
+        //    ATM already has at least one live root task, i.e., Launcher3 started on display 0).
+        // Avoids UserManager.isUserUnlocked() which can throw SecurityException under SHELL_UID.
+        if (systemContext == null || atm == null) return false;
+        try {
+            Class<?> spCls = Class.forName("android.os.SystemProperties");
+            String v = (String) spCls.getMethod("get", String.class, String.class)
+                    .invoke(null, "sys.boot_completed", "0");
+            if ("1".equals(v)) {
+                return true;
+            }
+        } catch (Throwable ignored) {}
+
+        try {
+            Object pm = systemContext.getClass().getMethod("getPackageManager").invoke(systemContext);
+            if (pm == null) return false;
+            Class<?> intentCls = Class.forName("android.content.Intent");
+            Object qi = intentCls.getConstructor(String.class).newInstance("android.intent.action.MAIN");
+            intentCls.getMethod("addCategory", String.class).invoke(qi, "android.intent.category.LAUNCHER");
+            @SuppressWarnings("unchecked")
+            List<Object> infos = (List<Object>) pm.getClass()
+                    .getMethod("queryIntentActivities", intentCls, int.class)
+                    .invoke(pm, qi, 0);
+            if (infos == null || infos.size() < 2) {
+                return false;
+            }
+            @SuppressWarnings("unchecked")
+            List<Object> tasks = (List<Object>) atm.getClass()
+                    .getMethod("getAllRootTaskInfos").invoke(atm);
+            return tasks != null && !tasks.isEmpty();
+        } catch (Throwable t) {
+            log("isSystemFullyBooted check warning: " + t);
+            return false;
+        }
+    }
+
     private void initServices() throws Exception {
-        // Initialize ActivityThread system context for PackageManager / Drawable / Bitmap
-        try {
-            Class<?> atCls = Class.forName("android.app.ActivityThread");
-            Object at = atCls.getMethod("systemMain").invoke(null);
-            systemContext = atCls.getMethod("getSystemContext").invoke(at);
-        } catch (Throwable t) {
-            log("ActivityThread.systemMain warning: " + t);
-        }
-
-        Class<?> smCls = Class.forName("android.os.ServiceManager");
-        Method getSvc = smCls.getMethod("getService", String.class);
-
-        displayMgr = asInterface("android.hardware.display.IDisplayManager$Stub",
-                getSvc.invoke(null, "display"));
-        inputMgr = asInterface("android.hardware.input.IInputManager$Stub",
-                getSvc.invoke(null, "input"));
-        try {
-            windowMgr = asInterface("android.view.IWindowManager$Stub",
-                    getSvc.invoke(null, "window"));
-        } catch (Throwable t) {
-            log("IWindowManager init warning: " + t);
-        }
-        atm = asInterface("android.app.IActivityTaskManager$Stub",
-                getSvc.invoke(null, "activity_task"));
-        am = asInterface("android.app.IActivityManager$Stub",
-                getSvc.invoke(null, "activity"));
-        try {
-            clipboardMgr = asInterface("android.content.IClipboard$Stub",
-                    getSvc.invoke(null, "clipboard"));
-        } catch (Throwable t) {
-            log("IClipboard init warning: " + t);
-        }
-
         File dir = new File(iconsDir);
         if (!dir.exists()) {
             dir.mkdirs();
         }
+
+        // Wait for system_server to finish registering core Binder services AND unlock
+        // User 0 / complete AMS.systemReady() before opening the control socket / answering
+        // PING, preventing both null-DisplayManager NPEs and Direct-Boot 1-app wipeouts.
+        final int maxAttempts = 200; // 200 * 250ms = 50s
+        for (int attempt = 0; attempt < maxAttempts; attempt++) {
+            boolean svcsOk = refreshServicesOnce();
+            boolean bootOk = svcsOk && isSystemFullyBooted();
+            if (svcsOk && bootOk) {
+                log("All core Android services & User 0 ready (attempt=" + (attempt + 1) + ")");
+                return;
+            }
+            if ((attempt % 10) == 0) {
+                log("Waiting for Android services/boot (attempt=" + (attempt + 1)
+                        + " display=" + (displayMgr != null)
+                        + " atm=" + (atm != null)
+                        + " am=" + (am != null)
+                        + " input=" + (inputMgr != null)
+                        + " window=" + (windowMgr != null)
+                        + " ctx=" + (systemContext != null)
+                        + " bootReady=" + bootOk + ")");
+            }
+            try {
+                Thread.sleep(250);
+            } catch (InterruptedException ignored) {
+                break;
+            }
+        }
+        log("Proceeding after service/boot wait timeout: display=" + (displayMgr != null)
+                + " atm=" + (atm != null) + " am=" + (am != null)
+                + " input=" + (inputMgr != null) + " window=" + (windowMgr != null)
+                + " ctx=" + (systemContext != null) + " bootReady=" + isSystemFullyBooted());
     }
 
     private static Object asInterface(String stubClassName, Object binder) throws Exception {
@@ -286,6 +498,7 @@ public class SvboxWmAgent {
             };
             Class<?> itlCls = Class.forName("android.app.ITaskStackListener");
             atm.getClass().getMethod("registerTaskStackListener", itlCls).invoke(atm, listener);
+            taskListenerRegistered = true;
             log("Registered ITaskStackListener");
         } catch (Throwable t) {
             log("registerTaskStackListener warning: " + t);
@@ -317,23 +530,39 @@ public class SvboxWmAgent {
         if (slot == null || slot.boundPkg == null || slot.boundPkg.isEmpty()) return;
         if (pkg.equals(slot.boundPkg)) return;
 
-        // Guard against embedded activities (e.g. billing sheet, OAuth, Custom Tabs) running
-        // inside the host app's own root task: never rip the host's own task out of its window!
+        // Distinguish embedded in-app sheets (OAuth, billing, chooser, custom tab) from a real
+        // second app woken inside the caller's root task without FLAG_ACTIVITY_NEW_TASK.
+        boolean inCallerRootTask = false;
         if (rootTask != null) {
             String basePkg = getComponentPackage(getFieldObj(rootTask, "baseActivity"));
             String origPkg = getComponentPackage(getFieldObj(rootTask, "origActivity"));
             if (slot.boundPkg.equals(basePkg) || slot.boundPkg.equals(origPkg)) {
-                return;
+                if (!shouldPopOutSameTaskApp(pkg, comp)) {
+                    return;
+                }
+                inCallerRootTask = true;
             }
             int numAct = getIntField(rootTask, "numActivities", 1);
             if (numAct <= 0) return;
         }
 
-        if (!notifiedTasks.add(taskId)) return;
+        int emitTaskId = taskId;
+        if (inCallerRootTask) {
+            long nowMs = System.currentTimeMillis();
+            String rk = slot.slot + "->" + pkg;
+            Long prev = sameTaskRerouteMs.get(rk);
+            if (prev != null && (nowMs - prev.longValue()) < 2000L) {
+                return;
+            }
+            sameTaskRerouteMs.put(rk, Long.valueOf(nowMs));
+            emitTaskId = -1; // Launch target app cleanly in its own new Fusion window
+        } else {
+            if (!notifiedTasks.add(taskId)) return;
+        }
 
         String label = resolveAppLabel(pkg);
         String ev = "{\"event\":\"CROSS_APP_LAUNCH\""
-                + ",\"taskId\":" + taskId
+                + ",\"taskId\":" + emitTaskId
                 + ",\"fromSlot\":" + slot.slot
                 + ",\"fromPkg\":" + jsonStr(slot.boundPkg)
                 + ",\"packageName\":" + jsonStr(pkg)
@@ -342,6 +571,33 @@ public class SvboxWmAgent {
                 + "}";
         log("Emit " + ev);
         broadcastEvent(ev);
+    }
+
+    private boolean shouldPopOutSameTaskApp(String pkg, String comp) {
+        if (pkg == null || pkg.isEmpty() || EXEMPT_CROSS_APP_PKGS.contains(pkg)) {
+            return false;
+        }
+        String c = comp != null ? comp.toLowerCase() : "";
+        if (c.contains("oauth") || c.contains("auth") || c.contains("login") ||
+            c.contains("pay") || c.contains("billing") || c.contains("checkout") ||
+            c.contains("chooser") || c.contains("resolver") || c.contains("permission") ||
+            c.contains("customtab") || c.contains("share") || c.contains("picker") ||
+            c.contains("dialog")) {
+            return false;
+        }
+        Boolean cached = launchablePkgCache.get(pkg);
+        if (cached != null) return cached.booleanValue();
+        boolean launchable = false;
+        try {
+            if (systemContext != null) {
+                Object pm = systemContext.getClass().getMethod("getPackageManager").invoke(systemContext);
+                Object intent = pm.getClass().getMethod("getLaunchIntentForPackage", String.class)
+                        .invoke(pm, pkg);
+                launchable = (intent != null);
+            }
+        } catch (Throwable ignored) {}
+        launchablePkgCache.put(pkg, Boolean.valueOf(launchable));
+        return launchable;
     }
 
     private String getComponentPackage(Object compObj) {
@@ -508,8 +764,16 @@ public class SvboxWmAgent {
             String[] parts = line.split("\\s+");
             String cmd = parts[0];
             if ("PING".equals(cmd)) {
+                if (displayMgr == null || atm == null || inputMgr == null) {
+                    refreshServicesOnce();
+                }
+                if (displayMgr == null || atm == null || !isSystemFullyBooted()) {
+                    return "{\"ok\":false,\"error\":\"services_not_ready\"}";
+                }
                 return "{\"ok\":true,\"pong\":true}";
-            } else if ("LIST_APPS".equals(cmd)) {
+            }
+            ensureCoreServices();
+            if ("LIST_APPS".equals(cmd)) {
                 boolean forceIcons = parts.length > 1 && "1".equals(parts[1]);
                 return cmdListApps(forceIcons);
             } else if ("CREATE_DISPLAY".equals(cmd) && parts.length >= 5) {
@@ -526,6 +790,15 @@ public class SvboxWmAgent {
                 int h = Integer.parseInt(parts[3]);
                 int dpi = Integer.parseInt(parts[4]);
                 return cmdResizeDisplay(slot, w, h, dpi);
+            } else if ("SET_INSETS".equals(cmd) && parts.length >= 4) {
+                int slot = Integer.parseInt(parts[1]);
+                int topPx = Integer.parseInt(parts[2]);
+                int bottomPx = Integer.parseInt(parts[3]);
+                return cmdSetInsets(slot, topPx, bottomPx);
+            } else if ("WAIT_FRAME".equals(cmd) && parts.length >= 2) {
+                int slot = Integer.parseInt(parts[1]);
+                int maxMs = parts.length >= 3 ? Integer.parseInt(parts[2]) : 1800;
+                return cmdWaitFrame(slot, maxMs);
             } else if ("DESTROY_DISPLAY".equals(cmd) && parts.length >= 2) {
                 int slot = Integer.parseInt(parts[1]);
                 return cmdDestroyDisplay(slot);
@@ -591,6 +864,9 @@ public class SvboxWmAgent {
                 return "{\"ok\":true,\"connected\":" + (imeFd >= 0 ? "true" : "false")
                         + ",\"focused\":" + (imeFocused ? "true" : "false")
                         + ",\"slot\":" + imeFocusSlot + "}";
+            } else if ("SET_SAF_BRIDGE".equals(cmd) && parts.length >= 2) {
+                boolean enabled = "1".equals(parts[1]) || "true".equalsIgnoreCase(parts[1]);
+                return cmdSetSafBridge(enabled);
             } else if ("SET_DISPLAY_ROTATION".equals(cmd) && parts.length >= 2) {
                 int rot = Integer.parseInt(parts[1]);
                 return cmdSetDisplayRotation(rot);
@@ -608,13 +884,23 @@ public class SvboxWmAgent {
             }
             return "{\"ok\":false,\"error\":\"unknown command\"}";
         } catch (Throwable t) {
-            log("Command failed [" + line + "]: " + t);
-            return "{\"ok\":false,\"error\":" + jsonStr(String.valueOf(t)) + "}";
+            Throwable cause = t;
+            if (t instanceof java.lang.reflect.InvocationTargetException && t.getCause() != null) {
+                cause = t.getCause();
+            }
+            log("Command failed [" + line + "]: " + cause);
+            return "{\"ok\":false,\"error\":" + jsonStr(String.valueOf(cause)) + "}";
         }
     }
 
     private String cmdCreateDisplay(int slot, int w, int h, int dpi, int fps, String pkg) throws Exception {
         if (slot < 1 || slot > 8) return "{\"ok\":false,\"error\":\"invalid slot\"}";
+        if (displayMgr == null) {
+            refreshServicesOnce();
+            if (displayMgr == null) {
+                return "{\"ok\":false,\"error\":\"DisplayManager not ready\"}";
+            }
+        }
         if (w < 240) w = 240;
         if (h < 240) h = 240;
         if (dpi < 120) dpi = 240;
@@ -633,10 +919,13 @@ public class SvboxWmAgent {
             return "{\"ok\":false,\"error\":\"AImageReader getWindow failed\"}";
         }
 
+        // Note: intentionally omit VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT (128).
+        // HarmonyOS owns the host window orientation (2400x1576 landscape / 1576x2400 portrait)
+        // via RESIZE_DISPLAY; letting Android rotate a VirtualDisplay sideways (ROTATION_270)
+        // for portrait-locked Activities causes 90-degree rotated display and mismatched touch.
         int flags = getStaticInt("android.hardware.display.DisplayManager", "VIRTUAL_DISPLAY_FLAG_PUBLIC", 1)
                 | getStaticInt("android.hardware.display.DisplayManager", "VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY", 8)
                 | getStaticInt("android.hardware.display.DisplayManager", "VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH", 64)
-                | getStaticInt("android.hardware.display.DisplayManager", "VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT", 128)
                 | getStaticInt("android.hardware.display.DisplayManager", "VIRTUAL_DISPLAY_FLAG_DESTROY_CONTENT_ON_REMOVAL", 256)
                 | getStaticInt("android.hardware.display.DisplayManager", "VIRTUAL_DISPLAY_FLAG_TRUSTED", 1024);
 
@@ -704,7 +993,9 @@ public class SvboxWmAgent {
             log("addUniqueIdAssociation(" + inputPort + " -> " + actualUniqueId + ") warning: " + t);
         }
 
-        // Disable system decorations (nav/status bar) on single-app display so HarmonyOS title bar owns chrome
+        // Disable system decorations (nav/status bar) on single-app display so HarmonyOS title bar owns chrome,
+        // and lock VirtualDisplay orientation strictly upright (ROTATION_0) so portrait/landscape Activities
+        // render upright with 1:1 touch coordinates matching the host window.
         try {
             Object wm = asInterface("android.view.IWindowManager$Stub",
                     Class.forName("android.os.ServiceManager").getMethod("getService", String.class)
@@ -718,6 +1009,7 @@ public class SvboxWmAgent {
                     wm.getClass().getMethod("setDisplayImePolicy", int.class, int.class)
                             .invoke(wm, androidDisplayId, 0 /* DISPLAY_IME_POLICY_LOCAL */);
                 } catch (Throwable ignored) {}
+                lockVirtualDisplayUpright(wm, androidDisplayId);
             }
         } catch (Throwable ignored) {}
 
@@ -748,6 +1040,620 @@ public class SvboxWmAgent {
                 + ",\"width\":" + w + ",\"height\":" + h + ",\"dpi\":" + dpi + "}";
     }
 
+    private void lockVirtualDisplayUpright(Object wm, int androidDisplayId) {
+        if (wm == null || androidDisplayId <= 0) return;
+        try {
+            // FIXED_TO_USER_ROTATION_ENABLED = 2: prevent Android from rotating a VirtualDisplay
+            // sideways (ROTATION_90/270) when a portrait-locked app runs in a landscape window.
+            wm.getClass().getMethod("setFixedToUserRotation", int.class, int.class)
+                    .invoke(wm, androidDisplayId, 2);
+        } catch (Throwable ignored) {}
+        try {
+            wm.getClass().getMethod("freezeDisplayRotation", int.class, int.class)
+                    .invoke(wm, androidDisplayId, 0 /* Surface.ROTATION_0 */);
+        } catch (Throwable ignored) {}
+        try {
+            wm.getClass().getMethod("setIgnoreOrientationRequest", int.class, boolean.class)
+                    .invoke(wm, androidDisplayId, true);
+        } catch (Throwable ignored) {}
+    }
+
+    private final java.util.concurrent.atomic.AtomicBoolean dexoptPassRunning =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean dexoptPassPending =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+
+    private void triggerDexoptPassAsync(final long delayMs) {
+        if (!dexoptPassRunning.compareAndSet(false, true)) {
+            dexoptPassPending.set(true);
+            return;
+        }
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (delayMs > 0) Thread.sleep(delayMs);
+                    do {
+                        dexoptPassPending.set(false);
+                        runDexoptThirdPartyAppsPass();
+                    } while (dexoptPassPending.get());
+                } catch (Throwable ignored) {
+                } finally {
+                    dexoptPassRunning.set(false);
+                    if (dexoptPassPending.getAndSet(false)) {
+                        triggerDexoptPassAsync(2000);
+                    }
+                }
+            }
+        }, "svbox-dexopt-pass");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void dexoptUncompiledThirdPartyAppsOnce() {
+        try {
+            // Wait until boot settles and User 0 is fully unlocked so dexopt never competes with boot.
+            for (int i = 0; i < 60; i++) {
+                if (isSystemFullyBooted() && systemContext != null) break;
+                Thread.sleep(500);
+            }
+            if (!isSystemFullyBooted() || systemContext == null) return;
+            triggerDexoptPassAsync(6000);
+        } catch (Throwable t) {
+            log("dexoptUncompiledThirdPartyAppsOnce warning: " + t);
+        }
+    }
+
+    private void runDexoptThirdPartyAppsPass() {
+        try {
+            if (!isSystemFullyBooted() || systemContext == null) return;
+            // Ensure artd binder reference is held before triggering compile jobs
+            refreshServicesOnce();
+            Object pm = systemContext.getClass().getMethod("getPackageManager").invoke(systemContext);
+            if (pm == null) return;
+            @SuppressWarnings("unchecked")
+            List<Object> apps = (List<Object>) pm.getClass()
+                    .getMethod("getInstalledApplications", int.class).invoke(pm, 0);
+            if (apps == null) return;
+
+            for (Object ai : apps) {
+                int flags = ((Integer) ai.getClass().getField("flags").get(ai)).intValue();
+                if ((flags & 1 /* FLAG_SYSTEM */) != 0) continue;
+                String pkg = (String) ai.getClass().getField("packageName").get(ai);
+                String srcDir = (String) ai.getClass().getField("sourceDir").get(ai);
+                if (pkg == null || srcDir == null) continue;
+                File apkFile = new File(srcDir);
+                File pkgDir = apkFile.getParentFile();
+                if (pkgDir == null) continue;
+                File oat64 = new File(new File(pkgDir, "oat"), "arm64");
+                File oat32 = new File(new File(pkgDir, "oat"), "arm");
+                boolean hasCompiled = false;
+                boolean hasAppImage = false;
+                for (File d : new File[] { oat64, oat32 }) {
+                    File[] fs = d.listFiles();
+                    if (fs != null) {
+                        for (File f : fs) {
+                            String name = f.getName();
+                            if ((name.endsWith(".odex") || name.endsWith(".vdex")) && f.length() > 4096) {
+                                hasCompiled = true;
+                            }
+                            if (name.endsWith(".art") && f.length() > 4096) {
+                                hasAppImage = true;
+                            }
+                        }
+                    }
+                }
+                File curProf = new File("/data/misc/profiles/cur/0/" + pkg + "/primary.prof");
+                boolean hasNewProfile = !hasAppImage && curProf.isFile() && curProf.length() > 0;
+                if (hasCompiled && !hasNewProfile) continue;
+
+                log("Background dexopt (speed-profile) for 3rd-party app: " + pkg
+                        + " (compiled=" + hasCompiled + " profileBytes=" + (curProf.isFile() ? curProf.length() : 0) + ")");
+                Process p = null;
+                try {
+                    p = new ProcessBuilder("/system/bin/cmd", "package", "compile", "-m", "speed-profile", pkg)
+                            .redirectErrorStream(true).start();
+                    java.io.InputStream is = p.getInputStream();
+                    byte[] drain = new byte[1024];
+                    while (is.read(drain) >= 0) {}
+                    int rc = p.waitFor();
+                    log("Background dexopt finished for " + pkg + " rc=" + rc);
+                } catch (Throwable t) {
+                    log("Background dexopt error for " + pkg + ": " + t);
+                } finally {
+                    if (p != null) {
+                        try { p.getInputStream().close(); } catch (Throwable ignored) {}
+                        try { p.getOutputStream().close(); } catch (Throwable ignored) {}
+                        try { p.getErrorStream().close(); } catch (Throwable ignored) {}
+                        p.destroy();
+                    }
+                }
+            }
+        } catch (Throwable t) {
+            log("runDexoptThirdPartyAppsPass warning: " + t);
+        }
+    }
+
+    private void runOnMainSync(final Runnable r) {
+        final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
+        try {
+            Class<?> looperCls = Class.forName("android.os.Looper");
+            Object mainLooper = looperCls.getMethod("getMainLooper").invoke(null);
+            Class<?> handlerCls = Class.forName("android.os.Handler");
+            Object handler = handlerCls.getConstructor(looperCls).newInstance(mainLooper);
+            handlerCls.getMethod("post", Runnable.class).invoke(handler, new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        r.run();
+                    } finally {
+                        latch.countDown();
+                    }
+                }
+            });
+            latch.await(3000, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable t) {
+            log("runOnMainSync error: " + t);
+        }
+    }
+
+    private void removeInsetsWindows(final DisplaySlot ds) {
+        if (ds == null) return;
+        runOnMainSync(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (ds.barWm != null) {
+                        Class<?> viewCls = Class.forName("android.view.View");
+                        Method rm = ds.barWm.getClass().getMethod("removeViewImmediate", viewCls);
+                        if (ds.statusBarView != null) {
+                            try { rm.invoke(ds.barWm, ds.statusBarView); } catch (Throwable ignored) {}
+                            ds.statusBarView = null;
+                        }
+                        if (ds.navBarView != null) {
+                            try { rm.invoke(ds.barWm, ds.navBarView); } catch (Throwable ignored) {}
+                            ds.navBarView = null;
+                        }
+                    }
+                } catch (Throwable t) {
+                    log("removeInsetsWindows warning: " + t);
+                }
+            }
+        });
+    }
+
+    private Object makeInsetsLayoutParams(int heightPx, int winType, int gravity, String title,
+                                          Object ownerToken, int insetsType) throws Exception {
+        Class<?> lpCls = Class.forName("android.view.WindowManager$LayoutParams");
+        // flags: FLAG_NOT_FOCUSABLE(8) | FLAG_NOT_TOUCHABLE(16) | FLAG_LAYOUT_IN_SCREEN(256)
+        //        | FLAG_LAYOUT_NO_LIMITS(512) | FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS(0x80000000)
+        int flags = 8 | 16 | 256 | 0x80000000;
+        // format: PixelFormat.TRANSLUCENT = -3
+        Object lp = lpCls.getConstructor(int.class, int.class, int.class, int.class, int.class)
+                .newInstance(-1 /* MATCH_PARENT */, heightPx, winType, flags, -3);
+        lpCls.getField("gravity").setInt(lp, gravity);
+        lpCls.getMethod("setTitle", CharSequence.class).invoke(lp, title);
+        try {
+            // privateFlags: PRIVATE_FLAG_TRUSTED_OVERLAY(0x20000000) | PRIVATE_FLAG_NO_MOVE_ANIMATION(0x40)
+            Field pf = lpCls.getField("privateFlags");
+            pf.setInt(lp, pf.getInt(lp) | 0x20000000 | 0x40);
+        } catch (Throwable ignored) {}
+        try {
+            lpCls.getMethod("setFitInsetsTypes", int.class).invoke(lp, 0);
+        } catch (Throwable ignored) {}
+
+        Class<?> ifpCls = Class.forName("android.view.InsetsFrameProvider");
+        Object fp = ifpCls.getConstructor(Object.class, int.class, int.class)
+                .newInstance(ownerToken, 0, insetsType);
+        // SOURCE_FRAME = 2
+        ifpCls.getMethod("setSource", int.class).invoke(fp, 2);
+        Object arr = java.lang.reflect.Array.newInstance(ifpCls, 1);
+        java.lang.reflect.Array.set(arr, 0, fp);
+        lpCls.getField("providedInsets").set(lp, arr);
+        return lp;
+    }
+
+    private String cmdSetInsets(int slot, final int topPx, final int bottomPx) {
+        final DisplaySlot ds;
+        synchronized (slotLock) {
+            ds = slotsByIdx.get(slot);
+        }
+        if (ds == null) {
+            return "{\"ok\":false,\"error\":\"slot not active\"}";
+        }
+        final String[] resultOut = new String[] { "{\"ok\":false,\"error\":\"timeout\"}" };
+        runOnMainSync(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    if (systemContext == null) {
+                        resultOut[0] = "{\"ok\":false,\"error\":\"no systemContext\"}";
+                        return;
+                    }
+                    Object dm = systemContext.getClass().getMethod("getSystemService", String.class)
+                            .invoke(systemContext, "display");
+                    if (dm == null) {
+                        resultOut[0] = "{\"ok\":false,\"error\":\"display service unavailable\"}";
+                        return;
+                    }
+                    Object display = dm.getClass().getMethod("getDisplay", int.class)
+                            .invoke(dm, ds.androidDisplayId);
+                    if (display == null) {
+                        resultOut[0] = "{\"ok\":false,\"error\":\"display not found\"}";
+                        return;
+                    }
+                    Class<?> dispCls = Class.forName("android.view.Display");
+                    Object dispCtx = systemContext.getClass().getMethod("createDisplayContext", dispCls)
+                            .invoke(systemContext, display);
+                    if (dispCtx == null) {
+                        resultOut[0] = "{\"ok\":false,\"error\":\"createDisplayContext returned null\"}";
+                        return;
+                    }
+                    Object wm = dispCtx.getClass().getMethod("getSystemService", String.class)
+                            .invoke(dispCtx, "window");
+                    if (wm == null) {
+                        resultOut[0] = "{\"ok\":false,\"error\":\"window service unavailable\"}";
+                        return;
+                    }
+                    ds.barWm = wm;
+                    if (ds.barOwnerToken == null) {
+                        ds.barOwnerToken = Class.forName("android.os.Binder").getConstructor().newInstance();
+                    }
+
+                    Class<?> ctxCls = Class.forName("android.content.Context");
+                    Class<?> viewCls = Class.forName("android.view.View");
+                    Class<?> vglpCls = Class.forName("android.view.ViewGroup$LayoutParams");
+                    Class<?> typeCls = Class.forName("android.view.WindowInsets$Type");
+                    int statusType = ((Integer) typeCls.getMethod("statusBars").invoke(null)).intValue();
+                    int navType = ((Integer) typeCls.getMethod("navigationBars").invoke(null)).intValue();
+                    Method addView = wm.getClass().getMethod("addView", viewCls, vglpCls);
+                    Method updateView = wm.getClass().getMethod("updateViewLayout", viewCls, vglpCls);
+                    Method removeView = wm.getClass().getMethod("removeViewImmediate", viewCls);
+
+                    String usedType = "none";
+                    if (topPx > 0) {
+                        int[] candidateTypes = new int[] { 2000 /* TYPE_STATUS_BAR */, 2038 /* TYPE_APPLICATION_OVERLAY */ };
+                        if (ds.statusBarView == null) {
+                            Object v = viewCls.getConstructor(ctxCls).newInstance(dispCtx);
+                            Throwable lastErr = null;
+                            for (int wt : candidateTypes) {
+                                try {
+                                    Object lp = makeInsetsLayoutParams(
+                                            topPx, wt, 48 | 3 /* TOP|LEFT */,
+                                            "SvboxStatusInsets-" + ds.slot, ds.barOwnerToken, statusType);
+                                    addView.invoke(wm, v, lp);
+                                    ds.statusBarView = v;
+                                    usedType = "type=" + wt;
+                                    lastErr = null;
+                                    break;
+                                } catch (Throwable e) {
+                                    lastErr = e;
+                                    log("SET_INSETS top addView(type=" + wt + ") err: " + e.getCause());
+                                }
+                            }
+                            if (lastErr != null) {
+                                throw lastErr;
+                            }
+                        } else {
+                            Object lp = makeInsetsLayoutParams(
+                                    topPx, 2000, 48 | 3,
+                                    "SvboxStatusInsets-" + ds.slot, ds.barOwnerToken, statusType);
+                            try {
+                                updateView.invoke(wm, ds.statusBarView, lp);
+                                usedType = "updated";
+                            } catch (Throwable e) {
+                                Object lp2 = makeInsetsLayoutParams(
+                                        topPx, 2038, 48 | 3,
+                                        "SvboxStatusInsets-" + ds.slot, ds.barOwnerToken, statusType);
+                                updateView.invoke(wm, ds.statusBarView, lp2);
+                                usedType = "updated-2038";
+                            }
+                        }
+                    } else if (ds.statusBarView != null) {
+                        try { removeView.invoke(wm, ds.statusBarView); } catch (Throwable ignored) {}
+                        ds.statusBarView = null;
+                    }
+
+                    if (bottomPx > 0) {
+                        int[] candidateTypes = new int[] { 2019 /* TYPE_NAVIGATION_BAR */, 2038 /* TYPE_APPLICATION_OVERLAY */ };
+                        if (ds.navBarView == null) {
+                            Object v = viewCls.getConstructor(ctxCls).newInstance(dispCtx);
+                            for (int wt : candidateTypes) {
+                                try {
+                                    Object lp = makeInsetsLayoutParams(
+                                            bottomPx, wt, 80 | 3 /* BOTTOM|LEFT */,
+                                            "SvboxNavInsets-" + ds.slot, ds.barOwnerToken, navType);
+                                    addView.invoke(wm, v, lp);
+                                    ds.navBarView = v;
+                                    break;
+                                } catch (Throwable e) {
+                                    log("SET_INSETS bottom addView(type=" + wt + ") err: " + e.getCause());
+                                }
+                            }
+                        } else {
+                            Object lp = makeInsetsLayoutParams(
+                                    bottomPx, 2019, 80 | 3,
+                                    "SvboxNavInsets-" + ds.slot, ds.barOwnerToken, navType);
+                            try {
+                                updateView.invoke(wm, ds.navBarView, lp);
+                            } catch (Throwable e) {
+                                Object lp2 = makeInsetsLayoutParams(
+                                        bottomPx, 2038, 80 | 3,
+                                        "SvboxNavInsets-" + ds.slot, ds.barOwnerToken, navType);
+                                updateView.invoke(wm, ds.navBarView, lp2);
+                            }
+                        }
+                    } else if (ds.navBarView != null) {
+                        try { removeView.invoke(wm, ds.navBarView); } catch (Throwable ignored) {}
+                        ds.navBarView = null;
+                    }
+
+                    ds.insetTopPx = topPx;
+                    ds.insetBottomPx = bottomPx;
+                    log("SET_INSETS OK slot=" + ds.slot + " displayId=" + ds.androidDisplayId
+                            + " topPx=" + topPx + " bottomPx=" + bottomPx + " (" + usedType + ")");
+                    resultOut[0] = "{\"ok\":true,\"method\":" + jsonStr(usedType)
+                            + ",\"topPx\":" + topPx + ",\"bottomPx\":" + bottomPx + "}";
+                } catch (Throwable t) {
+                    Throwable cause = t.getCause() != null ? t.getCause() : t;
+                    log("SET_INSETS FAILED slot=" + ds.slot + ": " + cause);
+                    resultOut[0] = "{\"ok\":false,\"error\":" + jsonStr(String.valueOf(cause)) + "}";
+                }
+            }
+        });
+        return resultOut[0];
+    }
+
+    private String cmdWaitFrame(int slot, int maxMs) {
+        if (maxMs < 100) maxMs = 100;
+        if (maxMs > 3000) maxMs = 3000;
+        DisplaySlot ds;
+        synchronized (slotLock) {
+            ds = slotsByIdx.get(slot);
+        }
+        long baseFrames = ds != null ? ds.launchBaseFrames : 0;
+        long targetFrames = baseFrames + 3;
+        long start = System.currentTimeMillis();
+        long frames = getSlotFrames(slot);
+        while (frames < targetFrames && (System.currentTimeMillis() - start) < maxMs) {
+            try { Thread.sleep(25); } catch (InterruptedException ignored) { break; }
+            frames = getSlotFrames(slot);
+        }
+        // Give host pipelined DisplayVk 1 VSync (~40ms) to finish presenting the first non-black app frame
+        if (frames >= targetFrames) {
+            try { Thread.sleep(45); } catch (InterruptedException ignored) {}
+        }
+        return "{\"ok\":true,\"frames\":" + frames + ",\"base\":" + baseFrames + "}";
+    }
+
+    private String dumpServiceDirect(String serviceName, Object cachedSvc, String[] args, int maxBytes) {
+        Object readPfd = null;
+        Object writePfd = null;
+        java.io.InputStream is = null;
+        try {
+            Object binder = null;
+            if (cachedSvc != null) {
+                try {
+                    binder = cachedSvc.getClass().getMethod("asBinder").invoke(cachedSvc);
+                } catch (Throwable ignored) {}
+            }
+            if (binder == null) {
+                Class<?> smCls = Class.forName("android.os.ServiceManager");
+                binder = smCls.getMethod("getService", String.class).invoke(null, serviceName);
+            }
+            if (binder == null) return null;
+
+            Class<?> pfdCls = Class.forName("android.os.ParcelFileDescriptor");
+            Object[] pipe = (Object[]) pfdCls.getMethod("createPipe").invoke(null);
+            if (pipe == null || pipe.length < 2) return null;
+            readPfd = pipe[0];
+            writePfd = pipe[1];
+
+            java.io.FileDescriptor writeFd = (java.io.FileDescriptor) pfdCls.getMethod("getFileDescriptor").invoke(writePfd);
+            java.io.FileDescriptor readFd = (java.io.FileDescriptor) pfdCls.getMethod("getFileDescriptor").invoke(readPfd);
+
+            // Non-blocking Binder dumpAsync: zero fork(), zero /system/bin/sh, zero dumpsys subprocess!
+            binder.getClass().getMethod("dumpAsync", java.io.FileDescriptor.class, String[].class)
+                    .invoke(binder, writeFd, args);
+
+            // Close our write end immediately so readFd receives EOF once the service finishes dumping.
+            pfdCls.getMethod("close").invoke(writePfd);
+            writePfd = null;
+
+            is = new java.io.FileInputStream(readFd);
+            byte[] buf = new byte[4096];
+            java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream(16384);
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                int take = Math.min(n, maxBytes - baos.size());
+                if (take > 0) baos.write(buf, 0, take);
+                if (baos.size() >= maxBytes) break;
+            }
+            return baos.toString("UTF-8");
+        } catch (Throwable t) {
+            return null;
+        } finally {
+            if (is != null) {
+                try { is.close(); } catch (Throwable ignored) {}
+            }
+            if (writePfd != null) {
+                try { writePfd.getClass().getMethod("close").invoke(writePfd); } catch (Throwable ignored) {}
+            }
+            if (readPfd != null) {
+                try { readPfd.getClass().getMethod("close").invoke(readPfd); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private String dumpWindowDisplaysDirect() {
+        return dumpServiceDirect("window", windowMgr, new String[] { "displays" }, 131072);
+    }
+
+    private String dumpActivityActivitiesDirect() {
+        return dumpServiceDirect("activity", am, new String[] { "activities" }, 262144);
+    }
+
+    private static int parseOrientationToken(String raw) {
+        if (raw == null) return Integer.MIN_VALUE;
+        String s = raw.trim();
+        if (s.isEmpty()) return Integer.MIN_VALUE;
+        // Strip trailing comments/spaces
+        int sp = s.indexOf(' ');
+        if (sp > 0) s = s.substring(0, sp).trim();
+        if (s.startsWith("SCREEN_ORIENTATION_")) s = s.substring("SCREEN_ORIENTATION_".length());
+        try {
+            return Integer.parseInt(s);
+        } catch (NumberFormatException ignored) {}
+        if ("UNSPECIFIED".equals(s)) return -1;
+        if ("LANDSCAPE".equals(s)) return 0;
+        if ("PORTRAIT".equals(s)) return 1;
+        if ("USER".equals(s)) return 2;
+        if ("BEHIND".equals(s)) return 3;
+        if ("SENSOR".equals(s)) return 4;
+        if ("NOSENSOR".equals(s)) return 5;
+        if ("SENSOR_LANDSCAPE".equals(s)) return 6;
+        if ("SENSOR_PORTRAIT".equals(s)) return 7;
+        if ("REVERSE_LANDSCAPE".equals(s)) return 8;
+        if ("REVERSE_PORTRAIT".equals(s)) return 9;
+        if ("FULL_SENSOR".equals(s)) return 10;
+        if ("USER_LANDSCAPE".equals(s)) return 11;
+        if ("USER_PORTRAIT".equals(s)) return 12;
+        if ("FULL_USER".equals(s)) return 13;
+        if ("LOCKED".equals(s)) return 14;
+        return Integer.MIN_VALUE;
+    }
+
+    private static int parseTopRequestedOrientation(String actDump, int displayId) {
+        if (actDump == null || actDump.isEmpty()) return Integer.MIN_VALUE;
+        String marker = "Display #" + displayId + " ";
+        int start = actDump.indexOf(marker);
+        if (start < 0) return Integer.MIN_VALUE;
+        int nextDisp = actDump.indexOf("\nDisplay #", start + marker.length());
+        String sec = nextDisp > start ? actDump.substring(start, nextDisp) : actDump.substring(start);
+        // Find top Hist #0 activity's requestedOrientation= inside this display section
+        int histIdx = sec.indexOf("* Hist  #0:");
+        if (histIdx < 0) histIdx = sec.indexOf("* Hist #0:");
+        int searchFrom = histIdx >= 0 ? histIdx : 0;
+        int oriIdx = sec.indexOf("requestedOrientation=", searchFrom);
+        if (oriIdx < 0) return Integer.MIN_VALUE;
+        int valStart = oriIdx + "requestedOrientation=".length();
+        int nl = sec.indexOf('\n', valStart);
+        String tok = nl > valStart ? sec.substring(valStart, nl) : sec.substring(valStart);
+        return parseOrientationToken(tok);
+    }
+
+    private void systemBarWatchLoop() {
+        log("systemBarWatchLoop started");
+        while (true) {
+            try {
+                Thread.sleep(450);
+                List<DisplaySlot> active;
+                synchronized (slotLock) {
+                    if (slotsByIdx.isEmpty()) continue;
+                    active = new ArrayList<DisplaySlot>(slotsByIdx.values());
+                }
+                String dump = dumpWindowDisplaysDirect();
+                if (dump == null || dump.isEmpty()) {
+                    dump = runShellQuick("dumpsys window displays");
+                }
+                String actDump = dumpActivityActivitiesDirect();
+                if (dump == null || dump.isEmpty()) continue;
+
+                for (DisplaySlot ds : active) {
+                    String marker = "Display: mDisplayId=" + ds.androidDisplayId;
+                    int start = dump.indexOf(marker);
+                    if (start < 0) continue;
+                    int nextDisp = dump.indexOf("Display: mDisplayId=", start + marker.length());
+                    String sec = nextDisp > start ? dump.substring(start, nextDisp) : dump.substring(start);
+
+                    boolean lightStatus = false;
+                    boolean lightNav = false;
+                    int appIdx = sec.indexOf("mLastAppearance=");
+                    if (appIdx >= 0) {
+                        int nl = sec.indexOf('\n', appIdx);
+                        String appLine = nl > appIdx ? sec.substring(appIdx, nl) : sec.substring(appIdx);
+                        if (appLine.contains("LIGHT_STATUS_BARS")) lightStatus = true;
+                        if (appLine.contains("LIGHT_NAVIGATION_BARS")) lightNav = true;
+                    }
+
+                    boolean statusVis = true;
+                    boolean navVis = true;
+                    int sbIdx = sec.indexOf("type=statusBars");
+                    if (sbIdx >= 0) {
+                        int nl = sec.indexOf('\n', sbIdx);
+                        String sbLine = nl > sbIdx ? sec.substring(sbIdx, nl) : sec.substring(sbIdx);
+                        if (sbLine.contains("visible=false")) statusVis = false;
+                    }
+                    int nbIdx = sec.indexOf("type=navigationBars");
+                    if (nbIdx >= 0) {
+                        int nl = sec.indexOf('\n', nbIdx);
+                        String nbLine = nl > nbIdx ? sec.substring(nbIdx, nl) : sec.substring(nbIdx);
+                        if (nbLine.contains("visible=false")) navVis = false;
+                    }
+
+                    int sig = (lightStatus ? 1 : 0) | (statusVis ? 2 : 0) | (lightNav ? 4 : 0) | (navVis ? 8 : 0);
+                    if (sig != ds.lastBarSig) {
+                        ds.lastBarSig = sig;
+                        String ev = "{\"event\":\"SYSTEM_BAR_CHANGED\""
+                                + ",\"slot\":" + ds.slot
+                                + ",\"lightStatusBar\":" + (lightStatus ? "true" : "false")
+                                + ",\"statusBarVisible\":" + (statusVis ? "true" : "false")
+                                + ",\"lightNavBar\":" + (lightNav ? "true" : "false")
+                                + ",\"navBarVisible\":" + (navVis ? "true" : "false")
+                                + "}";
+                        log("Emit " + ev);
+                        broadcastEvent(ev);
+                    }
+
+                    int reqOri = parseTopRequestedOrientation(actDump, ds.androidDisplayId);
+                    if (reqOri != Integer.MIN_VALUE && reqOri != 3 /* BEHIND */ && reqOri != ds.lastRequestedOri) {
+                        ds.lastRequestedOri = reqOri;
+                        String oev = "{\"event\":\"APP_ORIENTATION_CHANGED\""
+                                + ",\"slot\":" + ds.slot
+                                + ",\"orientation\":" + reqOri
+                                + "}";
+                        log("Emit " + oev);
+                        broadcastEvent(oev);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private String runShellQuick(String sh) {
+        Process p = null;
+        BufferedReader br = null;
+        try {
+            p = new ProcessBuilder("/system/bin/sh", "-c", sh).redirectErrorStream(true).start();
+            try { p.getOutputStream().close(); } catch (Throwable ignored) {}
+            br = new BufferedReader(new InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = br.readLine()) != null) {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(line);
+                if (sb.length() > 65536) break;
+            }
+            if (!p.waitFor(2000, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                p.destroyForcibly();
+            }
+            return sb.toString();
+        } catch (Throwable t) {
+            return "";
+        } finally {
+            if (br != null) {
+                try { br.close(); } catch (Throwable ignored) {}
+            }
+            if (p != null) {
+                try { p.getInputStream().close(); } catch (Throwable ignored) {}
+                try { p.getErrorStream().close(); } catch (Throwable ignored) {}
+                try { p.getOutputStream().close(); } catch (Throwable ignored) {}
+                try { p.destroyForcibly(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
     private String cmdResizeDisplay(int slot, int w, int h, int dpi) throws Exception {
         if (w < 240) w = 240;
         if (h < 240) h = 240;
@@ -764,6 +1670,12 @@ public class SvboxWmAgent {
                         + ",\"width\":" + w + ",\"height\":" + h + ",\"dpi\":" + dpi + ",\"unchanged\":true}";
             }
 
+            if (displayMgr == null) {
+                refreshServicesOnce();
+                if (displayMgr == null) {
+                    return "{\"ok\":false,\"error\":\"DisplayManager not ready\"}";
+                }
+            }
             long newReader = nativeCreateReader(slot, w, h, presentSockPath);
             if (newReader == 0) {
                 return "{\"ok\":false,\"error\":\"new AImageReader failed\"}";
@@ -779,6 +1691,12 @@ public class SvboxWmAgent {
                     .invoke(displayMgr, ds.callback, w, h, dpi);
             displayMgr.getClass().getMethod("setVirtualDisplaySurface", cbIface, Surface.class)
                     .invoke(displayMgr, ds.callback, newSurface);
+            try {
+                Object wm = windowMgr != null ? windowMgr : asInterface("android.view.IWindowManager$Stub",
+                        Class.forName("android.os.ServiceManager").getMethod("getService", String.class)
+                                .invoke(null, "window"));
+                lockVirtualDisplayUpright(wm, ds.androidDisplayId);
+            } catch (Throwable ignored) {}
 
             long oldReader = ds.readerHandle;
             Surface oldSurface = ds.surface;
@@ -809,6 +1727,7 @@ public class SvboxWmAgent {
         if (ds == null) {
             return "{\"ok\":true,\"slot\":" + slot + ",\"existed\":false}";
         }
+        removeInsetsWindows(ds);
         try {
             if (inputMgr != null && ds.inputPort != null) {
                 inputMgr.getClass().getMethod("removeUniqueIdAssociation", String.class)
@@ -834,6 +1753,10 @@ public class SvboxWmAgent {
     }
 
     private boolean moveTaskCleanly(final int taskId, final int targetSlot, final int targetDisplayId, String reason) throws Exception {
+        if (atm == null) {
+            refreshServicesOnce();
+            if (atm == null) return false;
+        }
         Object info = findRootTaskInfo(taskId);
         if (info == null || getIntField(info, "numActivities", 0) <= 0) {
             log("moveTaskCleanly(" + reason + "): task=" + taskId + " vanished before move");
@@ -932,6 +1855,10 @@ public class SvboxWmAgent {
     }
 
     private int startActivityOnDisplay(String pkg, String comp, int displayId) throws Exception {
+        if (atm == null) {
+            refreshServicesOnce();
+            if (atm == null) return -1;
+        }
         Class<?> intentCls = Class.forName("android.content.Intent");
         Object intent = intentCls.getConstructor(String.class).newInstance("android.intent.action.MAIN");
         intentCls.getMethod("addCategory", String.class).invoke(intent, "android.intent.category.LAUNCHER");
@@ -971,6 +1898,7 @@ public class SvboxWmAgent {
                 DisplaySlot ds = slotsByIdx.get(slot);
                 if (ds == null) return "{\"ok\":false,\"error\":\"slot not active\"}";
                 ds.boundPkg = pkg;
+                ds.launchBaseFrames = getSlotFrames(slot);
                 displayId = ds.androidDisplayId;
             }
         }
@@ -1074,6 +2002,10 @@ public class SvboxWmAgent {
     }
 
     private String cmdPopOutEmulator(int targetSlot) throws Exception {
+        if (atm == null) {
+            refreshServicesOnce();
+            if (atm == null) return "{\"ok\":false,\"error\":\"ActivityTaskManager not ready\"}";
+        }
         int targetDisplayId;
         DisplaySlot ds;
         synchronized (slotLock) {
@@ -1109,6 +2041,10 @@ public class SvboxWmAgent {
     }
 
     private String cmdPullBackToEmulator(int fromSlot) throws Exception {
+        if (atm == null) {
+            refreshServicesOnce();
+            if (atm == null) return "{\"ok\":false,\"error\":\"ActivityTaskManager not ready\"}";
+        }
         DisplaySlot ds;
         synchronized (slotLock) {
             ds = slotsByIdx.get(fromSlot);
@@ -1135,6 +2071,10 @@ public class SvboxWmAgent {
     }
 
     private String cmdFocusDisplay(int slot) throws Exception {
+        if (atm == null) {
+            refreshServicesOnce();
+            if (atm == null) return "{\"ok\":false,\"error\":\"ActivityTaskManager not ready\"}";
+        }
         int displayId = 0;
         if (slot > 0) {
             synchronized (slotLock) {
@@ -1163,6 +2103,12 @@ public class SvboxWmAgent {
     }
 
     private void injectSingleKey(int displayId, int keyCode, int metaState) throws Exception {
+        if (inputMgr == null) {
+            refreshServicesOnce();
+            if (inputMgr == null) {
+                throw new IllegalStateException("InputManager not ready");
+            }
+        }
         long now = ((Long) Class.forName("android.os.SystemClock")
                 .getMethod("uptimeMillis").invoke(null)).longValue();
         Class<?> keCls = Class.forName("android.view.KeyEvent");
@@ -1285,7 +2231,7 @@ public class SvboxWmAgent {
                 Class<?> kcmCls = Class.forName("android.view.KeyCharacterMap");
                 Object kcm = kcmCls.getMethod("load", int.class).invoke(null, -1 /* VIRTUAL_KEYBOARD */);
                 Object[] events = (Object[]) kcmCls.getMethod("getEvents", char[].class).invoke(kcm, (Object) text.toCharArray());
-                if (events != null && events.length > 0) {
+                if (events != null && events.length > 0 && inputMgr != null) {
                     Class<?> ieCls = Class.forName("android.view.InputEvent");
                     Method setDisp = ieCls.getMethod("setDisplayId", int.class);
                     Method inject = inputMgr.getClass().getMethod("injectInputEvent", ieCls, int.class);
@@ -1317,6 +2263,91 @@ public class SvboxWmAgent {
             if (ds != null) return ds.slot;
         }
         return 0;
+    }
+
+    private void serveBridgeLoop() {
+        int listenFd = nativeListenUnix("@svbox_bridge");
+        if (listenFd < 0) {
+            log("Failed to listen on @svbox_bridge");
+            return;
+        }
+        log("Listening on @svbox_bridge for Share/SAF bridge");
+        while (true) {
+            final int cfd = nativeAcceptUnix(listenFd);
+            if (cfd < 0) continue;
+            Thread t = new Thread(new Runnable() {
+                @Override
+                public void run() {
+                    handleBridgeClient(cfd);
+                }
+            }, "svbox-bridge-cli");
+            t.setDaemon(true);
+            t.start();
+        }
+    }
+
+    private void handleBridgeClient(int fd) {
+        try {
+            String line = nativeReadLine(fd);
+            if (line == null) return;
+            line = line.trim();
+            if (line.isEmpty()) return;
+            int sp = line.indexOf(' ');
+            if (sp <= 0 || sp + 1 >= line.length()) return;
+            String cmd = line.substring(0, sp).trim();
+            String b64 = line.substring(sp + 1).trim();
+            String evName = null;
+            if ("BRIDGE_SHARE".equals(cmd)) {
+                evName = "HOST_SHARE";
+            } else if ("BRIDGE_PICK".equals(cmd)) {
+                evName = "HOST_PICK_FILE";
+            } else if ("BRIDGE_SAVE_DONE".equals(cmd)) {
+                evName = "HOST_SAVE_FILE";
+            }
+            if (evName != null) {
+                broadcastEvent("{\"event\":" + jsonStr(evName) + ",\"b64\":" + jsonStr(b64) + "}");
+            }
+        } catch (Throwable t) {
+            log("handleBridgeClient error: " + t);
+        } finally {
+            nativeCloseFd(fd);
+        }
+    }
+
+    private String cmdSetSafBridge(boolean enabled) {
+        final String script = enabled
+                ? "pm enable --user 0 org.svbox.ime/.SafBridgeActivity >/dev/null 2>&1 || true; "
+                  + "pm disable --user 0 com.android.documentsui/.picker.PickActivity >/dev/null 2>&1 || true; "
+                  + "pm disable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity >/dev/null 2>&1 || true; "
+                  + "pm disable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerGetContentActivity >/dev/null 2>&1 || true"
+                : "pm disable --user 0 org.svbox.ime/.SafBridgeActivity >/dev/null 2>&1 || true; "
+                  + "pm enable --user 0 com.android.documentsui/.picker.PickActivity >/dev/null 2>&1 || true; "
+                  + "pm enable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity >/dev/null 2>&1 || true; "
+                  + "pm enable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerGetContentActivity >/dev/null 2>&1 || true";
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                Process p = null;
+                try {
+                    p = new ProcessBuilder("/system/bin/sh", "-c", script)
+                            .redirectErrorStream(true).start();
+                    p.waitFor(8000, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    log("SET_SAF_BRIDGE=" + enabled + " applied");
+                } catch (Throwable err) {
+                    log("SET_SAF_BRIDGE warn: " + err);
+                } finally {
+                    if (p != null) {
+                        try { p.getInputStream().close(); } catch (Throwable ignored) {}
+                        try { p.getErrorStream().close(); } catch (Throwable ignored) {}
+                        try { p.getOutputStream().close(); } catch (Throwable ignored) {}
+                        try { p.destroyForcibly(); } catch (Throwable ignored) {}
+                    }
+                }
+            }
+        }, "svbox-saf-toggle");
+        t.setDaemon(true);
+        t.start();
+        return "{\"ok\":true,\"enabled\":" + (enabled ? "true" : "false") + "}";
     }
 
     private void serveImeLoop() {
@@ -1357,14 +2388,22 @@ public class SvboxWmAgent {
             if (imeFd >= 0 && booted) {
                 return;
             }
+            Process p = null;
             try {
-                Process p = new ProcessBuilder("/system/bin/sh", "-c",
+                p = new ProcessBuilder("/system/bin/sh", "-c",
                         "ime enable org.svbox.ime/.SvboxHostImeService >/dev/null 2>&1; "
                                 + "ime set org.svbox.ime/.SvboxHostImeService >/dev/null 2>&1")
                         .redirectErrorStream(true).start();
-                p.waitFor();
+                p.waitFor(5000, java.util.concurrent.TimeUnit.MILLISECONDS);
             } catch (Throwable t) {
                 log("ensureHostImeActiveLoop warn: " + t);
+            } finally {
+                if (p != null) {
+                    try { p.getInputStream().close(); } catch (Throwable ignored) {}
+                    try { p.getErrorStream().close(); } catch (Throwable ignored) {}
+                    try { p.getOutputStream().close(); } catch (Throwable ignored) {}
+                    try { p.destroyForcibly(); } catch (Throwable ignored) {}
+                }
             }
         }
     }
@@ -1593,8 +2632,7 @@ public class SvboxWmAgent {
             String cmd = rot < 0
                     ? "wm fixed-to-user-rotation default; wm user-rotation free"
                     : ("wm fixed-to-user-rotation default; wm user-rotation lock " + r);
-            Process p = new ProcessBuilder("/system/bin/sh", "-c", cmd).redirectErrorStream(true).start();
-            p.waitFor();
+            runShellQuick(cmd);
             return "{\"ok\":true,\"rotation\":" + queryDisplay0Rotation() + ",\"via\":\"shell\"}";
         } catch (Throwable t) {
             return "{\"ok\":false,\"error\":" + jsonStr(String.valueOf(t)) + "}";
@@ -1614,10 +2652,17 @@ public class SvboxWmAgent {
     }
 
     private void clipboardWatchLoop() {
+        int retryTick = 0;
         while (true) {
             try {
                 Thread.sleep(450);
-                if (eventFds.isEmpty() || clipboardMgr == null) continue;
+                if (clipboardMgr == null) {
+                    if ((retryTick++ % 10) == 0) {
+                        refreshServicesOnce();
+                    }
+                    continue;
+                }
+                if (eventFds.isEmpty()) continue;
                 String cur = getAndroidClipboardText();
                 if (cur == null || cur.isEmpty()) continue;
                 boolean changed = false;
@@ -1649,7 +2694,7 @@ public class SvboxWmAgent {
             }
         }
         int removed = 0;
-        if (displayId > 0) {
+        if (displayId > 0 && atm != null) {
             @SuppressWarnings("unchecked")
             List<Object> tasks = (List<Object>) atm.getClass()
                     .getMethod("getAllRootTaskInfosOnDisplay", int.class).invoke(atm, displayId);
@@ -1667,6 +2712,10 @@ public class SvboxWmAgent {
     }
 
     private String cmdGetTasks(int slot) throws Exception {
+        if (atm == null) {
+            refreshServicesOnce();
+            if (atm == null) return "{\"ok\":false,\"error\":\"ActivityTaskManager not ready\"}";
+        }
         int displayId = -1;
         if (slot == 0) {
             displayId = 0;
@@ -1873,8 +2922,65 @@ public class SvboxWmAgent {
         if (touchedApk) {
             System.gc();
         }
-        sb.append("]}");
+        sb.append("],\"bootCompleted\":").append(isSystemFullyBooted() ? "true" : "false").append("}");
         return sb.toString();
+    }
+
+    private void packageWatchLoop() {
+        String lastSig = null;
+        while (true) {
+            try {
+                Thread.sleep(1500);
+                if (systemContext == null) continue;
+                Object pm = systemContext.getClass().getMethod("getPackageManager").invoke(systemContext);
+                if (pm == null) continue;
+                Class<?> intentCls = Class.forName("android.content.Intent");
+                Object qi = intentCls.getConstructor(String.class).newInstance("android.intent.action.MAIN");
+                intentCls.getMethod("addCategory", String.class).invoke(qi, "android.intent.category.LAUNCHER");
+                @SuppressWarnings("unchecked")
+                List<Object> infos = (List<Object>) pm.getClass()
+                        .getMethod("queryIntentActivities", intentCls, int.class)
+                        .invoke(pm, qi, 0);
+                if (infos == null) continue;
+                List<String> keys = new ArrayList<String>(infos.size());
+                for (Object ri : infos) {
+                    Object ai = getFieldObj(ri, "activityInfo");
+                    if (ai == null) continue;
+                    Object pkgObj = getFieldObj(ai, "packageName");
+                    Object nameObj = getFieldObj(ai, "name");
+                    String pkg = pkgObj instanceof String ? (String) pkgObj : null;
+                    String name = nameObj instanceof String ? (String) nameObj : null;
+                    if (pkg == null || pkg.isEmpty()) continue;
+                    long mtime = 0L;
+                    try {
+                        Object pInfo = pm.getClass().getMethod("getPackageInfo", String.class, int.class)
+                                .invoke(pm, pkg, 0);
+                        if (pInfo != null) {
+                            Object mtObj = getFieldObj(pInfo, "lastUpdateTime");
+                            if (mtObj instanceof Long) {
+                                mtime = ((Long) mtObj).longValue();
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                    keys.add(pkg + "/" + (name != null ? name : "") + "@" + mtime);
+                }
+                Collections.sort(keys);
+                StringBuilder sigSb = new StringBuilder(keys.size() * 40);
+                for (String k : keys) {
+                    sigSb.append(k).append('\n');
+                }
+                String sig = sigSb.toString();
+                if (lastSig == null) {
+                    lastSig = sig;
+                } else if (!sig.equals(lastSig)) {
+                    lastSig = sig;
+                    log("Launcher package list changed (count=" + keys.size() + "), broadcasting APPS_CHANGED");
+                    broadcastEvent("{\"event\":\"APPS_CHANGED\",\"count\":" + keys.size() + "}");
+                    triggerDexoptPassAsync(2500);
+                }
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private String cmdTrimMemory() {
@@ -1948,6 +3054,138 @@ public class SvboxWmAgent {
             }
         } catch (Throwable ignored) {}
         return "";
+    }
+
+    private void notificationWatchLoop() {
+        Map<String, Long> seen = new HashMap<String, Long>();
+        Object notifMgr = null;
+        Method getActiveAttr = null;
+        Method getActivePlain = null;
+        for (int initTry = 0; initTry < 30; initTry++) {
+            try {
+                Class<?> smCls = Class.forName("android.os.ServiceManager");
+                Object binder = smCls.getMethod("getService", String.class).invoke(null, "notification");
+                if (binder != null) {
+                    Class<?> stubCls = Class.forName("android.app.INotificationManager$Stub");
+                    notifMgr = stubCls.getMethod("asInterface", Class.forName("android.os.IBinder"))
+                            .invoke(null, binder);
+                    if (notifMgr != null) {
+                        for (Method m : notifMgr.getClass().getMethods()) {
+                            if ("getActiveNotificationsWithAttribution".equals(m.getName()) &&
+                                    m.getParameterTypes().length == 2) {
+                                getActiveAttr = m;
+                            } else if ("getActiveNotifications".equals(m.getName()) &&
+                                    m.getParameterTypes().length == 1) {
+                                getActivePlain = m;
+                            }
+                        }
+                        break;
+                    }
+                }
+            } catch (Throwable ignored) {}
+            try { Thread.sleep(1000); } catch (InterruptedException e) { return; }
+        }
+        if (notifMgr == null || (getActiveAttr == null && getActivePlain == null)) {
+            log("notificationWatchLoop: INotificationManager unavailable");
+            return;
+        }
+        log("notificationWatchLoop started");
+        while (true) {
+            try {
+                Object[] active = null;
+                try {
+                    if (getActiveAttr != null) {
+                        active = (Object[]) getActiveAttr.invoke(notifMgr, "android", null);
+                    }
+                } catch (Throwable ignored) {}
+                if (active == null && getActivePlain != null) {
+                    try {
+                        active = (Object[]) getActivePlain.invoke(notifMgr, "android");
+                    } catch (Throwable ignored) {}
+                }
+                Set<String> curKeys = new HashSet<String>();
+                if (active != null) {
+                    for (Object sbn : active) {
+                        if (sbn == null) continue;
+                        try {
+                            String pkg = String.valueOf(sbn.getClass().getMethod("getPackageName").invoke(sbn));
+                            if (pkg == null || pkg.isEmpty() || EXEMPT_CROSS_APP_PKGS.contains(pkg)) continue;
+                            boolean ongoing = false;
+                            try {
+                                ongoing = Boolean.TRUE.equals(sbn.getClass().getMethod("isOngoing").invoke(sbn));
+                            } catch (Throwable ignored) {}
+                            if (ongoing) continue;
+
+                            String key = "";
+                            try {
+                                Object kObj = sbn.getClass().getMethod("getKey").invoke(sbn);
+                                if (kObj != null) key = kObj.toString();
+                            } catch (Throwable ignored) {}
+                            int nid = 0;
+                            try {
+                                nid = ((Integer) sbn.getClass().getMethod("getId").invoke(sbn)).intValue();
+                            } catch (Throwable ignored) {}
+                            if (key.isEmpty()) key = pkg + ":" + nid;
+
+                            long postTime = 0L;
+                            try {
+                                postTime = ((Long) sbn.getClass().getMethod("getPostTime").invoke(sbn)).longValue();
+                            } catch (Throwable ignored) {}
+
+                            curKeys.add(key);
+                            Long prevTime = seen.get(key);
+                            if (prevTime != null && prevTime.longValue() == postTime) {
+                                continue;
+                            }
+
+                            String title = "";
+                            String text = "";
+                            Object notif = sbn.getClass().getMethod("getNotification").invoke(sbn);
+                            if (notif != null) {
+                                Object extras = getFieldObj(notif, "extras");
+                                if (extras != null) {
+                                    Method getCs = extras.getClass().getMethod("getCharSequence", String.class);
+                                    Object tObj = getCs.invoke(extras, "android.title");
+                                    Object bObj = getCs.invoke(extras, "android.text");
+                                    if (bObj == null) bObj = getCs.invoke(extras, "android.bigText");
+                                    if (tObj != null) title = tObj.toString();
+                                    if (bObj != null) text = bObj.toString();
+                                }
+                                if (text.isEmpty()) {
+                                    Object ticker = getFieldObj(notif, "tickerText");
+                                    if (ticker != null) text = ticker.toString();
+                                }
+                            }
+                            if (title.isEmpty() && text.isEmpty()) continue;
+
+                            seen.put(key, Long.valueOf(postTime));
+                            String appName = resolveAppLabel(pkg);
+                            String ev = "{\"event\":\"NOTIFICATION_POSTED\""
+                                    + ",\"key\":" + jsonStr(key)
+                                    + ",\"pkg\":" + jsonStr(pkg)
+                                    + ",\"appName\":" + jsonStr(appName)
+                                    + ",\"title\":" + jsonStr(title)
+                                    + ",\"text\":" + jsonStr(text)
+                                    + ",\"nid\":" + nid
+                                    + ",\"postTime\":" + postTime
+                                    + "}";
+                            broadcastEvent(ev);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                List<String> removed = new ArrayList<String>();
+                for (String oldKey : seen.keySet()) {
+                    if (!curKeys.contains(oldKey)) {
+                        removed.add(oldKey);
+                    }
+                }
+                for (String rk : removed) {
+                    seen.remove(rk);
+                    broadcastEvent("{\"event\":\"NOTIFICATION_REMOVED\",\"key\":" + jsonStr(rk) + "}");
+                }
+            } catch (Throwable ignored) {}
+            try { Thread.sleep(2000); } catch (InterruptedException e) { return; }
+        }
     }
 
     private String resolveAppLabel(String pkg) {

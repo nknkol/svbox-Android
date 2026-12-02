@@ -16,7 +16,6 @@
     {
       "name": "debug",
       "nativeLib": {
-        "collectAllLibs": true,
         "debugSymbol": {
           "strip": false,
           "exclude": []

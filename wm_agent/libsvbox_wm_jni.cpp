@@ -121,6 +121,7 @@ struct DisplayReaderCtx {
     int sockFd = -1;
     AImageReader* reader = nullptr;
     AImage* heldImage = nullptr;
+    AImage* prevHeldImage = nullptr;
     AImageReader_ImageListener listener{};
     uint64_t frames = 0;
     bool closed = false;
@@ -186,11 +187,12 @@ void OnImageAvailableCB(void* context, AImageReader* reader) {
               ctx->slot, nh);
     }
 
-    // Release previous image after host finished presenting new frame; keep current held
-    // so ColorBuffer remains pinned until next frame or destroy.
-    if (ctx->heldImage) {
-        AImage_delete(ctx->heldImage);
+    // Double-buffered pin: keep frame N (heldImage) and frame N-1 (prevHeldImage) pinned
+    // while host DisplayVk asynchronously finishes presenting N-1, then recycle N-2.
+    if (ctx->prevHeldImage) {
+        AImage_delete(ctx->prevHeldImage);
     }
+    ctx->prevHeldImage = ctx->heldImage;
     ctx->heldImage = img;
 }
 
@@ -216,7 +218,7 @@ Java_org_svbox_wm_SvboxWmAgent_nativeCreateReader(
     const uint64_t usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE |
                            AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT;
     media_status_t st = AImageReader_newWithUsage(
-        width, height, AIMAGE_FORMAT_RGBA_8888, usage, /*maxImages=*/4, &ctx->reader);
+        width, height, AIMAGE_FORMAT_RGBA_8888, usage, /*maxImages=*/3, &ctx->reader);
     if (st != AMEDIA_OK || !ctx->reader) {
         ALOGE("AImageReader_newWithUsage(slot=%d, %dx%d) failed: %d", slot, width, height, st);
         delete ctx;
@@ -266,6 +268,10 @@ Java_org_svbox_wm_SvboxWmAgent_nativeDestroyReader(JNIEnv*, jclass, jlong handle
         if (ctx->heldImage) {
             AImage_delete(ctx->heldImage);
             ctx->heldImage = nullptr;
+        }
+        if (ctx->prevHeldImage) {
+            AImage_delete(ctx->prevHeldImage);
+            ctx->prevHeldImage = nullptr;
         }
         if (ctx->sockFd >= 0) {
             close(ctx->sockFd);

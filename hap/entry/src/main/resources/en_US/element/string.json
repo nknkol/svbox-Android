@@ -1,0 +1,14 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "SVBox Emulator Runtime" },
+    { "name": "EntryAbility_desc", "value": "SVBox Emulator" },
+    { "name": "EntryAbility_label", "value": "SVBox Emulator" },
+    { "name": "tray_panel_desc", "value": "SVBox Emulator System Tray Panel" },
+    { "name": "perm_internet", "value": "Provide network access for Android apps" },
+    { "name": "perm_pasteboard", "value": "Sync clipboard text between HarmonyOS and Android apps" },
+    { "name": "perm_download_dir", "value": "Share files with Android apps and store device backups in Download" },
+    { "name": "perm_documents_dir", "value": "Share documents and import/export backups in Documents" },
+    { "name": "perm_desktop_dir", "value": "Optionally share Desktop files with Android apps" },
+    { "name": "perm_write_imagevideo", "value": "Save Android screenshots and downloaded photos to HarmonyOS Gallery" }
+  ]
+}

@@ -30,9 +30,19 @@ public:
     void SetSurfaceSize(int32_t surfaceW, int32_t surfaceH);
     void SetDisplaySurfaceSize(int displaySlot, int32_t surfaceW, int32_t surfaceH);
 
+    struct TouchPointInput {
+        int32_t fingerId = 0;
+        int32_t action = 1; // 0=down, 1=move, 2=up, 3=cancel
+        float x = 0.0f;
+        float y = 0.0f;
+    };
+
     // Touch: action 0=down, 1=move, 2=up, 3=cancel
     void InjectTouch(int32_t fingerId, int action, float x, float y);
     void InjectTouchForDisplay(int displaySlot, int32_t fingerId, int action, float x, float y);
+    // Atomic multi-touch frame: updates all touch points and emits a single SYN_REPORT
+    void InjectTouchFrameForDisplay(int displaySlot, const TouchPointInput* pts, int count,
+                                    int64_t timeStampNs = 0);
     // Normalized [0..1] multi-finger touch injection for PC keymapping & macro automation
     void InjectNormalizedTouch(int displaySlot, int32_t fingerId, int action, float nx, float ny);
     // Per-display PC key/mouse mapping runtime (rulesSpec: newline-delimited dpad/tap/rmb entries)

@@ -43,7 +43,16 @@ public:
                            const std::string& model,
                            int32_t adbPort,
                            bool enableGms = false,
-                           const std::string& gmsMode = "");
+                           const std::string& gmsMode = "",
+                           const std::string& baseImageId = "",
+                           bool useSharedApps = true);
+    static std::string ListRunningInstancesJson(const std::string& sandboxTempDir);
+    static std::string SendInstanceCtrl(const std::string& sandboxTempDir,
+                                        const std::string& instanceId,
+                                        const std::string& cmd,
+                                        int timeoutMs = 15000);
+    bool StopRequestedByCtrl() const { return stopRequestedByCtrl_.load(); }
+    int32_t ActiveAdbPort() const { return adbPort_.load(); }
     std::string ActiveInstanceId() const;
     std::string DataSubdir() const;
     std::string ShareHostDir() const;
@@ -51,6 +60,26 @@ public:
     std::string GpuMode() const;
     void SetSyscallMode(const std::string& syscallMode);
     std::string SyscallMode() const;
+    void SetArm32TranslatorMode(const std::string& mode);
+    std::string Arm32TranslatorMode() const;
+    std::string ActiveArm32Translator() const;
+
+    struct Arm32TranslatorInfo {
+        bool installed = false;
+        std::string kind = "qemu";      // "tango" | "exagear" | "qemu"
+        std::string name = "qemu-arm";  // "tango_translator" | "ubt_a32a64" | "qemu-arm"
+        std::string version;
+        std::string license;
+        std::string path;
+        int64_t sizeBytes = 0;
+        std::string sha256Short;
+        bool builtinQemuReady = false;
+    };
+    Arm32TranslatorInfo GetArm32TranslatorInfo(const std::string& filesDir) const;
+    std::string InstallArm32TranslatorSync(const std::string& filesDir,
+                                           const std::string& srcPath,
+                                           const std::string& preferredName = "auto") const;
+    std::string RemoveArm32TranslatorSync(const std::string& filesDir) const;
     bool UseGfxstream() const;
     void SetRefreshRate(int32_t hz);
     int32_t RefreshRate() const { return refreshRate_.load(); }
@@ -69,6 +98,7 @@ public:
     std::string TrimMemory();
     bool RunGuestCmd(const std::string& shCmd, const std::string& outPath);
     std::string InstallApkSync(const std::string& guestApkPath);
+    std::string InstallSharedPkgSync(const std::string& hostPkgDir);
     std::string GetGsfAndroidId(const std::string& filesDir, const std::string& dataSubdir) const;
     std::string ResetGmsPlayCacheSync();
     std::string ExportGsfIdentitySync(const std::string& filesDir,
@@ -79,6 +109,10 @@ public:
                                       const std::string& inTarPath) const;
     std::string AssembleGmsLayerSync(const std::string& stagingDir,
                                      const std::string& outDir) const;
+    std::string ExtractZip64Sync(const std::string& zipPath,
+                                 const std::string& outDir) const;
+    std::string ExtractTarGzSync(const std::string& tarGzPath,
+                                 const std::string& outDir) const;
     bool DumpProcs(const std::string& outPath);
 
     // Multi-window / WM Agent RPC & slot management
@@ -133,6 +167,12 @@ private:
     void LogdwLoop(std::string sockPath, std::string outPath);
     void DnsProxyLoop(int listenFd);
     void WmEventLoop(std::string sockPath);
+    pid_t SpawnWmAgentProcess(const std::string& logDir);
+    bool TryRespawnWmAgentIfDead();
+    void StartHostCtrlServer();
+    void StopHostCtrlServer();
+    void HostCtrlLoop();
+    void WriteHostStateSnapshot();
     bool SleepCancelableMs(int totalMs) const;
     bool WaitForConditionMs(int maxMs, const std::function<bool()>& pred) const;
     void SetStatus(const std::string& s);
@@ -154,7 +194,10 @@ private:
     std::string activeGpuMode_ = "vulkan";
     std::string syscallMode_ = "adaptive";
     std::string activeSyscallMode_ = "adaptive";
+    std::string arm32TranslatorMode_ = "auto";
+    std::string activeArm32Translator_ = "qemu";
     std::string activeInstanceId_ = "inst_0";
+    std::string baseImageId_ = "redroid14";
     std::string dataSubdir_ = "userdata14";
     std::string deviceBrand_;
     std::string deviceModel_;
@@ -187,6 +230,7 @@ private:
     std::vector<pid_t> pids_;
     std::vector<int> ownedFds_;
     std::thread bootThread_;
+    std::thread artdThread_;
     std::thread swcodecThread_;
     std::thread lmkdThread_;
     std::thread logdwThread_;
@@ -202,19 +246,30 @@ private:
     std::string microgLayerDir_;
     std::string shareHostDir_;
     std::string svboxPath_;
+    std::string qemuArmPath_;
+    std::string arm32BinfmtFlags_ = "H0";
+    bool arm32UsesCompat32_ = false;
     std::string netSockPath_;
     std::string procCmdline_;
     std::string audioHalPath_;
+    std::string audioHal32Path_;
     std::string audioSvcPath_;
     std::string cameraSvcPath_;
     std::string sensorsSvcPath_;
     std::string gpuGuestDir_;
+    std::string gpuGuest32Dir_;
+    bool has32Bit_ = false;
     std::string androidDir_;
     std::string rootfs_;
 
     std::atomic<bool> wmAgentReady_{false};
+    std::atomic<pid_t> wmAgentPid_{-1};
+    std::atomic<int> wmAgentRespawns_{0};
+    std::string wmAgentLogDir_;
+    std::mutex wmAgentRespawnMu_;
     std::atomic<pid_t> bootanimPid_{-1};
     std::atomic<pid_t> zygotePid_{-1};
+    std::atomic<pid_t> zygote32Pid_{-1};
     int reaperWriteFd_ = -1;
     pid_t reaperPid_ = -1;
     std::string pgidFilePath_;
@@ -236,4 +291,15 @@ private:
     ImeState imeState_;
     mutable std::mutex slotMapMu_;
     std::string slotPkg_[9];
+
+    // Multi-instance isolation & cross-process host control hub
+    std::atomic<bool> useSharedApps_{true};
+    std::string sharedAppsLayerDir_;
+    std::string instanceTag_ = "inst_0";
+    std::string hostStatePath_;
+    std::string hostCtrlSockPath_;
+    int hostCtrlListenFd_ = -1;
+    std::thread hostCtrlThread_;
+    std::atomic<bool> hostCtrlStop_{false};
+    std::atomic<bool> stopRequestedByCtrl_{false};
 };
