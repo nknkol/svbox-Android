@@ -1,0 +1,14 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "SVBox 模拟器运行时" },
+    { "name": "EntryAbility_desc", "value": "SVBox 模拟器" },
+    { "name": "EntryAbility_label", "value": "SVBox 模拟器" },
+    { "name": "tray_panel_desc", "value": "SVBox 模拟器系统托盘面板" },
+    { "name": "perm_internet", "value": "为 Android 应用提供网络连接" },
+    { "name": "perm_pasteboard", "value": "在鸿蒙与 Android 应用之间同步剪贴板与快捷键粘贴" },
+    { "name": "perm_download_dir", "value": "用于与 Android 共享下载文件及保存设备备份" },
+    { "name": "perm_documents_dir", "value": "用于在文档目录共享文件及导入导出备份" },
+    { "name": "perm_desktop_dir", "value": "按需与 Android 应用共享桌面文件" },
+    { "name": "perm_write_imagevideo", "value": "将 Android 应用保存的图片与截图同步写入鸿蒙相册" }
+  ]
+}

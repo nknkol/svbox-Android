@@ -20,7 +20,8 @@
 #define AUDIO_CHANNEL_OUT_STEREO 0x3u
 #define AUDIO_CHANNEL_IN_MONO 0x10u
 
-/* Raw AArch64 Linux syscall numbers */
+/* Raw Linux syscall numbers (AArch64 and ARM32 EABI) */
+#if defined(__aarch64__)
 #define NR_close         57
 #define NR_nanosleep     101
 #define NR_clock_gettime 113
@@ -29,6 +30,18 @@
 #define NR_sendto        206
 #define NR_munmap        215
 #define NR_mmap          222
+#elif defined(__arm__)
+#define NR_close         6
+#define NR_munmap        91
+#define NR_nanosleep     162
+#define NR_mmap          192 /* mmap2 (page-offset = 0) */
+#define NR_clock_gettime 263
+#define NR_socket        281
+#define NR_connect       283
+#define NR_sendto        290
+#else
+#error "Unsupported architecture"
+#endif
 
 #define AF_UNIX_         1
 #define SOCK_STREAM_     1
@@ -39,6 +52,7 @@
 #define MAP_PRIV_ANON_   0x22
 #define CLOCK_MONOTONIC_ 1
 
+#if defined(__aarch64__)
 static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
     register long x8 __asm__("x8") = nr;
     register long x0 __asm__("x0") = a0;
@@ -53,6 +67,22 @@ static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, lo
                      : "memory");
     return x0;
 }
+#elif defined(__arm__)
+static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
+    register long r7 __asm__("r7") = nr;
+    register long r0 __asm__("r0") = a0;
+    register long r1 __asm__("r1") = a1;
+    register long r2 __asm__("r2") = a2;
+    register long r3 __asm__("r3") = a3;
+    register long r4 __asm__("r4") = a4;
+    register long r5 __asm__("r5") = a5;
+    __asm__ volatile("svc #0"
+                     : "+r"(r0)
+                     : "r"(r7), "r"(r1), "r"(r2), "r"(r3), "r"(r4), "r"(r5)
+                     : "memory");
+    return r0;
+}
+#endif
 
 static void mem_zero(void *dst, size_t n) {
     uint8_t *p = (uint8_t *)dst;
@@ -88,8 +118,8 @@ static void page_free(void *p, size_t sz) {
 }
 
 struct sv_timespec {
-    int64_t tv_sec;
-    int64_t tv_nsec;
+    long tv_sec;
+    long tv_nsec;
 };
 
 struct sv_sockaddr_un {
@@ -132,7 +162,7 @@ struct sv_stream_out {
     /* audio_stream_out_t methods (starting at offset 112) */
     uint32_t (*get_latency)(const struct sv_stream_out *);                   /* 112 */
     int      (*set_volume)(struct sv_stream_out *, float, float);            /* 120 */
-    int64_t  (*write)(struct sv_stream_out *, const void *, size_t);         /* 128 */
+    long     (*write)(struct sv_stream_out *, const void *, size_t);         /* 128 */
     int      (*get_render_position)(const struct sv_stream_out *, uint32_t *); /* 136 */
     int      (*get_next_write_timestamp)(const struct sv_stream_out *, int64_t *); /* 144 */
     void *   pad_fn[13];                                                     /* 152..255 */
@@ -161,7 +191,7 @@ struct sv_stream_in {
     int      (*add_audio_effect)(const struct sv_stream_in *, void *);
     int      (*remove_audio_effect)(const struct sv_stream_in *, void *);
     int      (*set_gain)(struct sv_stream_in *, float);
-    int64_t  (*read)(struct sv_stream_in *, void *, size_t);
+    long     (*read)(struct sv_stream_in *, void *, size_t);
     uint32_t (*get_input_frames_lost)(struct sv_stream_in *);
     void *   pad_fn[15];
     uint32_t sample_rate;
@@ -174,8 +204,8 @@ struct sv_hw_device {
     uint32_t tag;
     uint32_t version;
     void *module;
-    uint64_t reserved[12];
-    int (*close)(struct sv_hw_device *);                                     /* 112 */
+    uintptr_t reserved[12];
+    int (*close)(struct sv_hw_device *);                                     /* 112 (64b) / 60 (32b) */
 };
 
 struct sv_audio_hw_device {
@@ -216,7 +246,7 @@ struct sv_hw_module_methods {
     int (*open)(const void *module, const char *id, struct sv_hw_device **device);
 };
 
-/* hw_module_t (248 bytes in Android 11) */
+/* hw_module_t (248 bytes on LP64, 128 bytes on ILP32) */
 struct sv_hw_module {
     uint32_t tag;
     uint16_t module_api_version;
@@ -226,20 +256,20 @@ struct sv_hw_module {
     const char *author;
     struct sv_hw_module_methods *methods;
     void *dso;
-    uint64_t reserved[25];
+    uintptr_t reserved[25];
 };
 
 static int64_t now_ns(void) {
     struct sv_timespec ts = { 0, 0 };
     sys6(NR_clock_gettime, CLOCK_MONOTONIC_, (long)&ts, 0, 0, 0, 0);
-    return ts.tv_sec * 1000000000LL + ts.tv_nsec;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
 static void sleep_ns(int64_t ns) {
     if (ns <= 0) return;
     struct sv_timespec req;
-    req.tv_sec = ns / 1000000000LL;
-    req.tv_nsec = ns % 1000000000LL;
+    req.tv_sec = (long)(ns / 1000000000LL);
+    req.tv_nsec = (long)(ns % 1000000000LL);
     sys6(NR_nanosleep, (long)&req, 0, 0, 0, 0, 0);
 }
 
@@ -321,7 +351,7 @@ static int out_get_next_write_ts(const struct sv_stream_out *s, int64_t *ts) {
     (void)s; (void)ts; return -22;
 }
 
-static int64_t out_write(struct sv_stream_out *s, const void *buffer, size_t bytes) {
+static long out_write(struct sv_stream_out *s, const void *buffer, size_t bytes) {
     uint32_t ch = channel_count_from_mask(s->channel_mask);
     uint32_t frame_bytes = ch * 2u;
     uint32_t frames = frame_bytes ? (uint32_t)(bytes / frame_bytes) : 0u;
@@ -364,7 +394,7 @@ static int64_t out_write(struct sv_stream_out *s, const void *buffer, size_t byt
         }
         s->next_write_ns += dur_ns;
     }
-    return (int64_t)bytes;
+    return (long)bytes;
 }
 
 /* ---- Input Stream Stub ---- */
@@ -383,11 +413,11 @@ static char *in_get_parameters(const struct sv_stream_in *s, const char *k) { (v
 static int in_add_effect(const struct sv_stream_in *s, void *e) { (void)s; (void)e; return 0; }
 static int in_remove_effect(const struct sv_stream_in *s, void *e) { (void)s; (void)e; return 0; }
 static int in_set_gain(struct sv_stream_in *s, float g) { (void)s; (void)g; return 0; }
-static int64_t in_read(struct sv_stream_in *s, void *buf, size_t bytes) {
+static long in_read(struct sv_stream_in *s, void *buf, size_t bytes) {
     (void)s;
     mem_zero(buf, bytes);
     sleep_ns(10000000LL);
-    return (int64_t)bytes;
+    return (long)bytes;
 }
 static uint32_t in_frames_lost(struct sv_stream_in *s) { (void)s; return 0; }
 

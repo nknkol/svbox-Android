@@ -3,6 +3,7 @@ import { productViewManager } from '@kit.AppGalleryKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { AndroidAppItem, computeShortcutId } from './AppWindowPrefs';
+import { tr } from './I18n';
 
 const TAG: string = 'SvboxShortcut';
 
@@ -63,10 +64,14 @@ export async function pinAndroidAppToDesktop(
     const tid: string = checkRes.tid ?? '';
     const limit: number = checkRes.limit ?? 10;
     if (checkRes.code !== 0 || tid.length === 0) {
+      hilog.warn(0x0000, TAG, 'checkPinShortcutPermitted denied code=%{public}d', checkRes.code);
       return {
         ok: false,
         code: checkRes.code,
-        message: `加桌校验失败 (code=${checkRes.code})`,
+        message: tr(
+          '暂时无法添加桌面快捷方式，请检查系统权限设置后重试',
+          'Unable to add desktop shortcut right now. Please check system permissions and try again.'
+        ),
         limit: limit,
       };
     }
@@ -75,23 +80,29 @@ export async function pinAndroidAppToDesktop(
     return {
       ok: true,
       code: 0,
-      message: `已将「${label}」添加到桌面`,
+      message: tr(`已将「${label}」添加到桌面`, `Added "${label}" to desktop`),
       limit: limit,
     };
   } catch (err) {
     const bErr: BusinessError = err as BusinessError;
     const code: number = bErr.code ?? -1;
-    let hint: string = bErr.message ?? String(err);
+    let hint: string = tr('添加到桌面失败，请稍后重试', 'Failed to add desktop shortcut. Please try again later.');
     if (code === 1006620003) {
-      hint = `「${label}」桌面图标已存在`;
+      hint = tr(`「${label}」桌面图标已存在`, `A desktop shortcut for "${label}" already exists`);
     } else if (code === 1006620004) {
-      hint = 'PC 桌面快捷方式已达 10 个上限，请先移除旧图标';
+      hint = tr(
+        '桌面快捷方式已达 10 个上限，请先移除旧图标',
+        'Desktop shortcut limit (10) reached. Please remove an existing icon first.'
+      );
     } else if (code === 1006620007) {
-      hint = '已取消添加到桌面';
+      hint = tr('已取消添加到桌面', 'Cancelled adding to desktop');
     } else if (code === 1006620005) {
-      hint = '系统风控/签名校验未放行 (1006620005)';
+      hint = tr(
+        '系统暂不允许创建桌面快捷方式，请检查应用签名或安全设置',
+        'System blocked shortcut creation. Please verify app signature or security settings.'
+      );
     }
-    hilog.warn(0x0000, TAG, 'pinAndroidAppToDesktop failed code=%{public}d msg=%{public}s', code, hint);
+    hilog.warn(0x0000, TAG, 'pinAndroidAppToDesktop failed code=%{public}d msg=%{public}s', code, bErr.message ?? String(err));
     return { ok: false, code: code, message: hint, limit: 10 };
   }
 }
@@ -104,12 +115,17 @@ export async function removeAndroidAppShortcut(
   try {
     await productViewManager.removePinShortcut(ctx, shortcutId);
     hilog.info(0x0000, TAG, 'Removed desktop shortcut %{public}s', shortcutId);
-    return { ok: true, code: 0, message: '已移除桌面图标', limit: 10 };
+    return { ok: true, code: 0, message: tr('已移除桌面图标', 'Removed desktop shortcut'), limit: 10 };
   } catch (err) {
     const bErr: BusinessError = err as BusinessError;
     const code: number = bErr.code ?? -1;
     hilog.warn(0x0000, TAG, 'removePinShortcut failed code=%{public}d msg=%{public}s',
       code, bErr.message ?? String(err));
-    return { ok: false, code: code, message: `移除失败 (code=${code})`, limit: 10 };
+    return {
+      ok: false,
+      code: code,
+      message: tr('移除桌面图标失败，请稍后重试', 'Failed to remove desktop shortcut. Please try again later.'),
+      limit: 10,
+    };
   }
 }

@@ -1,6 +1,8 @@
 import { fileIo } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import native from 'libentry.so';
+import { daemonClient } from './DaemonClient';
+import { tr } from './I18n';
 
 const TAG: string = 'SvboxKeymap';
 
@@ -337,12 +339,40 @@ export function serializeKeymapRules(profile: KeymapProfile): string {
   return lines.join('\n');
 }
 
-export function applyKeymapToNative(slot: number, profile: KeymapProfile): void {
+export function applyKeymapToNative(
+  slot: number,
+  profile: KeymapProfile,
+  instanceId: string = 'inst_0'
+): void {
   try {
     const spec: string = profile.enabled ? serializeKeymapRules(profile) : '';
-    native.setKeymapConfig(slot, profile.enabled, spec);
+    const resolvedId: string = instanceId.length > 0 ? instanceId : 'inst_0';
+    if (daemonClient.isRunning(resolvedId)) {
+      native.daemonSetKeymap(resolvedId, slot, profile.enabled, spec);
+    } else {
+      native.setKeymapConfig(slot, profile.enabled, spec);
+    }
   } catch (err) {
     hilog.warn(0x0000, TAG, 'applyKeymapToNative failed: %{public}s', String(err));
+  }
+}
+
+export function injectMacroNormTouch(
+  slot: number,
+  fingerId: number,
+  action: number,
+  nx: number,
+  ny: number,
+  instanceId: string = 'inst_0'
+): void {
+  try {
+    const resolvedId: string = instanceId.length > 0 ? instanceId : 'inst_0';
+    if (daemonClient.isRunning(resolvedId)) {
+      native.daemonInjectNormTouch(resolvedId, slot, fingerId, action, nx, ny);
+    } else {
+      native.injectNormTouch(slot, fingerId, action, nx, ny);
+    }
+  } catch (_e) {
   }
 }
 
@@ -536,14 +566,11 @@ export class MacroRunner {
     return this.running;
   }
 
-  stop(slot: number): void {
+  stop(slot: number, instanceId: string = 'inst_0'): void {
     this.runToken += 1;
     if (this.running) {
       this.running = false;
-      try {
-        native.injectNormTouch(slot, 520, 2, 0.5, 0.5);
-      } catch (_e) {
-      }
+      injectMacroNormTouch(slot, 520, 2, 0.5, 0.5, instanceId);
     }
   }
 
@@ -551,9 +578,11 @@ export class MacroRunner {
     slot: number,
     script: MacroScript,
     onProgress: (text: string) => void,
-    onDone: () => void
+    onDone: () => void,
+    instanceId: string = 'inst_0'
   ): Promise<void> {
-    this.stop(slot);
+    const resolvedId: string = instanceId.length > 0 ? instanceId : 'inst_0';
+    this.stop(slot, resolvedId);
     if (script.steps.length === 0) {
       onDone();
       return;
@@ -570,26 +599,31 @@ export class MacroRunner {
           if (!this.running || token !== this.runToken) break;
           const st: MacroStep = script.steps[i];
           const loopLabel: string = totalLoops > 0 ? `${loopIdx}/${totalLoops}` : `#${loopIdx}`;
-          onProgress(`第 ${loopLabel} 轮 · 步骤 ${i + 1}/${script.steps.length} (${st.label})`);
+          onProgress(
+            tr(
+              `第 ${loopLabel} 轮 · 步骤 ${i + 1}/${script.steps.length} (${st.label})`,
+              `Round ${loopLabel} · Step ${i + 1}/${script.steps.length} (${st.label})`
+            )
+          );
 
           if (st.kind === 'tap') {
-            native.injectNormTouch(slot, 520, 0, st.nx, st.ny);
+            injectMacroNormTouch(slot, 520, 0, st.nx, st.ny, resolvedId);
             await sleepMs(Math.max(40, Math.min(800, st.durationMs || 60)));
-            native.injectNormTouch(slot, 520, 2, st.nx, st.ny);
+            injectMacroNormTouch(slot, 520, 2, st.nx, st.ny, resolvedId);
             await sleepMs(60);
           } else if (st.kind === 'swipe') {
             const dur: number = Math.max(120, Math.min(3000, st.durationMs || 320));
             const segs: number = Math.max(6, Math.min(24, Math.floor(dur / 20)));
-            native.injectNormTouch(slot, 520, 0, st.nx, st.ny);
+            injectMacroNormTouch(slot, 520, 0, st.nx, st.ny, resolvedId);
             for (let k: number = 1; k <= segs; k++) {
               if (!this.running || token !== this.runToken) break;
               const t: number = k / segs;
               const cx: number = st.nx + (st.nx2 - st.nx) * t;
               const cy: number = st.ny + (st.ny2 - st.ny) * t;
-              native.injectNormTouch(slot, 520, 1, cx, cy);
+              injectMacroNormTouch(slot, 520, 1, cx, cy, resolvedId);
               await sleepMs(Math.max(12, Math.floor(dur / segs)));
             }
-            native.injectNormTouch(slot, 520, 2, st.nx2, st.ny2);
+            injectMacroNormTouch(slot, 520, 2, st.nx2, st.ny2, resolvedId);
             await sleepMs(60);
           } else if (st.kind === 'wait') {
             const totalWait: number = Math.max(50, st.durationMs || 500);
@@ -600,11 +634,20 @@ export class MacroRunner {
               waited += chunk;
             }
           } else if (st.kind === 'nav') {
+            const useDaemon: boolean = daemonClient.isRunning(resolvedId);
             if (slot === 0) {
-              native.sendNavKey(st.navKey || 'back');
+              if (useDaemon) {
+                native.daemonSendNavKey(resolvedId, st.navKey || 'back', 0);
+              } else {
+                native.sendNavKey(st.navKey || 'back');
+              }
             } else {
               const kc: number = st.navKey === 'home' ? 3 : 4;
-              await native.wmRpcAsync(`SEND_KEY ${slot} ${kc}`);
+              if (useDaemon) {
+                await native.daemonWmRpcAsync(resolvedId, `SEND_KEY ${slot} ${kc}`);
+              } else {
+                await native.wmRpcAsync(`SEND_KEY ${slot} ${kc}`);
+              }
             }
             await sleepMs(120);
           }
@@ -623,10 +666,7 @@ export class MacroRunner {
     } finally {
       if (token === this.runToken) {
         this.running = false;
-        try {
-          native.injectNormTouch(slot, 520, 2, 0.5, 0.5);
-        } catch (_e) {
-        }
+        injectMacroNormTouch(slot, 520, 2, 0.5, 0.5, resolvedId);
         onDone();
       }
     }

@@ -1,9 +1,10 @@
-import native from 'libentry.so';
 import { FontSize, IconSize, Radius, Spacing } from '../common/DesignTokens';
+import { getAppLang, tr } from '../common/I18n';
 import {
   createFpsPreset,
   createGeneralPreset,
   createMobaPreset,
+  injectMacroNormTouch,
   KeyChoice,
   keyCodeToLabel,
   KeymapItem,
@@ -20,6 +21,8 @@ export struct KeymapHintLayer {
   @Prop items: KeymapItem[] = [];
   @Prop viewW: number = 400;
   @Prop viewH: number = 700;
+
+  @StorageProp('appLang') appLang: string = getAppLang();
 
   build() {
     Stack({ alignContent: Alignment.TopStart }) {
@@ -59,7 +62,7 @@ export struct KeymapHintLayer {
           })
         } else if (item.kind === 'rmb_move') {
           Row({ space: 4 }) {
-            Text('RMB 移动')
+            Text(tr('RMB 移动', 'RMB Move', this.appLang))
               .fontSize(10)
               .fontWeight(FontWeight.Medium)
               .fontColor('#EEFFFFFF')
@@ -107,6 +110,7 @@ export struct KeymapEditorOverlay {
   onSave: (profile: KeymapProfile) => void = () => {};
   onClose: () => void = () => {};
 
+  @StorageProp('appLang') appLang: string = getAppLang();
   @State private items: KeymapItem[] = [];
   @State private showHints: boolean = true;
   @State private selectedId: string = '';
@@ -201,7 +205,7 @@ export struct KeymapEditorOverlay {
       radius: 0.11,
       direct: false,
     };
-    this.items = [...this.items, item];
+    this.items = this.items.concat([item]);
     this.selectedId = item.id;
   }
 
@@ -228,7 +232,7 @@ export struct KeymapEditorOverlay {
       radius: 0.05,
       direct: true,
     };
-    this.items = [...this.items, item];
+    this.items = this.items.concat([item]);
     this.selectedId = item.id;
   }
 
@@ -238,7 +242,7 @@ export struct KeymapEditorOverlay {
     const item: KeymapItem = {
       id: `rmb_${Date.now()}`,
       kind: 'rmb_move',
-      label: '右键移动',
+      label: tr('右键移动', 'RMB Move', this.appLang),
       keyCode: 0,
       upKey: 0,
       downKey: 0,
@@ -249,7 +253,7 @@ export struct KeymapEditorOverlay {
       radius: 0.11,
       direct: false,
     };
-    this.items = [...this.items, item];
+    this.items = this.items.concat([item]);
     this.selectedId = item.id;
   }
 
@@ -293,7 +297,7 @@ export struct KeymapEditorOverlay {
               .fill(this.selectedId === item.id ? '#660A59F7' : '#44000000')
               .stroke(this.selectedId === item.id ? '#FF409EFF' : '#CCFFFFFF')
               .strokeWidth(2)
-            Text('WASD\n拖拽定位')
+            Text(tr('WASD\n拖拽定位', 'WASD\nDrag', this.appLang))
               .fontSize(11)
               .fontWeight(FontWeight.Bold)
               .fontColor('#FFFFFF')
@@ -321,7 +325,7 @@ export struct KeymapEditorOverlay {
           )
         } else if (item.kind === 'rmb_move') {
           Row({ space: 4 }) {
-            Text('右键走位 · 拖拽中心')
+            Text(tr('右键走位 · 拖拽中心', 'RMB Move · Drag', this.appLang))
               .fontSize(11)
               .fontWeight(FontWeight.Bold)
               .fontColor('#FFFFFF')
@@ -392,31 +396,36 @@ export struct KeymapEditorOverlay {
           Button('+ WASD', { type: ButtonType.Capsule })
             .height(28).fontSize(FontSize.MICRO).backgroundColor('#DD1E2430').fontColor('#FFFFFF')
             .onClick(() => { this.addDpad(); })
-          Button('+ 点击键', { type: ButtonType.Capsule })
+          Button(tr('+ 点击键', '+ Tap Key', this.appLang), { type: ButtonType.Capsule })
             .height(28).fontSize(FontSize.MICRO).backgroundColor('#DD1E2430').fontColor('#FFFFFF')
             .onClick(() => { this.addTap(); })
-          Button('+ 右键走位', { type: ButtonType.Capsule })
+          Button(tr('+ 右键走位', '+ RMB Move', this.appLang), { type: ButtonType.Capsule })
             .height(28).fontSize(FontSize.MICRO).backgroundColor('#DD1E2430').fontColor('#FFFFFF')
             .onClick(() => { this.addRmbMove(); })
-          Button('MOBA 模板', { type: ButtonType.Capsule })
+          Button(tr('MOBA 模板', 'MOBA Preset', this.appLang), { type: ButtonType.Capsule })
             .height(28).fontSize(FontSize.MICRO).backgroundColor('#DD2B3A55').fontColor('#FFFFFF')
             .onClick(() => { this.applyPreset(createMobaPreset(this.pkg)); })
-          Button('FPS 模板', { type: ButtonType.Capsule })
+          Button(tr('FPS 模板', 'FPS Preset', this.appLang), { type: ButtonType.Capsule })
             .height(28).fontSize(FontSize.MICRO).backgroundColor('#DD2B3A55').fontColor('#FFFFFF')
             .onClick(() => { this.applyPreset(createFpsPreset(this.pkg)); })
-          Button('通用模板', { type: ButtonType.Capsule })
+          Button(tr('通用模板', 'General Preset', this.appLang), { type: ButtonType.Capsule })
             .height(28).fontSize(FontSize.MICRO).backgroundColor('#DD2B3A55').fontColor('#FFFFFF')
             .onClick(() => { this.applyPreset(createGeneralPreset(this.pkg)); })
-          Button(this.showHints ? '键位提示:开' : '键位提示:关', { type: ButtonType.Capsule })
+          Button(
+            this.showHints
+              ? tr('键位提示:开', 'Hints: On', this.appLang)
+              : tr('键位提示:关', 'Hints: Off', this.appLang),
+            { type: ButtonType.Capsule }
+          )
             .height(28).fontSize(FontSize.MICRO).backgroundColor('#DD1E2430').fontColor('#FFFFFF')
             .onClick(() => { this.showHints = !this.showHints; })
-          Button('清空', { type: ButtonType.Capsule })
+          Button(tr('清空', 'Clear', this.appLang), { type: ButtonType.Capsule })
             .height(28).fontSize(FontSize.MICRO).backgroundColor('#DDE84026').fontColor('#FFFFFF')
             .onClick(() => { this.items = []; this.selectedId = ''; })
-          Button('保存生效', { type: ButtonType.Capsule })
+          Button(tr('保存生效', 'Save', this.appLang), { type: ButtonType.Capsule })
             .height(28).fontSize(FontSize.MICRO).backgroundColor('#FF0A59F7').fontColor('#FFFFFF')
             .onClick(() => { this.commitSave(); })
-          Button('取消', { type: ButtonType.Capsule })
+          Button(tr('取消', 'Cancel', this.appLang), { type: ButtonType.Capsule })
             .height(28).fontSize(FontSize.MICRO).backgroundColor('#CC333333').fontColor('#FFFFFF')
             .onClick(() => { this.onClose(); })
         }
@@ -432,12 +441,16 @@ export struct KeymapEditorOverlay {
         Column({ space: Spacing.XS }) {
           Row({ space: Spacing.SM }) {
             Text(this.getSelected()
-              ? `已选：${this.getSelected()!.label} (${Math.round(this.getSelected()!.nx * 100)}%, ${Math.round(this.getSelected()!.ny * 100)}%)`
+              ? tr(
+                  `已选：${this.getSelected()!.label} (${Math.round(this.getSelected()!.nx * 100)}%, ${Math.round(this.getSelected()!.ny * 100)}%)`,
+                  `Selected: ${this.getSelected()!.label} (${Math.round(this.getSelected()!.nx * 100)}%, ${Math.round(this.getSelected()!.ny * 100)}%)`,
+                  this.appLang
+                )
               : '')
               .fontSize(FontSize.MICRO)
               .fontColor('#FFFFFF')
               .layoutWeight(1)
-            Button('删除键位', { type: ButtonType.Capsule })
+            Button(tr('删除键位', 'Remove', this.appLang), { type: ButtonType.Capsule })
               .height(24).fontSize(11).backgroundColor('#DDE84026').fontColor('#FFFFFF')
               .onClick(() => { this.removeSelected(); })
           }
@@ -453,7 +466,7 @@ export struct KeymapEditorOverlay {
                     .fontColor('#FFFFFF')
                     .backgroundColor(this.getSelected()?.keyCode === ch.code ? '#FF0A59F7' : '#CC2A3140')
                     .onClick(() => { this.updateSelectedKey(ch); })
-                }, (ch: KeyChoice) => String(ch.code))
+                }, (ch: KeyChoice): string => String(ch.code))
               }
             }
             .scrollable(ScrollDirection.Horizontal)
@@ -464,7 +477,7 @@ export struct KeymapEditorOverlay {
         .width(this.viewW)
         .padding({ left: Spacing.MD, right: Spacing.MD, top: Spacing.XS, bottom: Spacing.SM })
         .backgroundColor('#CC141822')
-        .position({ x: 0, y: Math.max(44, this.viewH - 76) })
+        .position({ x: 0, y: Math.max(44, this.viewH - (this.getSelected()?.kind === 'tap' ? 84 : 46)) })
       }
     }
     .width(this.viewW)
@@ -477,14 +490,16 @@ export struct MacroAutomationOverlay {
   @Prop filesDir: string = '';
   @Prop pkg: string = '';
   @Prop displaySlot: number = 0;
+  @Prop instanceId: string = 'inst_0';
   @Prop viewW: number = 400;
   @Prop viewH: number = 700;
   onClose: () => void = () => {};
 
+  @StorageProp('appLang') appLang: string = getAppLang();
   @State private scripts: MacroScript[] = [];
   @State private recording: boolean = false;
   @State private recordedSteps: MacroStep[] = [];
-  @State private draftName: string = '连点/挂机宏';
+  @State private draftName: string = '';
   @State private loopCount: number = 1;
   @State private runningId: string = '';
   @State private progressText: string = '';
@@ -496,11 +511,14 @@ export struct MacroAutomationOverlay {
   private downTs: number = 0;
 
   aboutToAppear(): void {
+    if (this.draftName.length === 0) {
+      this.draftName = tr('连点/挂机宏', 'Auto-Tap Macro', this.appLang);
+    }
     this.reloadScripts();
   }
 
   aboutToDisappear(): void {
-    this.runner.stop(this.displaySlot);
+    this.runner.stop(this.displaySlot, this.instanceId);
   }
 
   private reloadScripts(): void {
@@ -509,23 +527,29 @@ export struct MacroAutomationOverlay {
   }
 
   private startRecording(): void {
-    this.runner.stop(this.displaySlot);
+    this.runner.stop(this.displaySlot, this.instanceId);
     this.runningId = '';
     this.recordedSteps = [];
     this.lastRecTs = Date.now();
     this.recording = true;
-    this.progressText = '录制中：直接点击或滑动屏幕，操作将同步作用于 Android 并记录步骤';
+    this.progressText = tr(
+      '录制中：直接点击或滑动屏幕，操作将同步作用于 Android 并记录步骤',
+      'Recording: tap or swipe the screen directly to record and control Android',
+      this.appLang
+    );
   }
 
   private saveRecording(): void {
     this.recording = false;
     if (this.recordedSteps.length === 0) {
-      this.progressText = '未录制到操作步骤';
+      this.progressText = tr('未录制到操作步骤', 'No steps recorded', this.appLang);
       return;
     }
     const sc: MacroScript = {
       id: `macro_${Date.now()}`,
-      name: this.draftName.trim().length > 0 ? this.draftName.trim() : `脚本 ${this.scripts.length + 1}`,
+      name: this.draftName.trim().length > 0
+        ? this.draftName.trim()
+        : tr(`脚本 ${this.scripts.length + 1}`, `Macro ${this.scripts.length + 1}`, this.appLang),
       pkg: this.pkg.length > 0 ? this.pkg : '__emulator__',
       loopCount: this.loopCount,
       intervalMs: 400,
@@ -534,14 +558,18 @@ export struct MacroAutomationOverlay {
     macroStore.upsert(this.filesDir, sc);
     this.recordedSteps = [];
     this.reloadScripts();
-    this.progressText = `已保存「${sc.name}」(${sc.steps.length} 步)`;
+    this.progressText = tr(
+      `已保存「${sc.name}」(${sc.steps.length} 步)`,
+      `Saved "${sc.name}" (${sc.steps.length} steps)`,
+      this.appLang
+    );
   }
 
   private toggleRunScript(sc: MacroScript): void {
     if (this.runningId === sc.id) {
-      this.runner.stop(this.displaySlot);
+      this.runner.stop(this.displaySlot, this.instanceId);
       this.runningId = '';
-      this.progressText = '已停止脚本';
+      this.progressText = tr('已停止脚本', 'Macro stopped', this.appLang);
       return;
     }
     this.runningId = sc.id;
@@ -559,14 +587,15 @@ export struct MacroAutomationOverlay {
       (txt: string) => { this.progressText = txt; },
       () => {
         this.runningId = '';
-        this.progressText = '执行完成';
-      }
+        this.progressText = tr('执行完成', 'Completed', this.appLang);
+      },
+      this.instanceId
     );
   }
 
   private deleteScript(id: string): void {
     if (this.runningId === id) {
-      this.runner.stop(this.displaySlot);
+      this.runner.stop(this.displaySlot, this.instanceId);
       this.runningId = '';
     }
     macroStore.remove(this.filesDir, id);
@@ -586,7 +615,7 @@ export struct MacroAutomationOverlay {
         const waitStep: MacroStep = {
           id: `st_${now}_w`,
           kind: 'wait',
-          label: `等待 ${Math.min(10000, gap)}ms`,
+          label: tr(`等待 ${Math.min(10000, gap)}ms`, `Wait ${Math.min(10000, gap)}ms`, this.appLang),
           nx: 0,
           ny: 0,
           nx2: 0,
@@ -594,16 +623,16 @@ export struct MacroAutomationOverlay {
           durationMs: Math.min(10000, gap),
           navKey: '',
         };
-        this.recordedSteps = [...this.recordedSteps, waitStep];
+        this.recordedSteps = this.recordedSteps.concat([waitStep]);
       }
       this.downNx = nx;
       this.downNy = ny;
       this.downTs = now;
-      native.injectNormTouch(this.displaySlot, 521, 0, nx, ny);
+      injectMacroNormTouch(this.displaySlot, 521, 0, nx, ny, this.instanceId);
     } else if (ev.type === TouchType.Move) {
-      native.injectNormTouch(this.displaySlot, 521, 1, nx, ny);
+      injectMacroNormTouch(this.displaySlot, 521, 1, nx, ny, this.instanceId);
     } else if (ev.type === TouchType.Up || ev.type === TouchType.Cancel) {
-      native.injectNormTouch(this.displaySlot, 521, 2, nx, ny);
+      injectMacroNormTouch(this.displaySlot, 521, 2, nx, ny, this.instanceId);
       const dur: number = Math.max(40, now - this.downTs);
       const dist: number = Math.hypot(nx - this.downNx, ny - this.downNy);
       const isSwipe: boolean = dist > 0.04;
@@ -611,8 +640,16 @@ export struct MacroAutomationOverlay {
         id: `st_${now}_${this.recordedSteps.length}`,
         kind: isSwipe ? 'swipe' : 'tap',
         label: isSwipe
-          ? `滑动 (${Math.round(this.downNx * 100)}%,${Math.round(this.downNy * 100)}%)→(${Math.round(nx * 100)}%,${Math.round(ny * 100)}%)`
-          : `点击 (${Math.round(nx * 100)}%,${Math.round(ny * 100)}%)`,
+          ? tr(
+              `滑动 (${Math.round(this.downNx * 100)}%,${Math.round(this.downNy * 100)}%)→(${Math.round(nx * 100)}%,${Math.round(ny * 100)}%)`,
+              `Swipe (${Math.round(this.downNx * 100)}%,${Math.round(this.downNy * 100)}%)→(${Math.round(nx * 100)}%,${Math.round(ny * 100)}%)`,
+              this.appLang
+            )
+          : tr(
+              `点击 (${Math.round(nx * 100)}%,${Math.round(ny * 100)}%)`,
+              `Tap (${Math.round(nx * 100)}%,${Math.round(ny * 100)}%)`,
+              this.appLang
+            ),
         nx: this.downNx,
         ny: this.downNy,
         nx2: nx,
@@ -620,9 +657,13 @@ export struct MacroAutomationOverlay {
         durationMs: dur,
         navKey: '',
       };
-      this.recordedSteps = [...this.recordedSteps, step];
+      this.recordedSteps = this.recordedSteps.concat([step]);
       this.lastRecTs = now;
-      this.progressText = `已录制 ${this.recordedSteps.length} 步 · ${step.label}`;
+      this.progressText = tr(
+        `已录制 ${this.recordedSteps.length} 步 · ${step.label}`,
+        `Recorded ${this.recordedSteps.length} step(s) · ${step.label}`,
+        this.appLang
+      );
     }
   }
 
@@ -644,12 +685,14 @@ export struct MacroAutomationOverlay {
           SymbolGlyph($r('sys.symbol.bolt_fill'))
             .fontSize(IconSize.SM)
             .fontColor([$r('sys.color.brand')])
-          Text('自动化脚本 / 宏')
+          Text(tr('自动化脚本 / 宏', 'Automation / Macros', this.appLang))
             .fontSize(FontSize.BODY_MD)
             .fontWeight(FontWeight.Medium)
             .fontColor('#FFFFFF')
             .layoutWeight(1)
-          Button('关闭', { type: ButtonType.Capsule })
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+          Button(tr('关闭', 'Close', this.appLang), { type: ButtonType.Capsule })
             .height(24).fontSize(11).backgroundColor('#44FFFFFF').fontColor('#FFFFFF')
             .onClick(() => {
               this.recording = false;
@@ -660,24 +703,29 @@ export struct MacroAutomationOverlay {
 
         // Loop count pills
         Row({ space: 6 }) {
-          Text('循环:')
+          Text(tr('循环:', 'Loop:', this.appLang))
             .fontSize(11)
             .fontColor('#CCFFFFFF')
           ForEach([1, 5, 20, 0], (cnt: number) => {
-            Button(cnt === 0 ? '无限' : `${cnt}次`, { type: ButtonType.Capsule })
+            Button(
+              cnt === 0
+                ? tr('无限', '∞', this.appLang)
+                : tr(`${cnt}次`, `${cnt}x`, this.appLang),
+              { type: ButtonType.Capsule }
+            )
               .height(24)
               .fontSize(11)
               .fontColor('#FFFFFF')
               .backgroundColor(this.loopCount === cnt ? '#FF0A59F7' : '#33FFFFFF')
               .onClick(() => { this.loopCount = cnt; })
-          }, (cnt: number) => String(cnt))
+          }, (cnt: number): string => `${cnt}_${this.appLang}`)
         }
         .width('100%')
 
         // Recorder controls
         if (this.recording) {
           Row({ space: Spacing.XS }) {
-            TextInput({ placeholder: '脚本名称', text: this.draftName })
+            TextInput({ placeholder: tr('脚本名称', 'Macro name', this.appLang), text: this.draftName })
               .layoutWeight(1)
               .height(28)
               .fontSize(12)
@@ -685,16 +733,16 @@ export struct MacroAutomationOverlay {
               .backgroundColor('#33FFFFFF')
               .borderRadius(Radius.SM)
               .onChange((v: string) => { this.draftName = v; })
-            Button(`保存(${this.recordedSteps.length})`, { type: ButtonType.Capsule })
+            Button(tr(`保存(${this.recordedSteps.length})`, `Save(${this.recordedSteps.length})`, this.appLang), { type: ButtonType.Capsule })
               .height(28).fontSize(11).backgroundColor('#FF26B864').fontColor('#FFFFFF')
               .onClick(() => { this.saveRecording(); })
-            Button('取消', { type: ButtonType.Capsule })
+            Button(tr('取消', 'Cancel', this.appLang), { type: ButtonType.Capsule })
               .height(28).fontSize(11).backgroundColor('#66FFFFFF').fontColor('#FFFFFF')
               .onClick(() => { this.recording = false; this.recordedSteps = []; })
           }
           .width('100%')
         } else {
-          Button('● 开始可视化录制（点/滑屏幕）', { type: ButtonType.Capsule })
+          Button(tr('● 开始可视化录制（点/滑屏幕）', '● Start Recording (Tap / Swipe)', this.appLang), { type: ButtonType.Capsule })
             .width('100%')
             .height(30)
             .fontSize(12)
@@ -715,7 +763,11 @@ export struct MacroAutomationOverlay {
         Scroll() {
           Column({ space: 6 }) {
             if (this.scripts.length === 0) {
-              Text('暂无已保存脚本，点击上方「开始可视化录制」即可创建')
+              Text(tr(
+                '暂无已保存脚本，点击上方「开始可视化录制」即可创建',
+                'No saved macros yet. Tap "Start Recording" above to create one.',
+                this.appLang
+              ))
                 .fontSize(11)
                 .fontColor('#99FFFFFF')
                 .width('100%')
@@ -729,21 +781,26 @@ export struct MacroAutomationOverlay {
                       .fontWeight(FontWeight.Medium)
                       .fontColor('#FFFFFF')
                       .maxLines(1)
-                    Text(`${sc.steps.length} 步`)
+                    Text(tr(`${sc.steps.length} 步`, `${sc.steps.length} steps`, this.appLang))
                       .fontSize(10)
                       .fontColor('#AAFFFFFF')
                   }
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
 
-                  Button(this.runningId === sc.id ? '停止' : '运行', { type: ButtonType.Capsule })
+                  Button(
+                    this.runningId === sc.id
+                      ? tr('停止', 'Stop', this.appLang)
+                      : tr('运行', 'Run', this.appLang),
+                    { type: ButtonType.Capsule }
+                  )
                     .height(26)
                     .fontSize(11)
                     .fontColor('#FFFFFF')
                     .backgroundColor(this.runningId === sc.id ? '#FFE84026' : '#FF0A59F7')
                     .onClick(() => { this.toggleRunScript(sc); })
 
-                  Button('删', { type: ButtonType.Capsule })
+                  Button(tr('删', 'Del', this.appLang), { type: ButtonType.Capsule })
                     .height(26)
                     .fontSize(11)
                     .fontColor('#FFFFFF')
@@ -754,7 +811,7 @@ export struct MacroAutomationOverlay {
                 .padding({ left: 8, right: 8, top: 6, bottom: 6 })
                 .borderRadius(Radius.SM)
                 .backgroundColor('#22FFFFFF')
-              }, (sc: MacroScript) => `${sc.id}_${this.runningId}`)
+              }, (sc: MacroScript): string => `${sc.id}_${this.runningId}_${this.appLang}`)
             }
           }
           .width('100%')
@@ -762,7 +819,7 @@ export struct MacroAutomationOverlay {
         .constraintSize({ maxHeight: 220 })
         .width('100%')
       }
-      .width(Math.min(280, Math.max(220, this.viewW - 24)))
+      .width(Math.min(240, Math.max(180, this.viewW - 24)))
       .padding(Spacing.MD)
       .margin({ top: Spacing.SM, right: Spacing.SM })
       .borderRadius(Radius.CARD)

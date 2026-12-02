@@ -5,6 +5,7 @@ import {
   Radius,
   Spacing
 } from '../common/DesignTokens';
+import { getAppLang, tr } from '../common/I18n';
 
 @CustomDialog
 export struct RenameDialog {
@@ -12,6 +13,7 @@ export struct RenameDialog {
   initialName: string = '';
   onConfirm: (newName: string) => void = (): void => {};
 
+  @StorageProp('appLang') appLang: string = getAppLang();
   @State private draftName: string = '';
 
   aboutToAppear(): void {
@@ -21,7 +23,7 @@ export struct RenameDialog {
   build() {
     Column({ space: Spacing.LG }) {
       Row() {
-        Text('重命名 Android 设备')
+        Text(tr('重命名 Android 设备', 'Rename Android Device', this.appLang))
           .fontSize(FontSize.TITLE_LG)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('sys.color.font_primary'))
@@ -43,7 +45,10 @@ export struct RenameDialog {
       .width('100%')
 
       Column({ space: Spacing.SM }) {
-        TextInput({ placeholder: '请输入新的设备名称', text: this.draftName })
+        TextInput({
+          placeholder: tr('请输入新的设备名称', 'Enter a new device name', this.appLang),
+          text: this.draftName
+        })
           .width('100%')
           .height(ControlSize.BTN_LG)
           .fontSize(FontSize.BODY_LG)
@@ -67,7 +72,7 @@ export struct RenameDialog {
 
       Row({ space: Spacing.MD }) {
         Blank()
-        Button('取消', { type: ButtonType.Capsule })
+        Button(tr('取消', 'Cancel', this.appLang), { type: ButtonType.Capsule })
           .height(ControlSize.BTN_MD)
           .padding({ left: Spacing.XL, right: Spacing.XL })
           .fontSize(FontSize.BODY_LG)
@@ -79,7 +84,7 @@ export struct RenameDialog {
             this.controller.close();
           })
 
-        Button('保存', { type: ButtonType.Capsule })
+        Button(tr('保存', 'Save', this.appLang), { type: ButtonType.Capsule })
           .height(ControlSize.BTN_MD)
           .padding({ left: Spacing.XXL, right: Spacing.XXL })
           .fontSize(FontSize.BODY_LG)
@@ -99,7 +104,8 @@ export struct RenameDialog {
       }
       .width('100%')
     }
-    .width(420)
+    .width('92%')
+    .constraintSize({ maxWidth: 420 })
     .padding(Spacing.XXL)
     .backgroundColor($r('sys.color.comp_background_primary'))
     .borderRadius(Radius.SHEET)

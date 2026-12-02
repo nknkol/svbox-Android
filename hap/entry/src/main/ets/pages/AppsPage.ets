@@ -27,6 +27,7 @@ const TAG: string = 'SvboxAppsPage';
 interface ListAppsReply {
   ok?: boolean;
   apps?: AndroidAppItem[];
+  bootCompleted?: boolean;
 }
 
 @Entry
@@ -113,6 +114,9 @@ struct AppsPage {
       const raw: string = await native.wmRpcAsync(forceExtractIcons ? 'LIST_APPS 1' : 'LIST_APPS 0');
       const rep: ListAppsReply = JSON.parse(raw) as ListAppsReply;
       if (rep.ok && rep.apps) {
+        if (rep.apps.length <= 1 && this.appList.length > 2 && rep.bootCompleted === false) {
+          return;
+        }
         this.appList = rep.apps;
         AppStorage.setOrCreate<AndroidAppItem[]>('androidApps', rep.apps);
       }

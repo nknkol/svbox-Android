@@ -1,10 +1,12 @@
 # Android rootfs & images (downloaded externally, never committed)
 rootfs/
 rootfs14/
+rootfs14_3264/
 gms_cache/
 gms_layer14/
 *.tar
 *.tar.gz
+*.part
 *.img
 
 # Compiled host daemons & screenshots
@@ -12,6 +14,7 @@ binderd/svbox-binderd
 propd/svbox-propd
 netd/svbox-netd
 audio_hal/audio.primary.svbox.so
+audio_hal/audio.primary.svbox.32.so
 audio_hal/svbox-audio-service
 camera_stub/svbox-cameraserver
 sensors_hal/svbox-sensors-service
@@ -36,13 +39,17 @@ hap/local.properties
 *.p7b
 *.cer
 *.keystore
+signing-release/
+release-out/
 
 # Step 4 GPU engine fetched sources, sysroot & build outputs
 gpu/third_party/
 gpu/ndk_sysroot/
 gpu/build_host/
 gpu/build_guest/
+gpu/build_guest32/
 gpu/out/
+third_party_build/
 
 # Step 7 Layer 2 ohos_bridge CLI build outputs
 ohos_bridge/build/
@@ -51,3 +58,17 @@ ohos_bridge/build/
 ime_bridge/.tools/
 ime_bridge/build/
 ime_bridge/SvboxHostIme.apk
+
+# External user-supplied binary translators (never committed)
+Tango.zip
+tango_translator
+tango_pretranslator
+ubt_a32a64
+
+# Staged universal HAP runtime binaries & rawfile guest bundle (built by scripts/stage_bundle_assets.py)
+hap/entry/libs/arm64-v8a/libsvbox.so
+hap/entry/libs/arm64-v8a/libsvbox_net.so
+hap/entry/libs/arm64-v8a/libsvbox_binderd.so
+hap/entry/libs/arm64-v8a/libsvbox_propd.so
+hap/entry/src/main/resources/rawfile/svbox_guest.tar.gz
+hap/entry/src/main/resources/rawfile/svbox_guest.ver

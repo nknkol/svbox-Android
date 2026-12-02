@@ -8,6 +8,23 @@ import { quickBarManager } from '@kit.DeskTopExtensionKit';
 const TAG: string = 'SvboxWinHelper';
 
 const slotWindows: Map<number, window.Window> = new Map<number, window.Window>();
+const abilityWindows: Map<string, window.Window> = new Map<string, window.Window>();
+
+export function registerAbilityWindow(token: string, win: window.Window): void {
+  if (token.length > 0) {
+    abilityWindows.set(token, win);
+  }
+}
+
+export function unregisterAbilityWindow(token: string): void {
+  if (token.length > 0) {
+    abilityWindows.delete(token);
+  }
+}
+
+export function getAbilityWindow(token: string): window.Window | undefined {
+  return token.length > 0 ? abilityWindows.get(token) : undefined;
+}
 
 export function registerSlotWindow(slot: number, win: window.Window): void {
   if (slot >= 0) {
@@ -21,6 +38,40 @@ export function unregisterSlotWindow(slot: number): void {
 
 export function getSlotWindow(slot: number): window.Window | undefined {
   return slotWindows.get(slot);
+}
+
+/**
+ * Map Android ActivityInfo.SCREEN_ORIENTATION_* constant to HarmonyOS window.Orientation
+ * so Tablet/Mobile Fusion windows match the Android app's native orientation behavior
+ * (e.g. portrait-only apps stay portrait without landscape black bars, and fullscreen
+ * landscape video players dynamically rotate to landscape).
+ */
+export function mapAndroidOrientationToOhos(androidOri: number): window.Orientation {
+  switch (androidOri) {
+    case 0: // SCREEN_ORIENTATION_LANDSCAPE
+      return window.Orientation.LANDSCAPE;
+    case 1: // SCREEN_ORIENTATION_PORTRAIT
+      return window.Orientation.PORTRAIT;
+    case 6: // SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+      return window.Orientation.AUTO_ROTATION_LANDSCAPE;
+    case 7: // SCREEN_ORIENTATION_SENSOR_PORTRAIT
+      return window.Orientation.AUTO_ROTATION_PORTRAIT;
+    case 8: // SCREEN_ORIENTATION_REVERSE_LANDSCAPE
+      return window.Orientation.LANDSCAPE_INVERTED;
+    case 9: // SCREEN_ORIENTATION_REVERSE_PORTRAIT
+      return window.Orientation.PORTRAIT_INVERTED;
+    case 11: // SCREEN_ORIENTATION_USER_LANDSCAPE
+      return window.Orientation.AUTO_ROTATION_LANDSCAPE_RESTRICTED;
+    case 12: // SCREEN_ORIENTATION_USER_PORTRAIT
+      return window.Orientation.AUTO_ROTATION_PORTRAIT_RESTRICTED;
+    case 14: // SCREEN_ORIENTATION_LOCKED
+      return window.Orientation.LOCKED;
+    case 4: // SCREEN_ORIENTATION_SENSOR
+    case 10: // SCREEN_ORIENTATION_FULL_SENSOR
+      return window.Orientation.AUTO_ROTATION;
+    default: // UNSPECIFIED (-1), USER (2), FULL_USER (13), etc.
+      return window.Orientation.AUTO_ROTATION_UNSPECIFIED;
+  }
 }
 
 export async function arrangeOpenWindows(mode: string): Promise<number> {
@@ -98,6 +149,12 @@ export function applyImmersiveDecor(win: window.Window, heightVp: number, darkBg
   } catch (_e) {
   }
   try {
+    win.setWindowSystemBarProperties({
+      statusBarContentColor: darkBg ? '#FFFFFF' : '#000000',
+    }).catch(() => {});
+  } catch (_e) {
+  }
+  try {
     const rect: window.TitleButtonRect = win.getTitleButtonRect();
     if (rect && rect.width > 0) {
       rightAvoidVp = Math.max(120, Math.ceil(rect.width + rect.right + 12));
@@ -149,7 +206,7 @@ export async function snapWindowToStageAspect(
     chromePx = Math.round(win.getUIContext().vp2px(barVp));
   } catch (_e) {
   }
-  if (measuredChromePx !== undefined && measuredChromePx > 0 && measuredChromePx < 300) {
+  if (measuredChromePx !== undefined && measuredChromePx >= 0 && measuredChromePx < 300) {
     chromePx = Math.round(measuredChromePx);
   }
 
@@ -219,6 +276,12 @@ export function updateDecorButtonTheme(win: window.Window | undefined, darkBg: b
         ? ConfigurationConstant.ColorMode.COLOR_MODE_DARK
         : ConfigurationConstant.ColorMode.COLOR_MODE_LIGHT,
     });
+  } catch (_e) {
+  }
+  try {
+    win.setWindowSystemBarProperties({
+      statusBarContentColor: darkBg ? '#FFFFFF' : '#000000',
+    }).catch(() => {});
   } catch (_e) {
   }
 }

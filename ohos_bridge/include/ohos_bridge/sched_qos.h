@@ -38,6 +38,25 @@ struct Telemetry {
     uint32_t activeProcs = 0;
 };
 
+struct HostCapability {
+    int32_t totalCores = 4;
+    int32_t bigCores = 0;
+    int32_t mediumCores = 0;
+    int32_t littleCores = 0;
+    int32_t maxGuestCores = 4;
+    uint32_t memTotalMb = 8192;
+    uint32_t memAvailableMb = 4096;
+    uint32_t safeMemBudgetMb = 7168;
+    uint32_t maxSingleInstanceMemMb = 6144;
+    uint32_t freeDiskMb = 0;
+    bool vulkanSupported = true;
+    bool allowNativeResolution = false;
+    std::string perfTier = "standard"; // "entry" | "standard" | "high" | "flagship"
+};
+
+HostCapability ProbeHostCapability(const std::string& filesDir = "");
+uint32_t ReadLiveMemAvailableMb();
+
 bool SetCurrentThreadQoS(Level level, const char* label);
 void StartCoreTopologyProbeAsync();
 void EnsureCoreTopologyProbed(int maxWaitMs = 600);
@@ -47,7 +66,17 @@ std::string ResolveCpuset(const std::string& profile,
                           const std::string& customCpuset,
                           int32_t targetCores,
                           int32_t* outNice,
-                          std::string* outSched);
+                          std::string* outSched,
+                          int32_t instanceSlot = 0);
+
+// Wide fast-core cpuset (all big + medium cores) used transiently during cold
+// Android boot so 1c/2c Eco multi-open instances don't starve during zygote/
+// system_server/Launcher3 startup. Settled back to activeCpuset after boot.
+std::string ResolveBootCpuset();
+
+// Apply a target cpuset to descendant guest container processes only (never
+// restricting host UI/GPU/input threads). Returns count of updated threads.
+int SettleGuestCpuset(const std::string& cpuset);
 
 // Re-apply fast-cluster CPU affinity (excluding slow little cores) to host
 // interactive/GPU threads and same-UID container child threads when HarmonyOS

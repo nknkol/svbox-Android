@@ -1,4 +1,5 @@
 import { common, Want } from '@kit.AbilityKit';
+import { LengthUnit } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { webview } from '@kit.ArkWeb';
 import native from 'libentry.so';
@@ -9,6 +10,7 @@ import {
   Radius,
   Spacing
 } from '../common/DesignTokens';
+import { getAppLang, tr } from '../common/I18n';
 import { DeviceInstance } from '../model/InstanceModel';
 
 const GMS_UNCERTIFIED_URL: string = 'https://www.google.com/android/uncertified/';
@@ -20,7 +22,7 @@ export struct GmsRegisterSheet {
   instance: DeviceInstance | undefined = undefined;
   filesDir: string = '';
   isInstanceRunning: boolean = false;
-  compactLayout: boolean = false;
+  @Prop compactLayout: boolean = false;
   onClose: () => void = (): void => {};
   onRefreshAndRestart: () => Promise<void> = async (): Promise<void> => {};
   onToast: (msg: string) => void = (): void => {};
@@ -28,6 +30,7 @@ export struct GmsRegisterSheet {
   private webCtrl: webview.WebviewController = new webview.WebviewController();
   private pollTimer: number = -1;
 
+  @StorageProp('appLang') appLang: string = getAppLang();
   @State private gsfAndroidId: string = '';
   @State private currentUrl: string = GMS_UNCERTIFIED_URL;
   @State private pageLoading: boolean = true;
@@ -76,19 +79,27 @@ export struct GmsRegisterSheet {
 
   private copyGsfId(): void {
     if (this.gsfAndroidId.length === 0) {
-      this.onToast('尚未检测到 GSF 设备 ID，请先启动设备并联网约 15 秒');
+      this.onToast(tr(
+        '尚未检测到 GSF 设备 ID，请先启动设备并联网约 15 秒',
+        'GSF Device ID not detected yet. Start the device with internet access and wait ~15 seconds.',
+        this.appLang
+      ));
       return;
     }
     try {
       const sysPb: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
       const pd: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.gsfAndroidId);
       sysPb.setData(pd).then(() => {
-        this.onToast(`已复制 GSF ID：${this.gsfAndroidId}`);
+        this.onToast(tr(
+          `已复制 GSF ID：${this.gsfAndroidId}`,
+          `Copied GSF ID: ${this.gsfAndroidId}`,
+          this.appLang
+        ));
       }).catch(() => {
-        this.onToast('复制到剪贴板失败');
+        this.onToast(tr('复制到剪贴板失败', 'Failed to copy to clipboard', this.appLang));
       });
     } catch (_e) {
-      this.onToast('复制到剪贴板失败');
+      this.onToast(tr('复制到剪贴板失败', 'Failed to copy to clipboard', this.appLang));
     }
   }
 
@@ -110,13 +121,29 @@ export struct GmsRegisterSheet {
       };
       ctx.startAbility(want).then(() => {
         this.onToast(this.gsfAndroidId.length > 0
-          ? '已在系统浏览器打开官方页，GSF ID 已自动复制到剪贴板'
-          : '已在系统浏览器打开 Google 官方认证页');
+          ? tr(
+              '已在系统浏览器打开官方页，GSF ID 已自动复制到剪贴板',
+              'Opened registration page in browser; GSF ID copied to clipboard',
+              this.appLang
+            )
+          : tr(
+              '已在系统浏览器打开 Google 官方认证页',
+              'Opened Google official registration page in browser',
+              this.appLang
+            ));
       }).catch(() => {
-        this.onToast('无法拉起系统浏览器，请直接在当前向导窗口内操作');
+        this.onToast(tr(
+          '无法拉起系统浏览器，请直接在当前向导窗口内操作',
+          'Could not open system browser. Please continue in the embedded window below.',
+          this.appLang
+        ));
       });
     } catch (_e) {
-      this.onToast('无法拉起系统浏览器，请直接在当前向导窗口内操作');
+      this.onToast(tr(
+        '无法拉起系统浏览器，请直接在当前向导窗口内操作',
+        'Could not open system browser. Please continue in the embedded window below.',
+        this.appLang
+      ));
     }
   }
 
@@ -133,7 +160,11 @@ export struct GmsRegisterSheet {
     const id: string = this.gsfAndroidId;
     if (id.length === 0 || !/^[0-9]+$/.test(id)) {
       if (notifyUser) {
-        this.onToast('尚未检测到 GSF 设备 ID，请先启动设备并等待约 15 秒');
+        this.onToast(tr(
+          '尚未检测到 GSF 设备 ID，请先启动设备并等待约 15 秒',
+          'GSF Device ID not detected yet. Start the device and wait ~15 seconds.',
+          this.appLang
+        ));
       }
       return;
     }
@@ -161,12 +192,24 @@ export struct GmsRegisterSheet {
         if (clean === 'filled') {
           this.prefilledOnce = true;
           if (notifyUser) {
-            this.onToast('已自动填入 GSF 设备 ID，请勾选人机验证并点击「注册」');
+            this.onToast(tr(
+              '已自动填入 GSF 设备 ID，请勾选人机验证并点击「注册」',
+              'GSF Device ID filled in. Please complete the verification and click "Register".',
+              this.appLang
+            ));
           }
         } else if (notifyUser) {
           this.onToast(clean === 'not_page'
-            ? '请先在下方完成 Google 账号登录，跳转到认证页后将自动填入'
-            : '页面尚未出现输入框，请稍候再试或点击「复制 ID」手动粘贴');
+            ? tr(
+                '请先在下方完成 Google 账号登录，跳转到认证页后将自动填入',
+                'Sign in to your Google account below first; the ID will be filled automatically afterward.',
+                this.appLang
+              )
+            : tr(
+                '页面尚未出现输入框，请稍候再试或点击「复制 ID」手动粘贴',
+                'Input box not ready yet. Try again shortly or use "Copy ID" to paste manually.',
+                this.appLang
+              ));
         }
       }).catch(() => {
       });
@@ -184,80 +227,157 @@ export struct GmsRegisterSheet {
     }
   }
 
+  @Builder
+  private headerActionButtons() {
+    Flex({
+      wrap: FlexWrap.Wrap,
+      alignItems: ItemAlign.Center,
+      space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.XS, unit: LengthUnit.VP } }
+    }) {
+      Button(tr('填入 ID', 'Fill ID', this.appLang), { type: ButtonType.Normal })
+        .fontSize(FontSize.CAPTION)
+        .fontColor($r('sys.color.font_primary'))
+        .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .borderRadius(Radius.SM)
+        .height(30)
+        .padding({ left: Spacing.MD, right: Spacing.MD })
+        .enabled(this.gsfAndroidId.length > 0)
+        .opacity(this.gsfAndroidId.length > 0 ? 1.0 : 0.45)
+        .onClick(() => {
+          this.loadGsfId();
+          this.prefillGsfIdInWeb(true);
+        })
+
+      Button(tr('复制 ID', 'Copy ID', this.appLang), { type: ButtonType.Normal })
+        .fontSize(FontSize.CAPTION)
+        .fontColor($r('sys.color.font_primary'))
+        .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .borderRadius(Radius.SM)
+        .height(30)
+        .padding({ left: Spacing.MD, right: Spacing.MD })
+        .enabled(this.gsfAndroidId.length > 0)
+        .opacity(this.gsfAndroidId.length > 0 ? 1.0 : 0.45)
+        .onClick(() => { this.copyGsfId(); })
+
+      Button(tr('系统浏览器打开', 'Open in Browser', this.appLang), { type: ButtonType.Normal })
+        .fontSize(FontSize.CAPTION)
+        .fontColor($r('sys.color.font_primary'))
+        .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .borderRadius(Radius.SM)
+        .height(30)
+        .padding({ left: Spacing.MD, right: Spacing.MD })
+        .onClick(() => { this.openInSystemBrowser(); })
+    }
+  }
+
+  @Builder
+  private footerActionButtons() {
+    Flex({
+      wrap: FlexWrap.Wrap,
+      justifyContent: FlexAlign.End,
+      alignItems: ItemAlign.Center,
+      space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.XS, unit: LengthUnit.VP } }
+    }) {
+      Button(tr('关闭', 'Close', this.appLang), { type: ButtonType.Normal })
+        .fontSize(FontSize.BODY_MD)
+        .fontColor($r('sys.color.font_primary'))
+        .backgroundColor($r('sys.color.comp_background_tertiary'))
+        .borderRadius(Radius.SM)
+        .height(ControlSize.BTN_MD)
+        .padding({ left: Spacing.LG, right: Spacing.LG })
+        .onClick(() => { this.onClose(); })
+
+      Button(
+        this.refreshing
+          ? tr('正在刷新并重启...', 'Refreshing & restarting...', this.appLang)
+          : (this.isInstanceRunning
+            ? tr('已完成注册，刷新并重启', 'Registered — Refresh & Restart', this.appLang)
+            : tr('完成', 'Done', this.appLang)),
+        { type: ButtonType.Normal }
+      )
+        .fontSize(FontSize.BODY_MD)
+        .fontWeight(FontWeight.Medium)
+        .fontColor($r('sys.color.font_on_primary'))
+        .backgroundColor($r('sys.color.brand'))
+        .borderRadius(Radius.SM)
+        .height(ControlSize.BTN_MD)
+        .padding({ left: Spacing.XL, right: Spacing.XL })
+        .enabled(!this.refreshing)
+        .onClick(() => {
+          if (this.isInstanceRunning) {
+            this.handleCompleteRefresh();
+          } else {
+            this.onClose();
+          }
+        })
+    }
+  }
+
   build() {
     Column({ space: 0 }) {
-      // Header bar
-      Row({ space: Spacing.SM }) {
-        Column({ space: 2 }) {
-          Text('Google Play 官方设备认证向导')
-            .fontSize(FontSize.TITLE_SM)
-            .fontWeight(FontWeight.Medium)
-            .fontColor($r('sys.color.font_primary'))
-          Text(this.gsfAndroidId.length > 0
-            ? `本机 GSF 设备 ID：${this.gsfAndroidId}`
-            : '正在等待 Android 容器首次联网生成 GSF 设备 ID...')
-            .fontSize(FontSize.CAPTION)
-            .fontColor(this.gsfAndroidId.length > 0
-              ? $r('sys.color.font_emphasize')
-              : $r('sys.color.font_secondary'))
+      // Header bar (responsive wrap on compact widths)
+      Column({ space: Spacing.SM }) {
+        Row({ space: Spacing.SM }) {
+          Column({ space: 2 }) {
+            Text(tr('Google Play 设备认证向导', 'Google Play Device Registration', this.appLang))
+              .fontSize(FontSize.TITLE_SM)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_primary'))
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            Text(this.gsfAndroidId.length > 0
+              ? tr(`本机 GSF 设备 ID：${this.gsfAndroidId}`, `GSF Device ID: ${this.gsfAndroidId}`, this.appLang)
+              : tr('正在等待 Android 设备首次联网生成 GSF 设备 ID...', 'Waiting for Android device to generate GSF Device ID...', this.appLang))
+              .fontSize(FontSize.CAPTION)
+              .fontColor(this.gsfAndroidId.length > 0
+                ? $r('sys.color.font_emphasize')
+                : $r('sys.color.font_secondary'))
+              .maxLines(2)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+          }
+          .alignItems(HorizontalAlign.Start)
+          .layoutWeight(1)
+
+          if (!this.compactLayout) {
+            this.headerActionButtons()
+          }
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.xmark'))
+              .fontSize(IconSize.SM)
+              .fontColor([$r('sys.color.icon_secondary')])
+          }
+          .width(ControlSize.BTN_SM)
+          .height(ControlSize.BTN_SM)
+          .backgroundColor(Color.Transparent)
+          .hoverEffect(HoverEffect.Highlight)
+          .onClick(() => { this.onClose(); })
         }
-        .alignItems(HorizontalAlign.Start)
-        .layoutWeight(1)
+        .width('100%')
+        .alignItems(VerticalAlign.Center)
 
-        Button('填入 ID', { type: ButtonType.Normal })
-          .fontSize(FontSize.CAPTION)
-          .fontColor($r('sys.color.font_primary'))
-          .backgroundColor($r('sys.color.comp_background_tertiary'))
-          .borderRadius(Radius.SM)
-          .height(30)
-          .padding({ left: Spacing.MD, right: Spacing.MD })
-          .enabled(this.gsfAndroidId.length > 0)
-          .opacity(this.gsfAndroidId.length > 0 ? 1.0 : 0.45)
-          .onClick(() => {
-            this.loadGsfId();
-            this.prefillGsfIdInWeb(true);
-          })
-
-        Button('复制 ID', { type: ButtonType.Normal })
-          .fontSize(FontSize.CAPTION)
-          .fontColor($r('sys.color.font_primary'))
-          .backgroundColor($r('sys.color.comp_background_tertiary'))
-          .borderRadius(Radius.SM)
-          .height(30)
-          .padding({ left: Spacing.MD, right: Spacing.MD })
-          .enabled(this.gsfAndroidId.length > 0)
-          .opacity(this.gsfAndroidId.length > 0 ? 1.0 : 0.45)
-          .onClick(() => { this.copyGsfId(); })
-
-        Button('系统浏览器打开', { type: ButtonType.Normal })
-          .fontSize(FontSize.CAPTION)
-          .fontColor($r('sys.color.font_primary'))
-          .backgroundColor($r('sys.color.comp_background_tertiary'))
-          .borderRadius(Radius.SM)
-          .height(30)
-          .padding({ left: Spacing.MD, right: Spacing.MD })
-          .onClick(() => { this.openInSystemBrowser(); })
-
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.xmark'))
-            .fontSize(IconSize.SM)
-            .fontColor([$r('sys.color.icon_secondary')])
+        if (this.compactLayout) {
+          this.headerActionButtons()
         }
-        .width(ControlSize.BTN_SM)
-        .height(ControlSize.BTN_SM)
-        .backgroundColor(Color.Transparent)
-        .hoverEffect(HoverEffect.Highlight)
-        .onClick(() => { this.onClose(); })
       }
       .width('100%')
-      .padding({ left: Spacing.XL, right: Spacing.LG, top: Spacing.MD, bottom: Spacing.MD })
+      .padding({
+        left: this.compactLayout ? Spacing.LG : Spacing.XL,
+        right: Spacing.LG,
+        top: Spacing.MD,
+        bottom: Spacing.MD
+      })
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: { bottom: 0.6 }, color: $r('sys.color.comp_divider') })
-      .alignItems(VerticalAlign.Center)
+      .alignItems(HorizontalAlign.Start)
 
       // Concise 3-step banner
       Row({ space: Spacing.SM }) {
-        Text('① 在下方登录 Google 账号  →  ② 跳转认证页后会自动填入 GSF ID，请勾选人机验证并点「注册」  →  ③ 点击右下角刷新重启')
+        Text(tr(
+          '① 在下方登录 Google 账号  →  ② 跳转认证页后会自动填入 GSF ID，请勾选人机验证并点「注册」  →  ③ 点击右下角刷新重启',
+          '1. Sign in to Google below  →  2. GSF ID fills automatically; verify & click "Register"  →  3. Click Refresh & Restart',
+          this.appLang
+        ))
           .fontSize(FontSize.CAPTION)
           .fontColor($r('sys.color.font_secondary'))
           .layoutWeight(1)
@@ -269,7 +389,12 @@ export struct GmsRegisterSheet {
         }
       }
       .width('100%')
-      .padding({ left: Spacing.XL, right: Spacing.XL, top: Spacing.SM, bottom: Spacing.SM })
+      .padding({
+        left: this.compactLayout ? Spacing.LG : Spacing.XL,
+        right: this.compactLayout ? Spacing.LG : Spacing.XL,
+        top: Spacing.SM,
+        bottom: Spacing.SM
+      })
       .backgroundColor($r('sys.color.comp_background_secondary'))
       .border({ width: { bottom: 0.5 }, color: $r('sys.color.comp_divider') })
       .alignItems(VerticalAlign.Center)
@@ -299,46 +424,64 @@ export struct GmsRegisterSheet {
         .layoutWeight(1)
         .backgroundColor('#FFFFFF')
 
-      // Footer bar
-      Row({ space: Spacing.MD }) {
-        Text(this.prefilledOnce
-          ? '已自动预填 GSF ID：完成页面上的「注册」后，点击右侧按钮刷新 Play 服务并重启容器即可生效。'
-          : '提示：如果内嵌页加载较慢或已在系统浏览器登录谷歌账号，可点右上角「系统浏览器打开」完成注册后回来点刷新。')
-          .fontSize(FontSize.CAPTION)
-          .fontColor($r('sys.color.font_secondary'))
-          .layoutWeight(1)
+      // Footer bar (stacks cleanly on compact widths so nothing clips)
+      if (this.compactLayout) {
+        Column({ space: Spacing.SM }) {
+          Text(this.prefilledOnce
+            ? tr(
+                '已自动预填 GSF ID：完成页面上的「注册」后，点击下方按钮刷新 Play 服务并重启设备即可生效。',
+                'GSF ID prefilled: after clicking "Register" on the page, tap below to refresh Play Services and restart.',
+                this.appLang
+              )
+            : tr(
+                '提示：如果页面加载较慢或已在系统浏览器登录账号，可点上方「系统浏览器打开」完成注册后回来点刷新。',
+                'Tip: If the page loads slowly, tap "Open in Browser" above to register, then return here and refresh.',
+                this.appLang
+              ))
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_secondary'))
+            .width('100%')
 
-        Button('关闭', { type: ButtonType.Normal })
-          .fontSize(FontSize.BODY_MD)
-          .fontColor($r('sys.color.font_primary'))
-          .backgroundColor($r('sys.color.comp_background_tertiary'))
-          .borderRadius(Radius.SM)
-          .height(ControlSize.BTN_MD)
-          .padding({ left: Spacing.LG, right: Spacing.LG })
-          .onClick(() => { this.onClose(); })
+          Row() {
+            Blank()
+            this.footerActionButtons()
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .padding({ left: Spacing.LG, right: Spacing.LG, top: Spacing.MD, bottom: Spacing.MD })
+        .backgroundColor($r('sys.color.comp_background_primary'))
+        .border({ width: { top: 0.6 }, color: $r('sys.color.comp_divider') })
+      } else {
+        Flex({
+          wrap: FlexWrap.Wrap,
+          justifyContent: FlexAlign.SpaceBetween,
+          alignItems: ItemAlign.Center,
+          space: { main: { value: Spacing.MD, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+        }) {
+          Text(this.prefilledOnce
+            ? tr(
+                '已自动预填 GSF ID：完成页面上的「注册」后，点击右侧按钮刷新 Play 服务并重启设备即可生效。',
+                'GSF ID prefilled: after clicking "Register" on the page, click Refresh & Restart to apply.',
+                this.appLang
+              )
+            : tr(
+                '提示：如果内嵌页加载较慢或已在系统浏览器登录谷歌账号，可点右上角「系统浏览器打开」完成注册后回来点刷新。',
+                'Tip: If the embedded page loads slowly, use "Open in Browser" above to register, then return here and refresh.',
+                this.appLang
+              ))
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_secondary'))
+            .layoutWeight(1)
+            .constraintSize({ minWidth: 220 })
 
-        Button(this.refreshing ? '正在刷新并重启...' : (this.isInstanceRunning ? '已完成注册，刷新并重启' : '完成'), { type: ButtonType.Normal })
-          .fontSize(FontSize.BODY_MD)
-          .fontWeight(FontWeight.Medium)
-          .fontColor($r('sys.color.font_on_primary'))
-          .backgroundColor($r('sys.color.brand'))
-          .borderRadius(Radius.SM)
-          .height(ControlSize.BTN_MD)
-          .padding({ left: Spacing.XL, right: Spacing.XL })
-          .enabled(!this.refreshing)
-          .onClick(() => {
-            if (this.isInstanceRunning) {
-              this.handleCompleteRefresh();
-            } else {
-              this.onClose();
-            }
-          })
+          this.footerActionButtons()
+        }
+        .width('100%')
+        .padding({ left: Spacing.XL, right: Spacing.XL, top: Spacing.MD, bottom: Spacing.MD })
+        .backgroundColor($r('sys.color.comp_background_primary'))
+        .border({ width: { top: 0.6 }, color: $r('sys.color.comp_divider') })
       }
-      .width('100%')
-      .padding({ left: Spacing.XL, right: Spacing.XL, top: Spacing.MD, bottom: Spacing.MD })
-      .backgroundColor($r('sys.color.comp_background_primary'))
-      .border({ width: { top: 0.6 }, color: $r('sys.color.comp_divider') })
-      .alignItems(VerticalAlign.Center)
     }
     .width('100%')
     .height('100%')
