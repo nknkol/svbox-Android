@@ -92,8 +92,19 @@ struct TrayPanel {
     Column({ space: 8 }) {
       // Header
       Row({ space: 8 }) {
-        Circle({ width: 8, height: 8 })
-          .fill(this.snap.runningCount > 0 ? $r('sys.color.confirm') : $r('sys.color.icon_tertiary'))
+        Stack({ alignContent: Alignment.BottomEnd }) {
+          Image($r('app.media.startIcon'))
+            .width(26)
+            .height(26)
+            .objectFit(ImageFit.Contain)
+            .draggable(false)
+          Circle({ width: 8, height: 8 })
+            .fill(this.snap.runningCount > 0 ? $r('sys.color.confirm') : $r('sys.color.icon_tertiary'))
+            .stroke($r('sys.color.background_primary'))
+            .strokeWidth(1.5)
+        }
+        .width(26)
+        .height(26)
         Column({ space: 2 }) {
           Text(tr('SVBox 模拟器', 'SVBox Emulator', this.snap.lang))
             .fontSize(FontSize.BODY_LG)
