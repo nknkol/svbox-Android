@@ -414,7 +414,7 @@ export struct GlobalSettingsSheet {
             .fontColor($r('sys.color.font_primary'))
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Text(`${tr('Android 空间', 'Android Space', this.appLang)} · ${this.getLocalizedFormLabel()}`)
+          Text(`${tr('SVBox 模拟器', 'SVBox Emulator', this.appLang)} · ${this.getLocalizedFormLabel()}`)
             .fontSize(FontSize.MICRO)
             .fontColor($r('sys.color.font_tertiary'))
             .maxLines(1)

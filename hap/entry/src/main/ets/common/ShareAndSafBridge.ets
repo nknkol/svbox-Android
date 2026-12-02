@@ -404,7 +404,7 @@ function resolveIncomingTargetInstance(filesDir: string): DeviceInstance | undef
 }
 
 /**
- * HarmonyOS System Share (ohos.want.action.sendData) -> Android Space.
+ * HarmonyOS System Share (ohos.want.action.sendData) -> SVBox Emulator.
  * Routes APKs to installer, images/videos to Pictures/HarmonyShare,
  * other files to Download/HarmonyShare, and text/URLs to clipboard.
  */

@@ -78,7 +78,7 @@ class NotificationBridgeService {
           normal: {
             title: displayTitle,
             text: displayText,
-            additionalText: tr('Android 空间', 'Android Space'),
+            additionalText: tr('SVBox 模拟器', 'SVBox Emulator'),
           },
         },
         wantAgent: agent,

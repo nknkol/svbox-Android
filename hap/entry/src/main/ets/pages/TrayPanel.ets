@@ -95,7 +95,7 @@ struct TrayPanel {
         Circle({ width: 8, height: 8 })
           .fill(this.snap.runningCount > 0 ? $r('sys.color.confirm') : $r('sys.color.icon_tertiary'))
         Column({ space: 2 }) {
-          Text(tr('Android 空间', 'Android Space', this.snap.lang))
+          Text(tr('SVBox 模拟器', 'SVBox Emulator', this.snap.lang))
             .fontSize(FontSize.BODY_LG)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('sys.color.font_primary'))
