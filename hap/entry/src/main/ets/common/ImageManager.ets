@@ -24,6 +24,8 @@ export interface ImageDownloadProgress {
   detail: string;
 }
 
+export type ImageProgressListener = (p: ImageDownloadProgress) => void;
+
 interface MicrogApkEntry {
   fileName: string;
   url: string;
@@ -245,7 +247,9 @@ function writeTextFileSync(dstPath: string, content: string): void {
 class ImageManagerService {
   private activeReq: http.HttpRequest | undefined = undefined;
   private activeItemId: string = '';
+  private activeProgress: ImageDownloadProgress | null = null;
   private cancelRequested: boolean = false;
+  private progressListeners: Set<ImageProgressListener> = new Set<ImageProgressListener>();
 
   public isBusy(): boolean {
     return this.activeItemId.length > 0;
@@ -253,6 +257,48 @@ class ImageManagerService {
 
   public getActiveItemId(): string {
     return this.activeItemId;
+  }
+
+  public getActiveProgress(): ImageDownloadProgress | null {
+    if (!this.activeProgress || this.activeItemId.length === 0) {
+      return null;
+    }
+    return {
+      itemId: this.activeProgress.itemId,
+      phase: this.activeProgress.phase,
+      percent: this.activeProgress.percent,
+      receivedMb: this.activeProgress.receivedMb,
+      totalMb: this.activeProgress.totalMb,
+      detail: this.activeProgress.detail,
+    };
+  }
+
+  public addProgressListener(listener: ImageProgressListener): void {
+    this.progressListeners.add(listener);
+  }
+
+  public removeProgressListener(listener: ImageProgressListener): void {
+    this.progressListeners.delete(listener);
+  }
+
+  private publishProgress(
+    p: ImageDownloadProgress,
+    onProgress?: (p: ImageDownloadProgress) => void
+  ): void {
+    const isTerminal: boolean = p.phase === 'done' || p.phase === 'error' || p.phase === 'cancelled';
+    this.activeProgress = isTerminal ? null : p;
+    if (onProgress) {
+      try {
+        onProgress(p);
+      } catch (_e) {
+      }
+    }
+    this.progressListeners.forEach((cb: ImageProgressListener): void => {
+      try {
+        cb(p);
+      } catch (_e) {
+      }
+    });
   }
 
   public cancelActiveDownload(): void {
@@ -825,6 +871,52 @@ class ImageManagerService {
     this.activeItemId = itemId;
     this.cancelRequested = false;
 
+    let terminalEmitted: boolean = false;
+    const emit = (p: ImageDownloadProgress): void => {
+      if (p.phase === 'done' || p.phase === 'error' || p.phase === 'cancelled') {
+        terminalEmitted = true;
+      }
+      this.publishProgress(p, onProgress);
+    };
+
+    emit({
+      itemId: itemId,
+      phase: 'downloading',
+      percent: 5,
+      receivedMb: 0,
+      totalMb: 0,
+      detail: tr('正在准备导入本地安装包...', 'Preparing local package import...'),
+    });
+
+    let res: string = 'ERR:Unknown';
+    try {
+      res = await this.importLocalFirmwareImpl(itemId, srcUri, filesDir, emit);
+      return res;
+    } finally {
+      if (!terminalEmitted) {
+        emit({
+          itemId: itemId,
+          phase: res === 'OK' ? 'done' : (res === 'CANCELLED' ? 'cancelled' : 'error'),
+          percent: res === 'OK' ? 100 : 0,
+          receivedMb: 0,
+          totalMb: 0,
+          detail: res === 'OK'
+            ? tr('本地导入完成', 'Local import completed')
+            : res.replace('ERR:', ''),
+        });
+      }
+      this.activeItemId = '';
+      this.activeProgress = null;
+      this.cancelRequested = false;
+    }
+  }
+
+  private async importLocalFirmwareImpl(
+    itemId: string,
+    srcUri: string,
+    filesDir: string,
+    onProgress: (p: ImageDownloadProgress) => void
+  ): Promise<string> {
     const lowerUri: string = srcUri.toLowerCase();
     const isZipUri: boolean = lowerUri.endsWith('.zip');
     const isApkUri: boolean = lowerUri.endsWith('.apk');
@@ -902,8 +994,6 @@ class ImageManagerService {
         try { fileIo.unlinkSync(tmpArchive); } catch (_e3) {}
         await native.deleteManagedPathAsync(stageDir);
         return `ERR:${tr(`本地导入失败：${formatErrorMsg(e)}`, `Local import failed: ${formatErrorMsg(e)}`)}`;
-      } finally {
-        this.activeItemId = '';
       }
     }
 
@@ -1011,8 +1101,6 @@ class ImageManagerService {
         try { fileIo.unlinkSync(tmpArchive); } catch (_e3) {}
         await native.deleteManagedPathAsync(stageDir);
         return `ERR:${tr(`本地导入失败：${formatErrorMsg(e)}`, `Local import failed: ${formatErrorMsg(e)}`)}`;
-      } finally {
-        this.activeItemId = '';
       }
     }
 
@@ -1074,8 +1162,6 @@ class ImageManagerService {
     } catch (e) {
       try { fileIo.unlinkSync(tmpArchive); } catch (_e2) {}
       return `ERR:${tr(`本地导入失败：${formatErrorMsg(e)}`, `Local import failed: ${formatErrorMsg(e)}`)}`;
-    } finally {
-      this.activeItemId = '';
     }
   }
 
@@ -1092,8 +1178,85 @@ class ImageManagerService {
     this.activeItemId = itemId;
     this.cancelRequested = false;
 
+    let terminalEmitted: boolean = false;
+    const emit = (p: ImageDownloadProgress): void => {
+      if (p.phase === 'done' || p.phase === 'error' || p.phase === 'cancelled') {
+        terminalEmitted = true;
+      }
+      this.publishProgress(p, onProgress);
+    };
+
+    emit({
+      itemId: itemId,
+      phase: 'downloading',
+      percent: 0,
+      receivedMb: 0,
+      totalMb: 0,
+      detail: tr('正在连接高速下载节点...', 'Connecting to high-speed mirror...'),
+    });
+
+    let res: string = 'ERR:Unknown';
     try {
-      if (itemId === 'redroid14') {
+      res = await this.downloadAndInstallImpl(itemId, filesDir, androidDir, keepArchive, emit);
+      return res;
+    } catch (e) {
+      const msg: string = formatErrorMsg(e);
+      if (msg.indexOf('CANCELLED') >= 0 || this.cancelRequested) {
+        res = 'CANCELLED';
+        emit({
+          itemId: itemId,
+          phase: 'cancelled',
+          percent: 0,
+          receivedMb: 0,
+          totalMb: 0,
+          detail: tr('已取消下载', 'Download cancelled'),
+        });
+        return res;
+      }
+      const isGmsItem: boolean = itemId === 'gms_full' || itemId === 'gms_microg';
+      const friendlyMsg: string = isGmsItem
+        ? tr(`${msg}（若国内网络无法直连，请点击「从本地导入」载入已下载的扩展包）`, `${msg} (If blocked by network, use "Import Local" instead)`)
+        : msg;
+      res = `ERR:${friendlyMsg}`;
+      emit({
+        itemId: itemId,
+        phase: 'error',
+        percent: 0,
+        receivedMb: 0,
+        totalMb: 0,
+        detail: tr(`下载失败：${friendlyMsg}`, `Download failed: ${friendlyMsg}`),
+      });
+      return res;
+    } finally {
+      if (!terminalEmitted) {
+        emit({
+          itemId: itemId,
+          phase: res === 'OK' ? 'done' : (res === 'CANCELLED' ? 'cancelled' : 'error'),
+          percent: res === 'OK' ? 100 : 0,
+          receivedMb: 0,
+          totalMb: 0,
+          detail: res === 'OK'
+            ? tr('下载与安装完成', 'Download and installation completed')
+            : (res === 'CANCELLED'
+              ? tr('已取消下载', 'Download cancelled')
+              : res.replace('ERR:', '')),
+        });
+      }
+      this.activeItemId = '';
+      this.activeProgress = null;
+      this.activeReq = undefined;
+      this.cancelRequested = false;
+    }
+  }
+
+  private async downloadAndInstallImpl(
+    itemId: string,
+    filesDir: string,
+    androidDir: string,
+    keepArchive: boolean,
+    onProgress: (p: ImageDownloadProgress) => void
+  ): Promise<string> {
+    if (itemId === 'redroid14') {
         return await this.downloadRedroidOciImage(
           'redroid14',
           REDROID14_64_REPO,
@@ -1340,37 +1503,6 @@ class ImageManagerService {
       }
 
       return `ERR:${tr('不支持的固件类型', 'Unsupported firmware type')}`;
-    } catch (e) {
-      const msg: string = formatErrorMsg(e);
-      if (msg.indexOf('CANCELLED') >= 0 || this.cancelRequested) {
-        onProgress({
-          itemId: itemId,
-          phase: 'cancelled',
-          percent: 0,
-          receivedMb: 0,
-          totalMb: 0,
-          detail: tr('已取消下载', 'Download cancelled'),
-        });
-        return 'CANCELLED';
-      }
-      const isGmsItem: boolean = itemId === 'gms_full' || itemId === 'gms_microg';
-      const friendlyMsg: string = isGmsItem
-        ? tr(`${msg}（若国内网络无法直连，请点击「从本地导入」载入已下载的扩展包）`, `${msg} (If blocked by network, use "Import Local" instead)`)
-        : msg;
-      onProgress({
-        itemId: itemId,
-        phase: 'error',
-        percent: 0,
-        receivedMb: 0,
-        totalMb: 0,
-        detail: tr(`下载失败：${friendlyMsg}`, `Download failed: ${friendlyMsg}`),
-      });
-      return `ERR:${friendlyMsg}`;
-    } finally {
-      this.activeItemId = '';
-      this.activeReq = undefined;
-      this.cancelRequested = false;
-    }
   }
 
   public async deleteArchive(status: ImageItemStatus): Promise<boolean> {

@@ -19,6 +19,7 @@ import {
   isWcmNativeTestAvailable,
   isSystemFreeformWindow,
   requiresSameAspectResolution,
+  ENABLE_PHONE_FORT_UI,
   supportsFreeformAppWindow,
   supportsMultiOpenWall
 } from '../common/DeviceProfile';
@@ -1378,8 +1379,8 @@ export struct DeviceSettingsSheet {
       .border({ width: 0.6, color: $r('sys.color.comp_divider') })
       .alignItems(HorizontalAlign.Start)
 
-      // 32-bit App Compatibility Acceleration Panel (PC / Tablet 32/64-bit mode only; hidden in Phone 64-bit-only mode)
-      if (!isPhoneStandaloneOnlyMode(this.hostCap)) {
+      // 32-bit App Compatibility Acceleration Panel (enabled uniformly on both Phone and PC in Native Mode)
+      if (!ENABLE_PHONE_FORT_UI || !isPhoneStandaloneOnlyMode(this.hostCap)) {
       Column({ space: Spacing.MD }) {
         Row({ space: Spacing.SM }) {
           Text(tr('32 位应用加速引擎', '32-bit App Accelerator', this.appLang))
@@ -1718,47 +1719,49 @@ export struct DeviceSettingsSheet {
             this.onOpenBenchmark();
           })
 
-          Button({ type: ButtonType.Capsule }) {
-            Row({ space: Spacing.XS + 2 }) {
-              SymbolGlyph($r('sys.symbol.bolt_fill'))
-                .fontSize(IconSize.XS)
-                .fontColor([$r('sys.color.icon_emphasize')])
-              Text(tr('应用预编译加速', 'App Precompile (AOT)', this.appLang))
-                .fontSize(FontSize.CAPTION)
-                .fontWeight(FontWeight.Medium)
-                .fontColor($r('sys.color.font_emphasize'))
+          if (ENABLE_PHONE_FORT_UI) {
+            Button({ type: ButtonType.Capsule }) {
+              Row({ space: Spacing.XS + 2 }) {
+                SymbolGlyph($r('sys.symbol.bolt_fill'))
+                  .fontSize(IconSize.XS)
+                  .fontColor([$r('sys.color.icon_emphasize')])
+                Text(tr('应用预编译加速', 'App Precompile (AOT)', this.appLang))
+                  .fontSize(FontSize.CAPTION)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.font_emphasize'))
+              }
             }
-          }
-          .height(ControlSize.BTN_SM)
-          .padding({ left: Spacing.MD, right: Spacing.MD })
-          .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
-          .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-          .onClick(() => {
-            this.onOpenAotPrecompile();
-          })
+            .height(ControlSize.BTN_SM)
+            .padding({ left: Spacing.MD, right: Spacing.MD })
+            .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+            .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+            .onClick(() => {
+              this.onOpenAotPrecompile();
+            })
 
-          if (!isPhoneStandaloneOnlyMode()) {
-            Button(
-              this.showAdvancedEngine
-                ? tr('收起高级引擎选项', 'Hide Advanced Engine Options', this.appLang)
-                : tr('高级引擎选项（开发者）', 'Advanced Engine (Dev)', this.appLang),
-              { type: ButtonType.Capsule }
-            )
-              .height(ControlSize.BTN_SM)
-              .padding({ left: Spacing.MD, right: Spacing.MD })
-              .fontSize(FontSize.CAPTION)
-              .fontColor($r('sys.color.font_secondary'))
-              .backgroundColor($r('sys.color.comp_background_tertiary'))
-              .onClick(() => {
-                this.animateOption(() => {
-                  this.showAdvancedEngine = !this.showAdvancedEngine;
-                });
-              })
+            if (!isPhoneStandaloneOnlyMode()) {
+              Button(
+                this.showAdvancedEngine
+                  ? tr('收起高级引擎选项', 'Hide Advanced Engine Options', this.appLang)
+                  : tr('高级引擎选项（开发者）', 'Advanced Engine (Dev)', this.appLang),
+                { type: ButtonType.Capsule }
+              )
+                .height(ControlSize.BTN_SM)
+                .padding({ left: Spacing.MD, right: Spacing.MD })
+                .fontSize(FontSize.CAPTION)
+                .fontColor($r('sys.color.font_secondary'))
+                .backgroundColor($r('sys.color.comp_background_tertiary'))
+                .onClick(() => {
+                  this.animateOption(() => {
+                    this.showAdvancedEngine = !this.showAdvancedEngine;
+                  });
+                })
+            }
           }
         }
         .width('100%')
 
-        if (this.showAdvancedEngine || isPhoneStandaloneOnlyMode()) {
+        if (ENABLE_PHONE_FORT_UI && (this.showAdvancedEngine || isPhoneStandaloneOnlyMode())) {
           Divider().color($r('sys.color.comp_divider')).opacity(0.35)
 
           Flex({
@@ -1836,8 +1839,8 @@ export struct DeviceSettingsSheet {
         Text(
           !supportsFreeformAppWindow(this.hostCap)
             ? tr(
-                '手机模式当前固定使用「传统模拟器（独立窗口）」运行完整安卓桌面，自由窗口与融合多窗模式将在后续版本开放。',
-                'Phone Mode currently runs in Traditional Emulator (Standalone Window) mode only. Freeform and Fusion windows will open in a future release.',
+                '当前设备形态使用「传统模拟器（独立窗口）」运行完整安卓桌面。',
+                'This device form factor runs a full Android desktop in Traditional Emulator (Standalone Window) mode.',
                 this.appLang
               )
             : (this.draftRunMode === 'multiwindow'
@@ -3016,7 +3019,7 @@ export struct DeviceSettingsSheet {
             (this.draftGpuMode === 'vulkan' ? tr('（硬件加速）', ' (Hardware)', this.appLang) : ''),
           compact: this.isCompact()
         })
-        if (!isPhoneStandaloneOnlyMode(this.hostCap)) {
+        if (!ENABLE_PHONE_FORT_UI || !isPhoneStandaloneOnlyMode(this.hostCap)) {
           Divider().color($r('sys.color.comp_divider')).opacity(0.3)
           SettingsDiagRow({
             label: tr('32 位加速', '32-bit Engine', this.appLang),

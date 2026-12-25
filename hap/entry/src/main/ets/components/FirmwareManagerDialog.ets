@@ -9,11 +9,12 @@ import {
   Radius,
   Spacing
 } from '../common/DesignTokens';
-import { getHostCapability, isPhoneStandaloneOnlyMode } from '../common/DeviceProfile';
+import { ENABLE_PHONE_FORT_UI, getHostCapability, isPhoneStandaloneOnlyMode } from '../common/DeviceProfile';
 import { getAppLang, tr } from '../common/I18n';
 import {
   ImageDownloadProgress,
   ImageItemStatus,
+  ImageProgressListener,
   imageManager
 } from '../common/ImageManager';
 import { DeviceInstance, formatDiskSize, normalizeBaseImageId } from '../model/InstanceModel';
@@ -256,10 +257,52 @@ export struct FirmwareManagerSheet {
   @State private totalMb: number = 0;
   @State private detailText: string = '';
   @State private isPhoneHspMode: boolean = false;
+  private isAlive: boolean = true;
+  private localTaskActive: boolean = false;
+  private progressListener: ImageProgressListener = (p: ImageDownloadProgress): void => {
+    this.applyProgressUpdate(p);
+  };
 
   aboutToAppear(): void {
-    this.isPhoneHspMode = isPhoneStandaloneOnlyMode(getHostCapability(this.filesDir));
+    this.isAlive = true;
+    this.isPhoneHspMode = ENABLE_PHONE_FORT_UI && isPhoneStandaloneOnlyMode(getHostCapability(this.filesDir));
+    const cur: ImageDownloadProgress | null = imageManager.getActiveProgress();
+    if (cur !== null) {
+      this.activeId = cur.itemId;
+      this.progressPct = cur.percent;
+      this.receivedMb = cur.receivedMb;
+      this.totalMb = cur.totalMb;
+      this.detailText = cur.detail;
+    }
+    imageManager.addProgressListener(this.progressListener);
     this.refreshStatuses();
+  }
+
+  aboutToDisappear(): void {
+    this.isAlive = false;
+    imageManager.removeProgressListener(this.progressListener);
+  }
+
+  private applyProgressUpdate(p: ImageDownloadProgress): void {
+    if (!this.isAlive) return;
+    const isTerminal: boolean = p.phase === 'done' || p.phase === 'error' || p.phase === 'cancelled';
+    if (isTerminal) {
+      this.activeId = '';
+      this.progressPct = p.phase === 'done' ? 100 : 0;
+      this.receivedMb = p.receivedMb;
+      this.totalMb = p.totalMb;
+      this.detailText = p.detail;
+      if (!this.localTaskActive) {
+        this.refreshStatuses();
+        this.onFirmwareChanged();
+      }
+      return;
+    }
+    this.activeId = p.itemId;
+    this.progressPct = p.percent;
+    this.receivedMb = p.receivedMb;
+    this.totalMb = p.totalMb;
+    this.detailText = p.detail;
   }
 
   private countDevicesUsing(itemId: string): number {
@@ -295,7 +338,8 @@ export struct FirmwareManagerSheet {
   }
 
   private async handleDownload(itemId: string): Promise<void> {
-    if (this.filesDir.length === 0 || this.activeId.length > 0) return;
+    if (this.filesDir.length === 0 || this.activeId.length > 0 || imageManager.isBusy()) return;
+    this.localTaskActive = true;
     this.activeId = itemId;
     this.progressPct = 0;
     this.receivedMb = 0;
@@ -307,16 +351,14 @@ export struct FirmwareManagerSheet {
       this.filesDir,
       this.androidDir,
       false,
-      (p: ImageDownloadProgress): void => {
-        this.progressPct = p.percent;
-        this.receivedMb = p.receivedMb;
-        this.totalMb = p.totalMb;
-        this.detailText = p.detail;
-      }
+      (_p: ImageDownloadProgress): void => {}
     );
 
-    this.activeId = '';
-    await this.refreshStatuses();
+    this.localTaskActive = false;
+    if (this.isAlive) {
+      this.activeId = '';
+      await this.refreshStatuses();
+    }
     this.onFirmwareChanged();
 
     if (res === 'OK') {
@@ -332,7 +374,7 @@ export struct FirmwareManagerSheet {
   }
 
   private async handleImportLocal(itemId: string): Promise<void> {
-    if (this.filesDir.length === 0 || this.activeId.length > 0) return;
+    if (this.filesDir.length === 0 || this.activeId.length > 0 || imageManager.isBusy()) return;
     try {
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
@@ -351,6 +393,7 @@ export struct FirmwareManagerSheet {
       if (!uris || uris.length === 0 || !uris[0]) {
         return;
       }
+      this.localTaskActive = true;
       this.activeId = itemId;
       this.progressPct = 5;
       this.receivedMb = 0;
@@ -362,15 +405,13 @@ export struct FirmwareManagerSheet {
         itemId,
         uris[0],
         this.filesDir,
-        (p: ImageDownloadProgress): void => {
-          this.progressPct = p.percent;
-          this.receivedMb = p.receivedMb;
-          this.totalMb = p.totalMb;
-          this.detailText = p.detail;
-        }
+        (_p: ImageDownloadProgress): void => {}
       );
-      this.activeId = '';
-      await this.refreshStatuses();
+      this.localTaskActive = false;
+      if (this.isAlive) {
+        this.activeId = '';
+        await this.refreshStatuses();
+      }
       this.onFirmwareChanged();
       if (res === 'OK') {
         this.onToast((isGmsFull || isMicrog)
@@ -380,7 +421,10 @@ export struct FirmwareManagerSheet {
         this.onToast(res.replace('ERR:', ''));
       }
     } catch (e) {
-      this.activeId = '';
+      this.localTaskActive = false;
+      if (this.isAlive) {
+        this.activeId = '';
+      }
       this.onToast(tr(`选择文件失败：${String(e)}`, `Failed to pick file: ${String(e)}`, this.appLang));
     }
   }

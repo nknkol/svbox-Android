@@ -52,23 +52,31 @@ export function isWcmNativeTestAvailable(cap?: HostCapabilityInfo | null): boole
 }
 
 /**
- * Returns true when running in Phone Mode:
- * - Built as the Phone target (`cap.phoneTargetBuild === true`, including phoneLocal test builds), OR
- * - Running on a HarmonyOS phone or foldable form factor.
- * Phone Mode is currently restricted to Traditional Emulator Standalone Window mode
- * (Freeform / Fusion app windows will open in a future release).
+ * Central UI feature flag for legacy 0-WCM Phone FORT / AOT Precompile / Mode-Switch controls.
+ * Kept false while both Phone (GitCode) and PC (AppGallery) editions run unified Native Mode.
+ */
+export const ENABLE_PHONE_FORT_UI: boolean = false;
+
+/**
+ * Returns true when running in Phone Standalone Window form factor:
+ * - On HarmonyOS phone or foldable hardware, OR
+ * - When ENABLE_PHONE_FORT_UI is enabled and built as the Phone target.
+ * Phone form factor stays on Traditional Emulator Standalone Window mode
+ * (Freeform / Fusion app windows are reserved for PC / Tablet).
  */
 export function isPhoneStandaloneOnlyMode(cap?: HostCapabilityInfo | null): boolean {
   if (cap && cap.phoneTargetBuild !== undefined) {
     cachedPhoneTargetBuild = cap.phoneTargetBuild === true;
     AppStorage.setOrCreate<boolean>('phoneTargetBuild', cachedPhoneTargetBuild);
   }
-  if (cachedPhoneTargetBuild === true) {
-    return true;
-  }
-  const stored: boolean | undefined = AppStorage.get<boolean>('phoneTargetBuild');
-  if (stored === true) {
-    return true;
+  if (ENABLE_PHONE_FORT_UI) {
+    if (cachedPhoneTargetBuild === true) {
+      return true;
+    }
+    const stored: boolean | undefined = AppStorage.get<boolean>('phoneTargetBuild');
+    if (stored === true) {
+      return true;
+    }
   }
   const form: DeviceFormFactor = getDeviceFormFactor();
   return form === 'phone' || form === 'foldable';
@@ -288,6 +296,9 @@ export function formatPerfTierLabel(_tier: string, lang?: string): string {
 }
 
 export function formatExecutionTierBadge(cap: HostCapabilityInfo | null | undefined, lang?: string): string {
+  if (!ENABLE_PHONE_FORT_UI) {
+    return tr('原生模式', 'Native Mode', lang);
+  }
   const tier: string = cap?.executionTier ?? '';
   if (tier === 'no_accel') {
     return tr('无加速（纯解释）', 'No-Accel', lang);

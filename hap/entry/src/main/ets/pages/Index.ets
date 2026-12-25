@@ -54,6 +54,7 @@ import {
   supportsConcurrentRunning,
   supportsFreeformAppWindow,
   supportsMultiInstance,
+  ENABLE_PHONE_FORT_UI,
   supportsMultiOpenWall,
   useIntegratedWorkbench
 } from '../common/DeviceProfile';
@@ -79,7 +80,7 @@ import { BenchmarkSheet } from '../components/BenchmarkDialog';
 import { AotPrecompileSheet } from '../components/AotPrecompileDialog';
 import { MultiOpenWallView } from '../components/MultiOpenWallView';
 import { checkPhoneRuntimeInstalled, fetchPhoneRuntimeModule, PhoneRuntimeDownloadProgress } from '../common/PhoneRuntimeHelper';
-import { imageManager } from '../common/ImageManager';
+import { ImageDownloadProgress, ImageProgressListener, imageManager } from '../common/ImageManager';
 import { daemonClient, DaemonRuntimeStatus } from '../common/DaemonClient';
 import { backgroundKeepAlive } from '../common/BackgroundKeepAlive';
 import { notificationBridge } from '../common/NotificationBridge';
@@ -192,6 +193,16 @@ struct Index {
   @State private fwHighlightId: string = '';
   @State private fwPromptDeviceName: string = '';
   @State private fwEpoch: number = 0;
+  @State private activeFwDownload: ImageDownloadProgress | null = null;
+  private fwProgressListener: ImageProgressListener = (p: ImageDownloadProgress): void => {
+    const isTerminal: boolean = p.phase === 'done' || p.phase === 'error' || p.phase === 'cancelled';
+    if (isTerminal) {
+      this.activeFwDownload = null;
+      this.fwEpoch += 1;
+    } else {
+      this.activeFwDownload = p;
+    }
+  };
 
   // Integrated Apps Center State
   @State private iconsDir: string = '';
@@ -705,6 +716,8 @@ struct Index {
     this.sortBy = gs.sortBy;
     this.viewMode = gs.viewMode;
     this.hostCap = getHostCapability(filesDir);
+    this.activeFwDownload = imageManager.getActiveProgress();
+    imageManager.addProgressListener(this.fwProgressListener);
     this.reloadInstances(false);
 
     this.iconsDir = native.getIconsDir();
@@ -765,19 +778,8 @@ struct Index {
         dirty = true;
       }
       const reqExecMode: string | undefined = AppStorage.get<string>('requestedExecutionMode');
-      if (reqExecMode === 'native' || reqExecMode === 'native_wcm' || reqExecMode === 'wcm' ||
-          reqExecMode === 'hybrid_jit' ||
-          reqExecMode === 'no_accel' || reqExecMode === 'interpreter' || reqExecMode === 'no_jit' ||
-          reqExecMode === 'auto' || reqExecMode === 'tier1_native' ||
-          reqExecMode === 'tier1s_signed_hsp' ||
-          reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache' ||
-          reqExecMode === 'tier3_zero_jit') {
-        primary.executionMode = (reqExecMode === 'native_wcm' || reqExecMode === 'wcm')
-          ? 'native_wcm'
-          : ((reqExecMode === 'no_accel' || reqExecMode === 'interpreter' || reqExecMode === 'no_jit')
-            ? 'no_accel'
-            : ((reqExecMode === 'hybrid_jit' || reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache')
-              ? 'hybrid_jit' : 'native'));
+      if (reqExecMode && reqExecMode.length > 0) {
+        primary.executionMode = 'native';
         AppStorage.setOrCreate<string>('requestedExecutionMode', '');
         dirty = true;
       }
@@ -857,6 +859,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    imageManager.removeProgressListener(this.fwProgressListener);
     if (this.pollTimer !== -1) {
       clearInterval(this.pollTimer);
       this.pollTimer = -1;
@@ -915,19 +918,8 @@ struct Index {
             AppStorage.setOrCreate<string>('requestedSyscallMode', '');
           }
           const reqExecMode: string | undefined = AppStorage.get<string>('requestedExecutionMode');
-          if (reqExecMode === 'native' || reqExecMode === 'native_wcm' || reqExecMode === 'wcm' ||
-              reqExecMode === 'hybrid_jit' ||
-              reqExecMode === 'no_accel' || reqExecMode === 'interpreter' || reqExecMode === 'no_jit' ||
-              reqExecMode === 'auto' || reqExecMode === 'tier1_native' ||
-              reqExecMode === 'tier1s_signed_hsp' ||
-              reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache' ||
-              reqExecMode === 'tier3_zero_jit') {
-            target.executionMode = (reqExecMode === 'native_wcm' || reqExecMode === 'wcm')
-              ? 'native_wcm'
-              : ((reqExecMode === 'no_accel' || reqExecMode === 'interpreter' || reqExecMode === 'no_jit')
-                ? 'no_accel'
-                : ((reqExecMode === 'hybrid_jit' || reqExecMode === 'tier2_wasm_jit' || reqExecMode === 'tier2_wasm_nocache')
-                  ? 'hybrid_jit' : 'native'));
+          if (reqExecMode && reqExecMode.length > 0) {
+            target.executionMode = 'native';
             AppStorage.setOrCreate<string>('requestedExecutionMode', '');
           }
           const reqDiskGb: number | undefined = AppStorage.get<number>('requestedDiskLimitGb');
@@ -1037,6 +1029,7 @@ struct Index {
       this.gpuRenderer = st.gpuRenderer;
       if (st.running) {
         this.statusText = localizeRuntimeStatus(st.status, st.running, st.wmAgentReady, st.paused, this.appLang);
+        if (ENABLE_PHONE_FORT_UI) {
         try {
           const targetAotId: string = st.instanceId.length > 0 ? st.instanceId : this.activeInstanceId;
           const daemonAotRaw: string = this.readDaemonAotStatusJson(targetAotId);
@@ -1086,6 +1079,9 @@ struct Index {
             }
           }
         } catch (_hjErr) {
+        }
+        } else {
+          this.aotPrecompileActive = false;
         }
       } else if (this.daemonStatuses.length > 0) {
         this.statusText = tr(
@@ -1295,17 +1291,21 @@ struct Index {
 
       const res: string = await native.daemonInstallApkAsync(targetId, guestStagePath);
       if (res === 'OK') {
-        this.showToast(tr('离线 APK 安装成功，正在后台预编译加速缓存...', 'APK installed, precompiling AOT cache in background...', this.appLang));
-        try {
-          const trigPath: string = `${this.getSandboxTempDir()}/svbox-inst-${targetId}/ipc/aot_trigger.cmd`;
-          const tf: fileIo.File = fileIo.openSync(trigPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+        if (ENABLE_PHONE_FORT_UI) {
+          this.showToast(tr('离线 APK 安装成功，正在后台预编译加速缓存...', 'APK installed, precompiling AOT cache in background...', this.appLang));
           try {
-            fileIo.writeSync(tf.fd, 'compile-all\n');
-          } finally {
-            fileIo.closeSync(tf);
+            const trigPath: string = `${this.getSandboxTempDir()}/svbox-inst-${targetId}/ipc/aot_trigger.cmd`;
+            const tf: fileIo.File = fileIo.openSync(trigPath, fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY);
+            try {
+              fileIo.writeSync(tf.fd, 'compile-all\n');
+            } finally {
+              fileIo.closeSync(tf);
+            }
+          } catch (_aotErr) {
+            try { native.sendAotControlCommand('compile-all'); } catch (_e2) {}
           }
-        } catch (_aotErr) {
-          try { native.sendAotControlCommand('compile-all'); } catch (_e2) {}
+        } else {
+          this.showToast(tr('离线 APK 安装成功', 'APK installed successfully', this.appLang));
         }
         await this.refreshApps(true);
       } else {
@@ -1648,8 +1648,8 @@ struct Index {
   }
 
   private startDeviceInstance(inst: DeviceInstance, bootMode: string): void {
-    // 0a. On phone target, ensure on-demand `android14_core` HSP runtime is installed before booting
-    if (!this.isInstanceRunning(inst) && getDeviceFormFactor() === 'phone') {
+    // 0a. Legacy AppGallery on-demand `android14_core` HSP runtime check (hidden in unified Native Mode)
+    if (ENABLE_PHONE_FORT_UI && !this.isInstanceRunning(inst) && getDeviceFormFactor() === 'phone') {
       const rtStatus = checkPhoneRuntimeInstalled();
       if (!rtStatus.installed) {
         if (this.phoneRuntimeFetching) {
@@ -2238,13 +2238,15 @@ struct Index {
           : tr('60Hz 省电', '60Hz Power Saving', this.appLang)
       })
         .onClick(() => { this.setAppRefreshRate(app, 60); })
-      MenuItem({
-        content: tr('⚡ 预编译加速此应用', '⚡ Precompile This App (AOT)', this.appLang)
-      })
-        .onClick(() => {
-          const targetInst: DeviceInstance | undefined = this.getInstanceById(this.resolveAppsDaemonId()) ?? this.instances[0];
-          this.openAotPrecompileSheet(targetInst, app.packageName, app.label || app.packageName);
+      if (ENABLE_PHONE_FORT_UI) {
+        MenuItem({
+          content: tr('⚡ 预编译加速此应用', '⚡ Precompile This App (AOT)', this.appLang)
         })
+          .onClick(() => {
+            const targetInst: DeviceInstance | undefined = this.getInstanceById(this.resolveAppsDaemonId()) ?? this.instances[0];
+            this.openAotPrecompileSheet(targetInst, app.packageName, app.label || app.packageName);
+          })
+      }
     }
   }
 
@@ -2782,10 +2784,12 @@ struct Index {
           this.editingInstance = inst;
           this.showBenchmarkSheet = true;
         })
-      MenuItem({ content: tr('应用预编译加速...', 'App Precompile (AOT)...', this.appLang) })
-        .onClick(() => {
-          this.openAotPrecompileSheet(inst);
-        })
+      if (ENABLE_PHONE_FORT_UI) {
+        MenuItem({ content: tr('应用预编译加速...', 'App Precompile (AOT)...', this.appLang) })
+          .onClick(() => {
+            this.openAotPrecompileSheet(inst);
+          })
+      }
       if (inst.gmsMode === 'full') {
         MenuItem({ content: tr('Google 认证向导（GSF ID）', 'Google Certification (GSF ID)', this.appLang) })
           .onClick(() => {
@@ -3645,22 +3649,13 @@ struct Index {
                 .onClick(() => {
                   this.showSharedPoolSheet = true;
                 })
-                .bindSheet($$this.showSharedPoolSheet, this.sharedPoolSheetBuilder(), {
-                  preferType: this.computeSheetType(),
-                  width: this.computeSheetWidth(760),
-                  height: this.computeSheetHeight(620),
-                  blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-                  dragBar: false,
-                  showClose: false,
-                  shadow: ShadowStyle.OUTER_DEFAULT_LG
-                })
 
                 Button({ type: ButtonType.Capsule }) {
                   Row({ space: 4 }) {
                     SymbolGlyph($r('sys.symbol.cloud_and_arrow_down'))
                       .fontSize(IconSize.XS + 2)
                       .fontColor([$r('sys.color.icon_emphasize')])
-                    Text(isPhoneStandaloneOnlyMode(this.hostCap)
+                    Text((ENABLE_PHONE_FORT_UI && isPhoneStandaloneOnlyMode(this.hostCap))
                       ? tr('GMS', 'GMS', this.appLang)
                       : tr('固件', 'Firmware', this.appLang))
                       .fontSize(FontSize.CAPTION)
@@ -3675,18 +3670,6 @@ struct Index {
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
                 .onClick(() => {
                   this.openFirmwareSheet('', '');
-                })
-                .bindSheet($$this.showFirmwareSheet, this.firmwareSheetBuilder(), {
-                  preferType: this.computeSheetType(),
-                  width: this.computeSheetWidth(640),
-                  height: this.computeSheetHeight(560),
-                  blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-                  dragBar: false,
-                  showClose: false,
-                  shadow: ShadowStyle.OUTER_DEFAULT_LG,
-                  onDisappear: (): void => {
-                    this.fwEpoch += 1;
-                  }
                 })
               }
             }
@@ -3823,22 +3806,13 @@ struct Index {
                 .onClick(() => {
                   this.showSharedPoolSheet = true;
                 })
-                .bindSheet($$this.showSharedPoolSheet, this.sharedPoolSheetBuilder(), {
-                  preferType: this.computeSheetType(),
-                  width: this.computeSheetWidth(760),
-                  height: this.computeSheetHeight(620),
-                  blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-                  dragBar: false,
-                  showClose: false,
-                  shadow: ShadowStyle.OUTER_DEFAULT_LG
-                })
 
                 Button({ type: ButtonType.Capsule }) {
                   Row({ space: Spacing.XS + 2 }) {
                     SymbolGlyph($r('sys.symbol.cloud_and_arrow_down'))
                       .fontSize(IconSize.SM)
                       .fontColor([$r('sys.color.icon_emphasize')])
-                    Text(isPhoneStandaloneOnlyMode(this.hostCap)
+                    Text((ENABLE_PHONE_FORT_UI && isPhoneStandaloneOnlyMode(this.hostCap))
                       ? tr('Google 服务', 'Google Services', this.appLang)
                       : tr('系统固件', 'Firmware', this.appLang))
                       .fontSize(FontSize.BODY_MD)
@@ -3853,18 +3827,6 @@ struct Index {
                 .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
                 .onClick(() => {
                   this.openFirmwareSheet('', '');
-                })
-                .bindSheet($$this.showFirmwareSheet, this.firmwareSheetBuilder(), {
-                  preferType: this.computeSheetType(),
-                  width: this.computeSheetWidth(640),
-                  height: this.computeSheetHeight(560),
-                  blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-                  dragBar: false,
-                  showClose: false,
-                  shadow: ShadowStyle.OUTER_DEFAULT_LG,
-                  onDisappear: (): void => {
-                    this.fwEpoch += 1;
-                  }
                 })
 
                 if (this.getRunningInstanceCount() > 1) {
@@ -4194,32 +4156,34 @@ struct Index {
         Blank()
       }
 
-      Button({ type: ButtonType.Capsule }) {
-        Row({ space: 4 }) {
-          SymbolGlyph($r('sys.symbol.bolt_fill'))
-            .fontSize(IconSize.SM)
-            .fontColor([this.running ? $r('sys.color.icon_emphasize') : $r('sys.color.icon_tertiary')])
-          Text(this.aotPrecompileActive
-            ? (this.bp === 'sm' ? `${this.aotProgressPct}%` : tr(`预编译 ${this.aotProgressPct}%`, `AOT ${this.aotProgressPct}%`, this.appLang))
-            : (this.bp === 'sm' ? tr('预编译', 'AOT', this.appLang) : tr('预编译加速', 'Precompile', this.appLang)))
-            .fontSize(FontSize.CAPTION)
-            .fontWeight(this.aotPrecompileActive ? FontWeight.Medium : FontWeight.Normal)
-            .fontColor(this.running ? $r('sys.color.font_emphasize') : $r('sys.color.font_tertiary'))
-            .maxLines(1)
+      if (ENABLE_PHONE_FORT_UI) {
+        Button({ type: ButtonType.Capsule }) {
+          Row({ space: 4 }) {
+            SymbolGlyph($r('sys.symbol.bolt_fill'))
+              .fontSize(IconSize.SM)
+              .fontColor([this.running ? $r('sys.color.icon_emphasize') : $r('sys.color.icon_tertiary')])
+            Text(this.aotPrecompileActive
+              ? (this.bp === 'sm' ? `${this.aotProgressPct}%` : tr(`预编译 ${this.aotProgressPct}%`, `AOT ${this.aotProgressPct}%`, this.appLang))
+              : (this.bp === 'sm' ? tr('预编译', 'AOT', this.appLang) : tr('预编译加速', 'Precompile', this.appLang)))
+              .fontSize(FontSize.CAPTION)
+              .fontWeight(this.aotPrecompileActive ? FontWeight.Medium : FontWeight.Normal)
+              .fontColor(this.running ? $r('sys.color.font_emphasize') : $r('sys.color.font_tertiary'))
+              .maxLines(1)
+          }
         }
+        .height(ControlSize.BTN_MD)
+        .padding({ left: this.bp === 'sm' ? Spacing.SM + 2 : Spacing.MD, right: this.bp === 'sm' ? Spacing.SM + 2 : Spacing.MD })
+        .backgroundColor(this.aotPrecompileActive ? $r('sys.color.comp_emphasize_tertiary') : $r('sys.color.comp_background_primary'))
+        .border({ width: 0.6, color: this.aotPrecompileActive ? $r('sys.color.brand') : $r('sys.color.comp_divider') })
+        .enabled(this.running)
+        .opacity(this.running ? 1.0 : 0.55)
+        .hoverEffect(HoverEffect.Highlight)
+        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+        .onClick(() => {
+          const targetInst: DeviceInstance | undefined = this.getInstanceById(this.resolveAppsDaemonId()) ?? this.instances[0];
+          this.openAotPrecompileSheet(targetInst);
+        })
       }
-      .height(ControlSize.BTN_MD)
-      .padding({ left: this.bp === 'sm' ? Spacing.SM + 2 : Spacing.MD, right: this.bp === 'sm' ? Spacing.SM + 2 : Spacing.MD })
-      .backgroundColor(this.aotPrecompileActive ? $r('sys.color.comp_emphasize_tertiary') : $r('sys.color.comp_background_primary'))
-      .border({ width: 0.6, color: this.aotPrecompileActive ? $r('sys.color.brand') : $r('sys.color.comp_divider') })
-      .enabled(this.running)
-      .opacity(this.running ? 1.0 : 0.55)
-      .hoverEffect(HoverEffect.Highlight)
-      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
-      .onClick(() => {
-        const targetInst: DeviceInstance | undefined = this.getInstanceById(this.resolveAppsDaemonId()) ?? this.instances[0];
-        this.openAotPrecompileSheet(targetInst);
-      })
 
       Button({ type: ButtonType.Capsule }) {
         Row({ space: Spacing.XS + 2 }) {
@@ -4513,22 +4477,24 @@ struct Index {
                           this.openAndroidAppWindow(app.packageName, app.component, app.label, -1);
                         })
 
-                      Button({ type: ButtonType.Circle }) {
-                        SymbolGlyph($r('sys.symbol.bolt_fill'))
-                          .fontSize(IconSize.XS)
-                          .fontColor([this.running ? $r('sys.color.icon_emphasize') : $r('sys.color.icon_tertiary')])
+                      if (ENABLE_PHONE_FORT_UI) {
+                        Button({ type: ButtonType.Circle }) {
+                          SymbolGlyph($r('sys.symbol.bolt_fill'))
+                            .fontSize(IconSize.XS)
+                            .fontColor([this.running ? $r('sys.color.icon_emphasize') : $r('sys.color.icon_tertiary')])
+                        }
+                        .width(ControlSize.BTN_XS)
+                        .height(ControlSize.BTN_XS)
+                        .backgroundColor($r('sys.color.background_secondary'))
+                        .border({ width: 0.5, color: $r('sys.color.comp_divider') })
+                        .enabled(this.running)
+                        .opacity(this.running ? 1.0 : 0.45)
+                        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+                        .onClick(() => {
+                          const targetInst: DeviceInstance | undefined = this.getInstanceById(this.resolveAppsDaemonId()) ?? this.instances[0];
+                          this.openAotPrecompileSheet(targetInst, app.packageName, app.label || app.packageName);
+                        })
                       }
-                      .width(ControlSize.BTN_XS)
-                      .height(ControlSize.BTN_XS)
-                      .backgroundColor($r('sys.color.background_secondary'))
-                      .border({ width: 0.5, color: $r('sys.color.comp_divider') })
-                      .enabled(this.running)
-                      .opacity(this.running ? 1.0 : 0.45)
-                      .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
-                      .onClick(() => {
-                        const targetInst: DeviceInstance | undefined = this.getInstanceById(this.resolveAppsDaemonId()) ?? this.instances[0];
-                        this.openAotPrecompileSheet(targetInst, app.packageName, app.label || app.packageName);
-                      })
                     }
                     .width('100%')
                     .alignItems(VerticalAlign.Center)
@@ -4979,15 +4945,6 @@ struct Index {
         .backgroundColor($r('sys.color.comp_background_primary'))
         .border({ width: { bottom: 0.6 }, color: $r('sys.color.comp_divider') })
         .alignItems(VerticalAlign.Center)
-        .bindSheet($$this.showGlobalSettingsSheet, this.globalSettingsSheetBuilder(), {
-          preferType: this.computeSheetType(),
-          width: this.computeSheetWidth(580),
-          height: this.computeSheetHeight(560),
-          blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-          dragBar: false,
-          showClose: false,
-          shadow: ShadowStyle.OUTER_DEFAULT_LG
-        })
       }
 
       // 1b. Integrated Workbench Tab Strip (Tablet Fullscreen Plan A & Foldable Expanded)
@@ -5194,7 +5151,67 @@ struct Index {
         shadow: ShadowStyle.OUTER_DEFAULT_LG
       })
 
-      // Dedicated permanent anchor for AOT Precompile Sheet (never collides with DeviceSettingsSheet!)
+      // Dedicated permanent anchors for Modal Sheets (never unmounted across sm <-> md/lg fold/unfold!)
+      Row()
+        .width(0)
+        .height(0)
+        .bindSheet($$this.showFirmwareSheet, this.firmwareSheetBuilder(), {
+          preferType: this.computeSheetType(),
+          width: this.computeSheetWidth(640),
+          height: this.computeSheetHeight(560),
+          blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+          dragBar: false,
+          showClose: false,
+          shadow: ShadowStyle.OUTER_DEFAULT_LG,
+          onDisappear: (): void => {
+            this.showFirmwareSheet = false;
+            this.fwEpoch += 1;
+          }
+        })
+
+      Row()
+        .width(0)
+        .height(0)
+        .bindSheet($$this.showSharedPoolSheet, this.sharedPoolSheetBuilder(), {
+          preferType: this.computeSheetType(),
+          width: this.computeSheetWidth(760),
+          height: this.computeSheetHeight(620),
+          blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+          dragBar: false,
+          showClose: false,
+          shadow: ShadowStyle.OUTER_DEFAULT_LG
+        })
+
+      Row()
+        .width(0)
+        .height(0)
+        .bindSheet($$this.showGlobalSettingsSheet, this.globalSettingsSheetBuilder(), {
+          preferType: this.computeSheetType(),
+          width: this.computeSheetWidth(580),
+          height: this.computeSheetHeight(560),
+          blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+          dragBar: false,
+          showClose: false,
+          shadow: ShadowStyle.OUTER_DEFAULT_LG
+        })
+
+      Row()
+        .width(0)
+        .height(0)
+        .bindSheet($$this.showBackupSheet, this.backupSheetBuilder(), {
+          preferType: this.computeSheetType(),
+          width: this.bp === 'sm' ? '100%' : this.computeSheetWidth(540),
+          height: this.bp === 'sm' ? SheetSize.LARGE : this.computeSheetHeight(520),
+          blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+          dragBar: this.bp === 'sm',
+          showClose: true,
+          title: {
+            title: tr('备份与还原', 'Backup & Restore', this.appLang),
+            subtitle: this.editingInstance ? `${this.editingInstance.name} (#${this.editingInstance.index})` : ''
+          },
+          shadow: ShadowStyle.OUTER_DEFAULT_LG
+        })
+
       Row()
         .width(0)
         .height(0)
@@ -5213,8 +5230,59 @@ struct Index {
           }
         })
 
-      // Global Live AOT Precompile Progress Banner (visible on Phone Mode across all tabs!)
-      if (!this.workbenchFullscreen && this.bp === 'sm' && this.aotPrecompileActive) {
+      // Live Firmware / GMS Download Banner (persists across fold/unfold & minimized sheet)
+      if (!this.workbenchFullscreen && this.activeFwDownload !== null) {
+        Column({ space: 4 }) {
+          Row({ space: Spacing.SM }) {
+            LoadingProgress().width(14).height(14).color($r('sys.color.brand')).flexShrink(0)
+            Text(
+              this.activeFwDownload.detail.length > 0
+                ? this.activeFwDownload.detail
+                : tr(`正在下载系统固件 ${this.activeFwDownload.percent}%`, `Downloading firmware ${this.activeFwDownload.percent}%`, this.appLang)
+            )
+              .fontSize(FontSize.MICRO)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_emphasize'))
+              .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+            if (this.activeFwDownload.totalMb > 0) {
+              Text(`${this.activeFwDownload.receivedMb.toFixed(0)}/${this.activeFwDownload.totalMb.toFixed(0)} MB · ${this.activeFwDownload.percent}%`)
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_secondary'))
+                .flexShrink(0)
+            } else {
+              Text(`${this.activeFwDownload.percent}%`)
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_secondary'))
+                .flexShrink(0)
+            }
+            Text(tr('查看 ▸', 'View ▸', this.appLang))
+              .fontSize(FontSize.MICRO)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.brand'))
+              .flexShrink(0)
+          }
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Progress({ value: Math.max(1, this.activeFwDownload.percent), total: 100, type: ProgressType.Linear })
+            .width('100%')
+            .height(3)
+            .color($r('sys.color.brand'))
+            .backgroundColor('#220A59F7')
+        }
+        .width('100%')
+        .padding({ left: Spacing.LG, right: Spacing.LG, top: 7, bottom: 7 })
+        .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+        .border({ width: { top: 0.6 }, color: $r('sys.color.comp_divider') })
+        .onClick(() => {
+          this.openFirmwareSheet(this.activeFwDownload ? this.activeFwDownload.itemId : '', '');
+        })
+      }
+
+      // Global Live AOT Precompile Progress Banner (hidden in unified Native Mode)
+      if (ENABLE_PHONE_FORT_UI && !this.workbenchFullscreen && this.bp === 'sm' && this.aotPrecompileActive) {
         Column({ space: 4 }) {
           Row({ space: Spacing.SM }) {
             LoadingProgress().width(14).height(14).color($r('sys.color.brand')).flexShrink(0)
@@ -5273,19 +5341,6 @@ struct Index {
           .padding({ bottom: this.safeBottomVp })
           .backgroundColor($r('sys.color.comp_background_primary'))
           .border({ width: { top: 0.6 }, color: $r('sys.color.comp_divider') })
-          .bindSheet($$this.showBackupSheet, this.backupSheetBuilder(), {
-            preferType: SheetType.BOTTOM,
-            width: '100%',
-            height: SheetSize.LARGE,
-            blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-            dragBar: true,
-            showClose: true,
-            title: {
-              title: tr('备份与还原', 'Backup & Restore', this.appLang),
-              subtitle: this.editingInstance ? `${this.editingInstance.name} (#${this.editingInstance.index})` : ''
-            },
-            shadow: ShadowStyle.OUTER_DEFAULT_LG
-          })
         } else {
           Row({ space: Spacing.MD }) {
             Text(tr(
@@ -5304,7 +5359,7 @@ struct Index {
                   .fontColor($r('sys.color.font_emphasize'))
               }
               .transition(Motion.pillPopTransition())
-            } else if (this.aotPrecompileActive) {
+            } else if (ENABLE_PHONE_FORT_UI && this.aotPrecompileActive) {
               Row({ space: Spacing.XS + 2 }) {
                 LoadingProgress().width(14).height(14).color($r('sys.color.brand'))
                 Text(tr(
@@ -5348,19 +5403,6 @@ struct Index {
           .backgroundColor($r('sys.color.comp_background_primary'))
           .border({ width: { top: 0.6 }, color: $r('sys.color.comp_divider') })
           .alignItems(VerticalAlign.Center)
-          .bindSheet($$this.showBackupSheet, this.backupSheetBuilder(), {
-            preferType: SheetType.CENTER,
-            width: this.computeSheetWidth(540),
-            height: this.computeSheetHeight(520),
-            blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
-            dragBar: false,
-            showClose: true,
-            title: {
-              title: tr('备份与还原', 'Backup & Restore', this.appLang),
-              subtitle: this.editingInstance ? `${this.editingInstance.name} (#${this.editingInstance.index})` : ''
-            },
-            shadow: ShadowStyle.OUTER_DEFAULT_LG
-          })
         }
       }
     }

@@ -60,20 +60,6 @@
           "applyToProducts": ["phone", "phoneLocal"]
         }
       ]
-    },
-    {
-      "name": "android14_core",
-      "srcPath": "./android14_core",
-      "targets": [
-        {
-          "name": "default",
-          "applyToProducts": ["default"]
-        },
-        {
-          "name": "phone",
-          "applyToProducts": ["phone", "phoneLocal"]
-        }
-      ]
     }
   ]
 }

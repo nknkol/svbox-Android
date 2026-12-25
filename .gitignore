@@ -18,6 +18,9 @@ audio_hal/audio.primary.svbox.32.so
 audio_hal/svbox-audio-service
 camera_stub/svbox-cameraserver
 sensors_hal/svbox-sensors-service
+codec2_hal/svbox-codec2-service
+apk_backup/
+mumu/
 *.png
 *.log
 hap_logs/

@@ -504,11 +504,9 @@ std::string ProbeHostEnvAndFeaturesJson(const std::string& filesDir, const std::
 
     // 2. T1 Anon WCM / PR_HM_JIT
     {
-        bool ok = anon.execOk && !ti.phoneTargetBuild;
+        bool ok = anon.execOk;
         std::string sum;
-        if (ti.phoneTargetBuild) {
-            sum = "手机包已禁用 WCM (phoneTarget=1, exec_ok=" + std::to_string(anon.execOk ? 1 : 0) + ")";
-        } else if (anon.execOk) {
+        if (anon.execOk) {
             sum = "匿名可执行内存可用 (mmap_rwx=" + std::to_string(anon.mmapRwxOk ? 1 : 0) +
                   ", mprotect_rx=" + std::to_string(anon.mprotectRxOk ? 1 : 0) + ", exec_ok=1)";
         } else {
@@ -518,10 +516,9 @@ std::string ProbeHostEnvAndFeaturesJson(const std::string& filesDir, const std::
         }
         probes.push_back({
             "tier", "T1_ANON_WCM", "Tier 1 匿名可执行内存 (WCM / W^X)",
-            ok ? "PASS" : (ti.phoneTargetBuild ? "INFO" : "FAIL"),
+            ok ? "PASS" : "FAIL",
             sum,
-            "tier1HwAvailable=" + std::string(ti.tier1HwAvailable ? "true" : "false") +
-                ", phoneTargetBuild=" + std::string(ti.phoneTargetBuild ? "true" : "false")
+            "tier1HwAvailable=" + std::string(ti.tier1HwAvailable ? "true" : "false")
         });
     }
 

@@ -1,14 +1,13 @@
 import { hvigor, HvigorNode, HvigorPlugin } from '@ohos/hvigor';
 import { hapTasks, OhosAppContext, OhosHapContext, OhosPluginId } from '@ohos/hvigor-ohos-plugin';
 
+// Phone Native WCM edition (GitCode release) keeps ALLOW_WRITABLE_CODE_MEMORY,
+// READ_PASTEBOARD, and WRITE_IMAGEVIDEO, and strips only PC-only public-dir ACLs and FORT.
 const PHONE_STRIP_PERMS = new Set<string>([
-  'ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY',
   'ohos.permission.kernel.ALLOW_EXECUTABLE_FORT_MEMORY',
   'ohos.permission.READ_WRITE_DOWNLOAD_DIRECTORY',
   'ohos.permission.READ_WRITE_DOCUMENTS_DIRECTORY',
   'ohos.permission.READ_WRITE_DESKTOP_DIRECTORY',
-  'ohos.permission.READ_PASTEBOARD',
-  'ohos.permission.WRITE_IMAGEVIDEO',
 ]);
 
 function svboxPhoneTargetPlugin(): HvigorPlugin {
@@ -101,14 +100,14 @@ function svboxPhoneTargetPlugin(): HvigorPlugin {
           hapCtx.setModuleJsonOpt(modOpt);
         }
 
-        // Pass -DSVBOX_PHONE_TARGET=1 to CMake only for the phone product
+        // Phone build uses the same Native WCM C++ runtime as PC unless legacy 0-WCM is explicitly requested.
         const bpOpt = hapCtx.getBuildProfileOpt();
         if (bpOpt) {
           if (bpOpt.buildOption && bpOpt.buildOption.externalNativeOptions) {
             bpOpt.buildOption.externalNativeOptions.arguments =
-              (localPcTest && process.env['SVBOX_PHONE_ADD_WCM'] === '1')
-                ? '-DSVBOX_PHONE_TARGET=1 -DSVBOX_PHONE_LOCAL_WCM_TEST=1'
-                : '-DSVBOX_PHONE_TARGET=1';
+              process.env['SVBOX_PHONE_0WCM_LEGACY'] === '1'
+                ? '-DSVBOX_PHONE_TARGET=1'
+                : '';
           }
           if (localPcTest && Array.isArray(bpOpt.targets)) {
             for (const t of bpOpt.targets) {

@@ -301,28 +301,13 @@ export function normalizeArm32TranslatorMode(mode: string | undefined): string {
   return 'auto';
 }
 
-export function normalizeExecutionMode(mode: string | undefined): string {
-  if (mode === 'native_wcm' || mode === 'wcm' || mode === 'tier1_native') {
-    return 'native_wcm';
-  }
-  if (mode === 'no_accel' || mode === 'interpreter' || mode === 'no_jit') {
-    return 'no_accel';
-  }
-  if (mode === 'hybrid_jit' || mode === 'hybrid' ||
-      mode === 'tier2_wasm_jit' || mode === 'tier2_wasm_nocache') {
-    return 'hybrid_jit';
-  }
+export function normalizeExecutionMode(_mode: string | undefined): string {
+  // Unified Native Mode across both Phone and PC editions.
   return 'native';
 }
 
-export function formatExecutionModeLabel(mode: string | undefined, lang?: string): string {
-  if (mode === 'tier1_native') return tr('原生直通 (WCM)', 'Native Direct (WCM)', lang);
-  if (mode === 'tier1s_signed_hsp') return tr('坚盾纯签名模式', 'Shield Signed-Only', lang);
-  const norm: string = normalizeExecutionMode(mode);
-  if (norm === 'native_wcm') return tr('原生直通 (WCM 测试)', 'Native Direct (WCM Test)', lang);
-  if (norm === 'no_accel') return tr('无加速模式（纯解释）', 'No-Accel (Interpreter)', lang);
-  if (norm === 'hybrid_jit') return tr('FORT 混合加速', 'FORT Hybrid Acceleration', lang);
-  return tr('坚盾纯签名模式', 'Shield Signed-Only', lang);
+export function formatExecutionModeLabel(_mode: string | undefined, lang?: string): string {
+  return tr('原生模式', 'Native Mode', lang);
 }
 
 export function formatArm32TranslatorModeLabel(mode: string, lang?: string): string {
@@ -400,7 +385,7 @@ class InstanceManagerStore {
       gpuMode: legacy.gpuMode,
       syscallMode: 'adaptive',
       arm32TranslatorMode: 'auto',
-      executionMode: isPhoneStandaloneOnlyMode(cap) ? 'hybrid_jit' : 'native',
+      executionMode: 'native',
       profile: form === 'foldable' ? 'Balanced' : legacy.profile,
       cpuCores: clampedCores,
       memLimitMb: clampedMem,
@@ -644,7 +629,7 @@ class InstanceManagerStore {
         gpuMode: opts.gpuMode,
         syscallMode: 'adaptive',
         arm32TranslatorMode: 'auto',
-        executionMode: isPhoneStandaloneOnlyMode() ? 'hybrid_jit' : 'native',
+        executionMode: 'native',
         profile: profile,
         cpuCores: cpuCores,
         memLimitMb: memMb,

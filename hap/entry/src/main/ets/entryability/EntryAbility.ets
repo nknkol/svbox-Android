@@ -196,22 +196,9 @@ export default class EntryAbility extends UIAbility {
         syscallStr === 'hybrid' || syscallStr === 'inline') {
       AppStorage.setOrCreate<string>('requestedSyscallMode', syscallStr);
     }
-    if (execModeStr === 'native' || execModeStr === 'native_wcm' || execModeStr === 'wcm' ||
-        execModeStr === 'hybrid_jit' || execModeStr === 'hybrid' ||
-        execModeStr === 'no_accel' || execModeStr === 'noaccel' || execModeStr === 'interpreter' ||
-        execModeStr === 'auto' || execModeStr === 'tier1_native' ||
-        execModeStr === 'tier1s_signed_hsp' ||
-        execModeStr === 'tier2_wasm_jit' || execModeStr === 'tier2_wasm_nocache' ||
-        execModeStr === 'tier3_zero_jit') {
-      const normExec: string = (execModeStr === 'native_wcm' || execModeStr === 'wcm')
-        ? 'native_wcm'
-        : ((execModeStr === 'no_accel' || execModeStr === 'noaccel' ||
-            execModeStr === 'interpreter' || execModeStr === 'tier3_zero_jit')
-          ? 'no_accel'
-          : ((execModeStr === 'hybrid_jit' || execModeStr === 'hybrid' ||
-              execModeStr === 'tier2_wasm_jit' || execModeStr === 'tier2_wasm_nocache') ? 'hybrid_jit' : 'native'));
-      AppStorage.setOrCreate<string>('requestedExecutionMode', normExec);
-      native.setExecutionMode(normExec);
+    if (execModeStr.length > 0) {
+      AppStorage.setOrCreate<string>('requestedExecutionMode', 'native');
+      native.setExecutionMode('native');
     }
     if (diskGbStr.length > 0) {
       const gb: number = Number(diskGbStr);

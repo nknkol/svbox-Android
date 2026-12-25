@@ -12,6 +12,7 @@ import {
   Spacing
 } from '../common/DesignTokens';
 import { getAppLang, tr } from '../common/I18n';
+import { ENABLE_PHONE_FORT_UI } from '../common/DeviceProfile';
 import { daemonClient, DaemonRuntimeStatus } from '../common/DaemonClient';
 import { DeviceInstance, formatExecutionModeLabel } from '../model/InstanceModel';
 
@@ -1281,13 +1282,17 @@ export struct BenchmarkSheet {
       }
       this.benchProgress = 60;
 
-      // 3.5 Dedicated JIT / FORT Acceleration Specialty Suite (8 affected items)
-      this.currentStepLabel = tr('4/7 正在运行 JIT / FORT 加速专项测试（8 项）...', '4/7 Running JIT / FORT Acceleration Suite (8 items)...', this.appLang);
-      await this.runFortAccelBenchmark(id);
+      // 3.5 Dedicated JIT / FORT Acceleration Specialty Suite (only shown when Phone FORT UI is enabled)
+      if (ENABLE_PHONE_FORT_UI) {
+        this.currentStepLabel = tr('4/7 正在运行 JIT / FORT 加速专项测试（8 项）...', '4/7 Running JIT / FORT Acceleration Suite (8 items)...', this.appLang);
+        await this.runFortAccelBenchmark(id);
+      }
       this.benchProgress = 74;
 
       // 4. App Cold & Warm Launch (Android Settings — timeout-guarded so background phone screen never hangs 25s)
-      this.currentStepLabel = tr('5/7 正在测试应用冷/热启动延迟...', '5/7 Measuring app cold & warm launch...', this.appLang);
+      this.currentStepLabel = ENABLE_PHONE_FORT_UI
+        ? tr('5/7 正在测试应用冷/热启动延迟...', '5/7 Measuring app cold & warm launch...', this.appLang)
+        : tr('4/6 正在测试应用冷/热启动延迟...', '4/6 Measuring app cold & warm launch...', this.appLang);
       this.updateMetric('launch', 'running');
       const launchCmd: string =
         'timeout 4 am force-stop com.android.settings >/dev/null 2>&1; sleep 0.3; ' +
@@ -1317,7 +1322,9 @@ export struct BenchmarkSheet {
       this.benchProgress = 80;
 
       // 5. UI Frame Latency (dumpsys gfxinfo)
-      this.currentStepLabel = tr('6/7 正在采集 UI 帧渲染延迟...', '6/7 Collecting UI frame latency...', this.appLang);
+      this.currentStepLabel = ENABLE_PHONE_FORT_UI
+        ? tr('6/7 正在采集 UI 帧渲染延迟...', '6/7 Collecting UI frame latency...', this.appLang)
+        : tr('5/6 正在采集 UI 帧渲染延迟...', '5/6 Collecting UI frame latency...', this.appLang);
       this.updateMetric('gfx', 'running');
       const gfxCmd: string = 'dumpsys gfxinfo com.android.settings 2>&1; input keyevent 3 >/dev/null 2>&1';
       const gfxOut: string = await this.runGuestShell(id, 'gfx', gfxCmd);
@@ -1345,7 +1352,9 @@ export struct BenchmarkSheet {
       this.benchProgress = 92;
 
       // 6. Guest CPU/GPU Feature Matrix Probe
-      this.currentStepLabel = tr('7/7 正在采集容器 CPU / GPU 特性矩阵...', '7/7 Probing container CPU & GPU features...', this.appLang);
+      this.currentStepLabel = ENABLE_PHONE_FORT_UI
+        ? tr('7/7 正在采集容器 CPU / GPU 特性矩阵...', '7/7 Probing container CPU & GPU features...', this.appLang)
+        : tr('6/6 正在采集容器 CPU / GPU 特性矩阵...', '6/6 Probing container CPU & GPU features...', this.appLang);
       await this.probeGuestFeatures(id);
       this.rebuildCpuFeatureCompare();
 
@@ -1393,11 +1402,13 @@ export struct BenchmarkSheet {
       const pct: number = this.totalScore > 0 ? Math.round((this.totalScore / b.refScore) * 100) : 0;
       lines.push(`- vs ${b.labelEn} (${b.refScore}): ${pct}%`);
     }
-    lines.push('');
-    lines.push(`[JIT / FORT Acceleration Suite (${this.fortTotalScore} / 10000)]`);
-    for (let i: number = 0; i < this.fortMetrics.length; i++) {
-      const fm: BenchMetricItem = this.fortMetrics[i];
-      lines.push(`- ${fm.titleEn}: ${fm.valueText} (${fm.score}/1250)`);
+    if (ENABLE_PHONE_FORT_UI) {
+      lines.push('');
+      lines.push(`[JIT / FORT Acceleration Suite (${this.fortTotalScore} / 10000)]`);
+      for (let i: number = 0; i < this.fortMetrics.length; i++) {
+        const fm: BenchMetricItem = this.fortMetrics[i];
+        lines.push(`- ${fm.titleEn}: ${fm.valueText} (${fm.score}/1250)`);
+      }
     }
     lines.push('');
     lines.push('[Benchmark Metrics (System Native Baseline)]');
@@ -1737,7 +1748,8 @@ export struct BenchmarkSheet {
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: 0.5, color: $r('sys.color.comp_divider') })
 
-      // Dedicated Collapsible Card: JIT / FORT Affected Specialty Items (8 items)
+      // Dedicated Collapsible Card: JIT / FORT Affected Specialty Items (hidden in unified Native Mode)
+      if (ENABLE_PHONE_FORT_UI) {
       Column({ space: Spacing.SM }) {
         Row({ space: Spacing.MD }) {
           Column({ space: 3 }) {
@@ -1885,8 +1897,11 @@ export struct BenchmarkSheet {
           ? '#6619A957'
           : (this.fortTotalScore > 0 ? '#66ED6F21' : $r('sys.color.comp_divider'))
       })
+      }
 
-      Text(tr('系统基础性能（5 项 · 原生直通 / 不受 JIT 影响）', 'System Native Baseline (5 items · Not affected by JIT)', this.appLang))
+      Text(ENABLE_PHONE_FORT_UI
+        ? tr('系统基础性能（5 项 · 原生直通 / 不受 JIT 影响）', 'System Native Baseline (5 items · Not affected by JIT)', this.appLang)
+        : tr('系统综合性能（5 项 · 原生模式）', 'System Performance (5 items · Native Mode)', this.appLang))
         .width('100%')
         .fontSize(FontSize.MICRO)
         .fontWeight(FontWeight.Medium)

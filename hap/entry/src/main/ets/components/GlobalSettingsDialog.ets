@@ -594,8 +594,8 @@ export struct GlobalSettingsSheet {
 
             if (!supportsFreeformAppWindow(this.hostCap)) {
               Text(tr(
-                '当前手机模式仅支持「传统模拟器（独立窗口）」运行完整安卓桌面，自由窗口与融合多窗模式将在后续版本开放。',
-                'Phone Mode currently runs in Traditional Emulator (Standalone Window) mode only. Freeform and App Fusion windows will open in a future release.',
+                '当前设备形态固定使用「传统模拟器（独立窗口）」运行完整安卓桌面。',
+                'This device form factor runs a full Android desktop in Traditional Emulator (Standalone Window) mode.',
                 this.appLang
               ))
                 .fontSize(FontSize.MICRO)

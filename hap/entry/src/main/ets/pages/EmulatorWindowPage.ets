@@ -29,6 +29,7 @@ import {
   isWcmNativeTestAvailable,
   isTabletDevice,
   supportsFreeformAppWindow,
+  ENABLE_PHONE_FORT_UI,
   supportsMultiOpenWall,
   supportsPcKeymap
 } from '../common/DeviceProfile';
@@ -117,7 +118,7 @@ struct EmulatorWindowPage {
   @State private showKeymapEditor: boolean = false;
   @State private showMacroPanel: boolean = false;
   @State private showBenchmarkSheet: boolean = false;
-  @State private execMode: string = 'hybrid_jit';
+  @State private execMode: string = 'native';
   @State private switchingExecMode: boolean = false;
   @State private floatBallExpanded: boolean = false;
   @State private floatBallRight: boolean = true;
@@ -299,7 +300,7 @@ struct EmulatorWindowPage {
           .onClick(() => { this.floatBallExpanded = false; this.closeWindowKeepDaemon(); })
         }
 
-        if (isPhoneStandaloneOnlyMode()) {
+        if (ENABLE_PHONE_FORT_UI && isPhoneStandaloneOnlyMode()) {
           Button({ type: ButtonType.Capsule }) {
             Text(this.execMode === 'native_wcm'
               ? tr('当前：原生直通 (WCM) · 点此切模式', 'Native WCM · Tap to Switch', this.appLang)
@@ -924,7 +925,7 @@ struct EmulatorWindowPage {
       MenuItem({ content: tr('性能基准测试...', 'Performance Benchmark...', this.appLang) })
         .enabled(this.wmAgentReady)
         .onClick(() => { this.showBenchmarkSheet = true; })
-      if (isPhoneStandaloneOnlyMode()) {
+      if (ENABLE_PHONE_FORT_UI && isPhoneStandaloneOnlyMode()) {
         if (isWcmNativeTestAvailable()) {
           MenuItem({
             content: this.execMode === 'native_wcm'
@@ -1285,7 +1286,7 @@ struct EmulatorWindowPage {
               .flexShrink(0)
           }
 
-          if (isPhoneStandaloneOnlyMode()) {
+          if (ENABLE_PHONE_FORT_UI && isPhoneStandaloneOnlyMode()) {
             Text(this.execMode === 'native_wcm'
               ? tr('原生 WCM', 'Native WCM', this.appLang)
               : (this.execMode === 'no_accel'

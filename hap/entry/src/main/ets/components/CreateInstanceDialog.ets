@@ -10,10 +10,11 @@ import {
 import {
   ImageDownloadProgress,
   ImageItemStatus,
+  ImageProgressListener,
   imageManager
 } from '../common/ImageManager';
 import { getAppLang, tr } from '../common/I18n';
-import { getHostCapability, isPhoneStandaloneOnlyMode, supportsFreeformAppWindow } from '../common/DeviceProfile';
+import { ENABLE_PHONE_FORT_UI, getHostCapability, isPhoneStandaloneOnlyMode, supportsFreeformAppWindow } from '../common/DeviceProfile';
 import { CreateInstanceOptions, DISK_SIZE_OPTIONS_GB, formatDiskSize } from '../model/InstanceModel';
 
 @Component
@@ -335,13 +336,55 @@ export struct CreateInstanceSheet {
   @State private downloadReceivedMb: number = 0;
   @State private downloadTotalMb: number = 0;
   @State private isPhoneHspMode: boolean = false;
+  private isAlive: boolean = true;
+  private localDownloadActive: boolean = false;
+  private progressListener: ImageProgressListener = (p: ImageDownloadProgress): void => {
+    this.applyDownloadProgress(p);
+  };
 
   aboutToAppear(): void {
-    this.isPhoneHspMode = isPhoneStandaloneOnlyMode(getHostCapability(this.filesDir));
+    this.isAlive = true;
+    this.isPhoneHspMode = ENABLE_PHONE_FORT_UI && isPhoneStandaloneOnlyMode(getHostCapability(this.filesDir));
     if (this.isPhoneHspMode) {
       this.baseImageId = 'redroid14';
     }
+    const cur: ImageDownloadProgress | null = imageManager.getActiveProgress();
+    if (cur !== null) {
+      this.activeDownloadId = cur.itemId;
+      this.downloadPercent = cur.percent;
+      this.downloadReceivedMb = cur.receivedMb;
+      this.downloadTotalMb = cur.totalMb;
+      this.downloadDetail = cur.detail;
+    }
+    imageManager.addProgressListener(this.progressListener);
     this.refreshImageStatuses();
+  }
+
+  aboutToDisappear(): void {
+    this.isAlive = false;
+    imageManager.removeProgressListener(this.progressListener);
+  }
+
+  private applyDownloadProgress(p: ImageDownloadProgress): void {
+    if (!this.isAlive) return;
+    const isTerminal: boolean = p.phase === 'done' || p.phase === 'error' || p.phase === 'cancelled';
+    if (isTerminal) {
+      this.activeDownloadId = '';
+      this.downloadPercent = p.phase === 'done' ? 100 : 0;
+      this.downloadReceivedMb = p.receivedMb;
+      this.downloadTotalMb = p.totalMb;
+      this.downloadDetail = p.detail;
+      if (!this.localDownloadActive) {
+        this.refreshImageStatuses();
+        this.onFirmwareChanged();
+      }
+      return;
+    }
+    this.activeDownloadId = p.itemId;
+    this.downloadPercent = p.percent;
+    this.downloadReceivedMb = p.receivedMb;
+    this.downloadTotalMb = p.totalMb;
+    this.downloadDetail = p.detail;
   }
 
   private handleConfirmCreate(): void {
@@ -413,10 +456,11 @@ export struct CreateInstanceSheet {
 
   private async startImageDownload(itemId: string): Promise<void> {
     if (this.filesDir.length === 0) return;
-    if (this.activeDownloadId.length > 0) {
+    if (this.activeDownloadId.length > 0 || imageManager.isBusy()) {
       this.onToast(tr('已有下载任务正在进行，请稍候或先取消', 'Another download is in progress. Please wait or cancel it first', this.appLang));
       return;
     }
+    this.localDownloadActive = true;
     this.activeDownloadId = itemId;
     this.downloadPercent = 0;
     this.downloadReceivedMb = 0;
@@ -428,25 +472,25 @@ export struct CreateInstanceSheet {
       this.filesDir,
       this.androidDir,
       this.keepArchiveAfterExtract,
-      (p: ImageDownloadProgress) => {
-        this.downloadPercent = p.percent;
-        this.downloadReceivedMb = p.receivedMb;
-        this.downloadTotalMb = p.totalMb;
-        this.downloadDetail = p.detail;
-      }
+      (_p: ImageDownloadProgress) => {}
     );
 
-    this.activeDownloadId = '';
-    await this.refreshImageStatuses();
+    this.localDownloadActive = false;
+    if (this.isAlive) {
+      this.activeDownloadId = '';
+      await this.refreshImageStatuses();
+    }
     this.onFirmwareChanged();
 
     if (res === 'OK') {
-      if (itemId === 'redroid14' || itemId === 'redroid14_3264') {
-        this.baseImageId = itemId;
-      } else if (itemId === 'gms_full') {
-        this.gmsMode = 'full';
-      } else if (itemId === 'gms_microg') {
-        this.gmsMode = 'microg';
+      if (this.isAlive) {
+        if (itemId === 'redroid14' || itemId === 'redroid14_3264') {
+          this.baseImageId = itemId;
+        } else if (itemId === 'gms_full') {
+          this.gmsMode = 'full';
+        } else if (itemId === 'gms_microg') {
+          this.gmsMode = 'microg';
+        }
       }
       this.onToast(this.downloadDetail.length > 0 ? this.downloadDetail : tr('下载与装配完成', 'Download and installation complete', this.appLang));
     } else if (res === 'CANCELLED') {
