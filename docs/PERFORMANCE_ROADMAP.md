@@ -98,7 +98,7 @@
 > **现象实录**：PC 原生 WCM 模式下运行《Petit Planet》等高画质 3D Unity Vulkan 游戏时，稳态可轻松跑满 **30 FPS（游戏锁帧）**，CPU 算力无瓶颈；但转动视角、进入新区域或触发新材质/特效时会出现明显的瞬间顿挫，体感与“编译着色器卡顿”几乎完全一致。
 > **已排除因素**：原生 WCM 模式在 `.so` 加载阶段即已完成一次性内联补丁（[`dispatch.c:717-721`](https://github.com/nknkol/svbox/blob/main/src/payload/logic/dispatch.c#L717-L721)），运行期 CPU 近似 1.0× 原生，问题根源完全集中在 **`gfxstream` Vulkan 转发链路**。
 
-- [ ] **P0-GPU-1（主因，收益最大）：解除 `vkCreateGraphicsPipelines` / `vkCreateComputePipelines` / `vkCreateShaderModule` 的进程全局 `seqno` 串行阻塞**
+- [x] **P0-GPU-1（主因，收益最大，已于 2026-12-14 实现）**：解除 `vkCreateGraphicsPipelines` / `vkCreateComputePipelines` / `vkCreateShaderModule` 的进程全局 `seqno` 串行阻塞（`VkDecoder.cpp` 提前 `seqnoPtr->fetch_add(1)` + `VkDecoderGlobalState` `std::shared_mutex mPipelineCompileRwLock` 共享/独占防销毁竞态保护，已重编入 `libgfxstream_host.so`）
   - **根因证据**：
     - 启用 `VULKAN_STREAM_FEATURE_QUEUE_SUBMIT_WITH_COMMANDS_BIT` 后，客体 [`VkEncoder.cpp:5415`](gpu/third_party/goldfish-opengl-r/system/vulkan_enc/VkEncoder.cpp#L5415) 给**同一进程所有线程**分配同一个全局递增 `seqno`；
     - 宿主 [`VkDecoder.cpp:173-207`](gpu/third_party/gfxstream/host/vulkan/VkDecoder.cpp#L173-L207) 在执行每条 Vulkan 命令前强制自旋/让出等待 `seqno == *seqnoPtr`（`wait:vkSeqno`），而 `OP_vkCreateGraphicsPipelines` 必须**等宿主 Maleoon 916 驱动将整套着色器/管线编译完毕（高画质复杂 PBR/阴影变体常耗 20–150 ms）后**，才在 [`VkDecoder.cpp:4638-4639`](gpu/third_party/gfxstream/host/vulkan/VkDecoder.cpp#L4638-L4639) 执行 `seqnoPtr->fetch_add(1)`；
