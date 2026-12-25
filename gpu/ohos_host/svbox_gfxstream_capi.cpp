@@ -29,6 +29,7 @@
 #include <string>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -60,6 +61,162 @@ static void SvboxGfxLog(int level, const char* fmt, ...) {
 }
 #define GFX_LOGI(fmt, ...) SvboxGfxLog(4, fmt, ##__VA_ARGS__)
 #define GFX_LOGE(fmt, ...) SvboxGfxLog(6, fmt, ##__VA_ARGS__)
+
+namespace {
+
+struct SvboxShmRegion {
+    uint8_t* ptr = nullptr;
+    uint64_t size = 0;
+    uint64_t ownerConnId = 0;
+    ~SvboxShmRegion() {
+        if (ptr && size > 0) {
+            munmap(ptr, static_cast<size_t>(size));
+        }
+    }
+};
+
+struct SvboxShmReq {
+    uint32_t op;       // 1 = register(fd), 2 = unregister
+    uint32_t reserved;
+    uint64_t shmId;
+    uint64_t size;
+};
+
+std::mutex g_svboxShmMu;
+std::unordered_map<uint64_t, std::shared_ptr<SvboxShmRegion>> g_svboxShmMap;
+std::atomic<uint64_t> g_nextShmConnId{1};
+
+void BoostGfxThreadQoS(const char* label);
+
+void HandleShmClient(int connFd, uint64_t connId) {
+    BoostGfxThreadQoS("gfx-shm-cli");
+    // Send 1-byte ready ack 'S' AFTER detaching from epoll so guest's first
+    // sendmsg(SCM_RIGHTS) is guaranteed to be read by recvmsg() below.
+    const uint8_t ready = 0x53u;
+    if (send(connFd, &ready, 1, MSG_NOSIGNAL) != 1) {
+        close(connFd);
+        return;
+    }
+
+    for (;;) {
+        SvboxShmReq req{};
+        struct iovec iov{};
+        iov.iov_base = &req;
+        iov.iov_len = sizeof(req);
+        char cmsgBuf[CMSG_SPACE(sizeof(int))] = {};
+        struct msghdr msg{};
+        msg.msg_iov = &iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsgBuf;
+        msg.msg_controllen = sizeof(cmsgBuf);
+
+        ssize_t n = -1;
+        do {
+            n = recvmsg(connFd, &msg, MSG_CMSG_CLOEXEC);
+        } while (n < 0 && errno == EINTR);
+        if (n <= 0) break;
+
+        int recvdFd = -1;
+        for (struct cmsghdr* cm = CMSG_FIRSTHDR(&msg); cm != nullptr; cm = CMSG_NXTHDR(&msg, cm)) {
+            if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS &&
+                cm->cmsg_len >= CMSG_LEN(sizeof(int))) {
+                std::memcpy(&recvdFd, CMSG_DATA(cm), sizeof(int));
+                break;
+            }
+        }
+        if (static_cast<size_t>(n) < sizeof(req)) {
+            size_t got = static_cast<size_t>(n);
+            bool ok = true;
+            while (got < sizeof(req)) {
+                ssize_t m = recv(connFd, reinterpret_cast<uint8_t*>(&req) + got, sizeof(req) - got, 0);
+                if (m < 0 && errno == EINTR) continue;
+                if (m <= 0) { ok = false; break; }
+                got += static_cast<size_t>(m);
+            }
+            if (!ok) {
+                if (recvdFd >= 0) close(recvdFd);
+                break;
+            }
+        }
+
+        uint8_t ack = 0;
+        if (req.op == 1u) { // REGISTER
+            constexpr uint64_t kMaxShmBytes = 512ULL * 1024ULL * 1024ULL;
+            if (recvdFd >= 0 && req.shmId != 0 && req.size > 0 && req.size <= kMaxShmBytes) {
+                void* mapped = mmap(nullptr, static_cast<size_t>(req.size),
+                                    PROT_READ | PROT_WRITE, MAP_SHARED, recvdFd, 0);
+                close(recvdFd);
+                recvdFd = -1;
+                if (mapped != MAP_FAILED && mapped != nullptr) {
+                    auto reg = std::make_shared<SvboxShmRegion>();
+                    reg->ptr = static_cast<uint8_t*>(mapped);
+                    reg->size = req.size;
+                    reg->ownerConnId = connId;
+                    {
+                        std::lock_guard<std::mutex> lk(g_svboxShmMu);
+                        g_svboxShmMap[req.shmId] = std::move(reg);
+                    }
+                    ack = 1;
+                }
+            }
+        } else if (req.op == 2u) { // UNREGISTER
+            if (req.shmId != 0) {
+                std::lock_guard<std::mutex> lk(g_svboxShmMu);
+                auto it = g_svboxShmMap.find(req.shmId);
+                if (it != g_svboxShmMap.end() && it->second->ownerConnId == connId) {
+                    g_svboxShmMap.erase(it);
+                }
+            }
+            ack = 1;
+        }
+        if (recvdFd >= 0) close(recvdFd);
+        if (send(connFd, &ack, 1, MSG_NOSIGNAL) != 1) break;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_svboxShmMu);
+        for (auto it = g_svboxShmMap.begin(); it != g_svboxShmMap.end(); ) {
+            if (it->second->ownerConnId == connId) {
+                it = g_svboxShmMap.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    close(connFd);
+}
+
+} // namespace
+
+extern "C" __attribute__((visibility("default")))
+bool svbox_shm_copy_from(uint64_t shm_id, uint64_t offset, void* dst, uint64_t len) {
+    if (!shm_id || !dst || !len) return false;
+    std::shared_ptr<SvboxShmRegion> reg;
+    {
+        std::lock_guard<std::mutex> lk(g_svboxShmMu);
+        auto it = g_svboxShmMap.find(shm_id);
+        if (it == g_svboxShmMap.end()) return false;
+        reg = it->second;
+    }
+    if (!reg || !reg->ptr || offset > reg->size || len > reg->size - offset) return false;
+    std::memcpy(dst, reg->ptr + offset, static_cast<size_t>(len));
+    return true;
+}
+
+extern "C" __attribute__((visibility("default")))
+bool svbox_shm_copy_to(uint64_t shm_id, uint64_t offset, const void* src, uint64_t len) {
+    if (!shm_id || !src || !len) return false;
+    std::shared_ptr<SvboxShmRegion> reg;
+    {
+        std::lock_guard<std::mutex> lk(g_svboxShmMu);
+        auto it = g_svboxShmMap.find(shm_id);
+        if (it == g_svboxShmMap.end()) return false;
+        reg = it->second;
+    }
+    if (!reg || !reg->ptr || offset > reg->size || len > reg->size - offset) return false;
+    std::memcpy(reg->ptr + offset, src, static_cast<size_t>(len));
+    return true;
+}
 
 static void GfxstreamHiLogBridge(char severity, const char* file, unsigned int line,
                                  int64_t /*timestamp_us*/, const char* message) {
@@ -561,6 +718,16 @@ void ServerLoop() {
                             c.kind = ConnKind::Refcount;
                             data = rest;
                             len = restLen;
+                        } else if (svc == "svbox_shm") {
+                            int connFd = fd;
+                            epoll_ctl(epfd, EPOLL_CTL_DEL, connFd, nullptr);
+                            int fl = fcntl(connFd, F_GETFL, 0);
+                            if (fl >= 0) fcntl(connFd, F_SETFL, fl & ~O_NONBLOCK);
+                            conns.erase(fd);
+                            uint64_t cid = g_nextShmConnId.fetch_add(1, std::memory_order_relaxed);
+                            std::thread(HandleShmClient, connFd, cid).detach();
+                            alive = true;
+                            break;
                         } else {
                             GFX_LOGE("Unknown pipe service: %s", svc.c_str());
                             alive = false;
