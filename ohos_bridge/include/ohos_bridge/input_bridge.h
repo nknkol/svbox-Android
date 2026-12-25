@@ -6,7 +6,9 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -217,9 +219,37 @@ private:
     static constexpr size_t kMaxLinuxKeyCode = 768;
     std::mutex kbdStateMu_;
     bool evdevKeyDown_[kMaxLinuxKeyCode] = {};
+    bool evdevKeyWithShortcutMod_[kMaxLinuxKeyCode] = {};
+    uint32_t shortcutModMask_ = 0;
 
     std::mutex scrollCbMu_;
     ScrollInjectFn scrollInjectFn_;
+
+    struct TrackpadSample {
+        int64_t tsUs = 0;
+        float hscroll = 0.0f;
+        float vscroll = 0.0f;
+    };
+    struct TrackpadCoastState {
+        bool inContact = false;
+        bool coasting = false;
+        int displaySlot = 0;
+        float nx = 0.5f;
+        float ny = 0.5f;
+        float velX = 0.0f;       // Android scroll units / sec
+        float velY = 0.0f;
+        int64_t lastSampleUs = 0;
+        int64_t coastStartUs = 0;
+        int64_t lastTickUs = 0;
+        std::deque<TrackpadSample> samples;
+    };
+    std::mutex tpMu_;
+    std::condition_variable tpCv_;
+    bool tpStop_ = false;
+    TrackpadCoastState tpState_;
+    std::thread tpThread_;
+    void TrackpadCoastLoop();
+    void CancelTrackpadCoast();
 
     struct PinchState {
         bool active = false;

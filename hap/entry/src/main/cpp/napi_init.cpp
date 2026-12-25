@@ -1817,6 +1817,33 @@ napi_value EnsureDirNapi(napi_env env, napi_callback_info info) {
     return out;
 }
 
+napi_value EntryExistsNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string p = argc > 0 ? GetStringArg(env, args[0]) : "";
+    struct stat st = {};
+    bool ok = !p.empty() && (lstat(p.c_str(), &st) == 0);
+    napi_value out = nullptr;
+    napi_get_boolean(env, ok, &out);
+    return out;
+}
+
+napi_value ChmodWorldRwNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string p = argc > 0 ? GetStringArg(env, args[0]) : "";
+    bool ok = false;
+    struct stat st = {};
+    if (!p.empty() && stat(p.c_str(), &st) == 0) {
+        ok = (chmod(p.c_str(), S_ISDIR(st.st_mode) ? 0777 : 0666) == 0);
+    }
+    napi_value out = nullptr;
+    napi_get_boolean(env, ok, &out);
+    return out;
+}
+
 napi_value GetStatusNapi(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {};
@@ -3202,6 +3229,8 @@ napi_value Init(napi_env env, napi_value exports) {
         { "extractZip64Async", nullptr, ExtractZip64AsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "extractTarGzAsync", nullptr, ExtractTarGzAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "ensureDir", nullptr, EnsureDirNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "entryExists", nullptr, EntryExistsNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "chmodWorldRw", nullptr, ChmodWorldRwNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setGpuMode", nullptr, SetGpuModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setSyscallMode", nullptr, SetSyscallModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "setArm32TranslatorMode", nullptr, SetArm32TranslatorModeNapi, nullptr, nullptr, nullptr, napi_default, nullptr },

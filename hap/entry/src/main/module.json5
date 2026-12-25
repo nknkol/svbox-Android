@@ -77,7 +77,8 @@
         "orientation": "auto_rotation_unspecified",
         "backgroundModes": [
           "taskKeeping",
-          "audioPlayback"
+          "audioPlayback",
+          "dataTransfer"
         ],
         "exported": true,
         "skills": [

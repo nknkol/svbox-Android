@@ -1171,6 +1171,7 @@ struct AppWindowPage {
             .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, this.displaySlot, this.instanceId))
             .width(this.winMode === 'adaptive' ? '100%' : this.computeFitWidth())
             .height(this.winMode === 'adaptive' ? '100%' : this.computeFitHeight())
+            .renderFit(RenderFit.RESIZE_FILL)
             .backgroundColor($r('sys.color.background_primary'))
         }
 

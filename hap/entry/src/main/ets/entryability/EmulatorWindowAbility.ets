@@ -13,6 +13,7 @@ import {
   updateDecorButtonTheme
 } from '../common/WindowHelper';
 import { hostImeManager } from '../common/HostImeController';
+import { setHostClipboardForeground } from '../common/InputBridgeHelper';
 import { registerActiveBridgeContext } from '../common/ShareAndSafBridge';
 import { initAppLang, tr } from '../common/I18n';
 import { DeviceInstance, GlobalSettings, instanceManager, normalizeCloseAction } from '../model/InstanceModel';
@@ -245,12 +246,14 @@ export default class EmulatorWindowAbility extends UIAbility {
         native.daemonNotifyWindowActive(this.instanceId, 0, true);
         hostImeManager.setWindowActive(0, true, this.instanceId);
         native.daemonWmRpcAsync(this.instanceId, 'FOCUS_DISPLAY 0').catch(() => {});
+        setHostClipboardForeground(true, this.instanceId);
       }
     } catch (_e) {
     }
   }
 
   onBackground(): void {
+    setHostClipboardForeground(false);
     try {
       hostImeManager.setWindowActive(0, false, this.instanceId);
       if (daemonClient.isRunning(this.instanceId)) {

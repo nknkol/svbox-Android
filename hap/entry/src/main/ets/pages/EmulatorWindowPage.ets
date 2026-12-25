@@ -44,11 +44,18 @@ import {
   MacroAutomationOverlay
 } from '../components/KeymapOverlay';
 import { BenchmarkSheet } from '../components/BenchmarkDialog';
+import { SharedStorageSheet } from '../components/SharedStorageDialog';
 import { getSlotWindow, snapWindowToStageAspect, WindowSnapResult } from '../common/WindowHelper';
 import { daemonClient, DaemonRuntimeStatus, daemonXComponentId } from '../common/DaemonClient';
 import { DeviceInstance, instanceManager, normalizeExecutionMode } from '../model/InstanceModel';
 import { getAppLang, localizeRuntimeStatus, tr } from '../common/I18n';
-import { getAppBundleName, importMultipleFilesToDir, pickPhotosToDir } from '../common/UserDirHelper';
+import {
+  buildAndroidMediaScanCmd,
+  getAppBundleName,
+  importMultipleFilesToDir,
+  pickPhotosToDir,
+  resolveBestShareDir
+} from '../common/UserDirHelper';
 
 const TAG: string = 'SvboxEmuPage';
 
@@ -118,6 +125,7 @@ struct EmulatorWindowPage {
   @State private showKeymapEditor: boolean = false;
   @State private showMacroPanel: boolean = false;
   @State private showBenchmarkSheet: boolean = false;
+  @State private showSharedStorageSheet: boolean = false;
   @State private execMode: string = 'native';
   @State private switchingExecMode: boolean = false;
   @State private floatBallExpanded: boolean = false;
@@ -245,6 +253,19 @@ struct EmulatorWindowPage {
   }
 
   @Builder
+  private sharedStorageSheetBuilder() {
+    SharedStorageSheet({
+      filesDir: this.getFilesDir(),
+      tempDir: this.sandboxTempDir.length > 0 ? this.sandboxTempDir : '/data/storage/el2/base/haps/entry/temp',
+      instanceId: this.targetId(),
+      dataSubdir: this.resolveTargetDataSubdir(),
+      isInstanceRunning: this.running,
+      onClose: (): void => { this.showSharedStorageSheet = false; },
+      onToast: (msg: string): void => { this.showToast(msg); }
+    })
+  }
+
+  @Builder
   private phoneFloatingBallOverlay() {
     if (this.floatBallExpanded) {
       Column({ space: Spacing.SM }) {
@@ -286,6 +307,12 @@ struct EmulatorWindowPage {
           }
           .width(38).height(38).backgroundColor('#33FFFFFF')
           .onClick(() => { this.handleToggleHostIme(); this.floatBallExpanded = false; })
+
+          Button({ type: ButtonType.Circle }) {
+            SymbolGlyph($r('sys.symbol.folder')).fontSize(IconSize.SM).fontColor(['#80C4FF'])
+          }
+          .width(38).height(38).backgroundColor('#33FFFFFF')
+          .onClick(() => { this.floatBallExpanded = false; this.showSharedStorageSheet = true; })
 
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.bolt_fill')).fontSize(IconSize.SM).fontColor(['#FFD666'])
@@ -1007,23 +1034,24 @@ struct EmulatorWindowPage {
   }
 
   private resolveTargetDataSubdir(): string {
-    const inst: DeviceInstance | undefined = instanceManager.getById(this.getFilesDir(), this.targetId());
-    return inst && inst.dataSubdir.length > 0 ? inst.dataSubdir : 'data';
+    const inst: DeviceInstance | undefined = instanceManager.getFreshById(this.getFilesDir(), this.targetId());
+    return inst && inst.dataSubdir.length > 0 ? inst.dataSubdir : 'userdata14';
   }
 
   private async handleImportFiles(): Promise<void> {
     try {
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const dstDir: string = `${this.getFilesDir()}/${this.resolveTargetDataSubdir()}/data/media/0/Download/HarmonyShare`;
+      // Write directly into active shareHostDir (bind-mounted at /storage/emulated/0/Download/HarmonyShare)
+      const dstDir: string = resolveBestShareDir(this.getFilesDir());
       const imported: string[] = await importMultipleFilesToDir(ctx, dstDir, 12);
       if (imported.length === 0) return;
       if (this.running) {
         const tmpOut: string = `${this.sandboxTempDir.length > 0 ? this.sandboxTempDir : '/data/storage/el2/base/haps/entry/temp'}/scan_${Date.now()}.txt`;
-        let cmds: string = '';
+        const gPaths: string[] = [];
         for (let i: number = 0; i < imported.length; i++) {
-          const safe: string = imported[i].replace(/"/g, '');
-          cmds += `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file:///sdcard/Download/HarmonyShare/${safe}" >/dev/null 2>&1; `;
+          gPaths.push(`/storage/emulated/0/Download/HarmonyShare/${imported[i]}`);
         }
+        const cmds: string = buildAndroidMediaScanCmd(gPaths);
         native.daemonRunGuestCmdAsync(this.targetId(), cmds, tmpOut).catch(() => {});
       }
       this.showToast(tr(
@@ -1044,11 +1072,11 @@ struct EmulatorWindowPage {
       if (imported.length === 0) return;
       if (this.running) {
         const tmpOut: string = `${this.sandboxTempDir.length > 0 ? this.sandboxTempDir : '/data/storage/el2/base/haps/entry/temp'}/scan_${Date.now()}.txt`;
-        let cmds: string = '';
+        const gPaths: string[] = [];
         for (let i: number = 0; i < imported.length; i++) {
-          const safe: string = imported[i].replace(/"/g, '');
-          cmds += `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file:///sdcard/Pictures/HarmonyShare/${safe}" >/dev/null 2>&1; `;
+          gPaths.push(`/storage/emulated/0/Pictures/HarmonyShare/${imported[i]}`);
         }
+        const cmds: string = buildAndroidMediaScanCmd(gPaths);
         native.daemonRunGuestCmdAsync(this.targetId(), cmds, tmpOut).catch(() => {});
       }
       this.showToast(tr(
@@ -1408,6 +1436,7 @@ struct EmulatorWindowPage {
           .width(this.surfaceBoxW())
           .height(this.surfaceBoxH())
           .rotate({ angle: this.surfaceRotateAngle() })
+          .renderFit(RenderFit.RESIZE_FILL)
           .backgroundColor('#000000')
 
         if (this.keymapProfile.enabled && this.keymapProfile.showHints &&
@@ -1506,6 +1535,13 @@ struct EmulatorWindowPage {
       showClose: false,
       backgroundColor: $r('sys.color.background_secondary'),
       onDisappear: (): void => { this.showBenchmarkSheet = false; }
+    })
+    .bindSheet($$this.showSharedStorageSheet, this.sharedStorageSheetBuilder(), {
+      height: SheetSize.LARGE,
+      dragBar: true,
+      showClose: false,
+      backgroundColor: $r('sys.color.background_secondary'),
+      onDisappear: (): void => { this.showSharedStorageSheet = false; }
     })
     .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, 0, this.targetId()))
   }

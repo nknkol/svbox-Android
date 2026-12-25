@@ -314,6 +314,8 @@ private:
     std::atomic<uint32_t> activeDisplayMask_{0};
     std::atomic<uint64_t> hideSeq_{0};
     std::atomic<uint64_t> fgBoostSeq_{0};
+    std::atomic<int64_t> displayHiddenSinceMs_[16]{};
+    std::atomic<uint64_t> displayThawSeq_[16]{};
     std::atomic<bool> wasHiddenOrBg_{false};
     std::atomic<bool> pendingRefreshPulse_{false};
     std::atomic<int64_t> inactiveSinceMs_{0};

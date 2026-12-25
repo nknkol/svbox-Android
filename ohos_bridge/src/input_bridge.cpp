@@ -375,9 +375,17 @@ void InputBridge::Start(const std::string& touchSockPath,
     {
         std::lock_guard<std::mutex> lk(kbdStateMu_);
         std::memset(evdevKeyDown_, 0, sizeof(evdevKeyDown_));
+        std::memset(evdevKeyWithShortcutMod_, 0, sizeof(evdevKeyWithShortcutMod_));
+        shortcutModMask_ = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lk(tpMu_);
+        tpStop_ = false;
+        tpState_ = TrackpadCoastState{};
     }
 
     running_.store(true);
+    tpThread_ = std::thread(&InputBridge::TrackpadCoastLoop, this);
     if (!touchSockPath.empty()) {
         touchSrv_.kind = DevKind::Touch;
         touchSrv_.displaySlot = 0;
@@ -428,6 +436,17 @@ void InputBridge::StartSecondaryTouch(int displaySlot, const std::string& sockPa
 void InputBridge::Stop() {
     ReleaseAllKeys();
     running_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(tpMu_);
+        tpStop_ = true;
+        tpState_.coasting = false;
+        tpState_.inContact = false;
+        tpState_.samples.clear();
+    }
+    tpCv_.notify_all();
+    if (tpThread_.joinable()) {
+        tpThread_.join();
+    }
     DetachGameControllerKit();
     auto stopSrv = [](EvdevServer& srv) {
         if (srv.listenFd >= 0) {
@@ -856,6 +875,12 @@ void InputBridge::InjectTouchFrameForDisplay(int displaySlot, const TouchPointIn
     if (!running_.load() || !pts || count <= 0) return;
     if (displaySlot < 0 || displaySlot > kMaxSecondaryDisplays) return;
     if (count > 10) count = 10;
+    for (int i = 0; i < count; ++i) {
+        if (pts[i].action == 0 && pts[i].fingerId != 9001) {
+            CancelTrackpadCoast();
+            break;
+        }
+    }
 
     EvdevServer* targetSrv = &touchSrv_;
     std::mutex* stateMu = &touchStateMu_;
@@ -1076,6 +1101,7 @@ void InputBridge::InjectMouseForDisplay(int displaySlot, int action, int button,
             *lastAx = ax;
             *lastAy = ay;
         }
+        CancelTrackpadCoast();
         InjectTouchForDisplay(displaySlot, kMouseFingerId, 0, x, y);
     } else if (action == 3) {
         bool down = false;
@@ -1108,6 +1134,81 @@ void InputBridge::InjectScrollForDisplay(int displaySlot, float x, float y, floa
     InjectAxisForDisplay(displaySlot, x, y, 0.0f, deltaY, 0.0f, 0, 1);
 }
 
+void InputBridge::CancelTrackpadCoast() {
+    std::lock_guard<std::mutex> lk(tpMu_);
+    tpState_.coasting = false;
+    tpState_.velX = 0.0f;
+    tpState_.velY = 0.0f;
+}
+
+void InputBridge::TrackpadCoastLoop() {
+    SchedQos::SetCurrentThreadQoS(SchedQos::Level::UserInteractive, "input-tp-coast");
+    constexpr float kFriction = 4.2f;       // HarmonyOS-native trackpad exponential decay (1/s)
+    constexpr float kStopSpeed = 0.35f;     // units/sec threshold to end coasting
+    constexpr int64_t kMaxCoastUs = 1800000; // 1.8s hard cap
+    constexpr int64_t kTickUs = 8333;       // 120Hz cadence
+
+    while (true) {
+        int slot = 0;
+        float nx = 0.5f;
+        float ny = 0.5f;
+        float stepX = 0.0f;
+        float stepY = 0.0f;
+        {
+            std::unique_lock<std::mutex> lk(tpMu_);
+            tpCv_.wait(lk, [this]() { return tpStop_ || !running_.load() || tpState_.coasting; });
+            if (tpStop_ || !running_.load()) break;
+
+            struct timeval tv = NowMonotonicTv();
+            int64_t nowUs = static_cast<int64_t>(tv.tv_sec) * 1000000LL + tv.tv_usec;
+            int64_t dtUs = (tpState_.lastTickUs > 0) ? (nowUs - tpState_.lastTickUs) : kTickUs;
+            if (dtUs < 2000) {
+                tpCv_.wait_for(lk, std::chrono::microseconds(kTickUs - dtUs));
+                continue;
+            }
+            if (dtUs > 50000) dtUs = 50000;
+            tpState_.lastTickUs = nowUs;
+
+            if (nowUs - tpState_.coastStartUs > kMaxCoastUs) {
+                tpState_.coasting = false;
+                continue;
+            }
+            float dtSec = static_cast<float>(dtUs) * 1e-6f;
+            float decay = std::exp(-kFriction * dtSec);
+            // Analytical integral of v0 * exp(-k * t) over [0, dt]
+            float avgScale = (1.0f - decay) / kFriction;
+            stepX = tpState_.velX * avgScale;
+            stepY = tpState_.velY * avgScale;
+            tpState_.velX *= decay;
+            tpState_.velY *= decay;
+
+            float speed = std::hypot(tpState_.velX, tpState_.velY);
+            slot = tpState_.displaySlot;
+            nx = tpState_.nx;
+            ny = tpState_.ny;
+            if (speed < kStopSpeed) {
+                tpState_.coasting = false;
+            }
+        }
+
+        if (std::fabs(stepX) >= 0.005f || std::fabs(stepY) >= 0.005f) {
+            ScrollInjectFn cb;
+            {
+                std::lock_guard<std::mutex> lk(scrollCbMu_);
+                cb = scrollInjectFn_;
+            }
+            if (cb && running_.load()) {
+                cb(slot, nx, ny, std::clamp(stepY, -6.0f, 6.0f), std::clamp(stepX, -6.0f, 6.0f));
+            }
+        }
+
+        std::unique_lock<std::mutex> lk(tpMu_);
+        if (tpState_.coasting && !tpStop_ && running_.load()) {
+            tpCv_.wait_for(lk, std::chrono::microseconds(kTickUs));
+        }
+    }
+}
+
 void InputBridge::InjectAxisForDisplay(int displaySlot, float x, float y,
                                        float deltaX, float deltaY, float pinchScale,
                                        int axisAction, int sourceType) {
@@ -1130,6 +1231,7 @@ void InputBridge::InjectAxisForDisplay(int displaySlot, float x, float y,
         PinchState& ps = pinchState_[displaySlot];
         bool isPinchEvent = ps.active || (hasPinchScale && std::fabs(deltaX) < 0.01f && std::fabs(deltaY) < 0.01f);
         if (isPinchEvent) {
+            CancelTrackpadCoast();
             float minSpan = static_cast<float>(std::min(sw, sh));
             if (axisAction == 3 || axisAction == 4 || (ps.active && pinchScale <= 0.01f)) {
                 if (ps.active) {
@@ -1167,8 +1269,6 @@ void InputBridge::InjectAxisForDisplay(int displaySlot, float x, float y,
     }
 
     // 2. Mouse wheel & trackpad two-finger vertical/horizontal scroll
-    if (std::fabs(deltaX) < 0.001f && std::fabs(deltaY) < 0.001f) return;
-
     // Normalize surface pointer position -> [0..1] in Android display coordinates
     float nx = std::clamp(x / static_cast<float>(sw), 0.0f, 1.0f);
     float ny = std::clamp(y / static_cast<float>(sh), 0.0f, 1.0f);
@@ -1190,27 +1290,122 @@ void InputBridge::InjectAxisForDisplay(int displaySlot, float x, float y,
 
     // HarmonyOS NDK axis convention:
     //   Mouse wheel (sourceType == 1 or discrete axisAction == 0): degrees (~15 per detent), + = scroll down
-    //   Trackpad 2-finger swipe (axisAction == BEGIN/UPDATE/END): px delta, +Y = swipe up (scroll down), +X = swipe right
+    //   Trackpad 2-finger swipe (axisAction == BEGIN/UPDATE/END/CANCEL): px delta, +Y = swipe up (scroll down)
     // Android MotionEvent.ACTION_SCROLL convention:
     //   AXIS_VSCROLL: + = scroll up, - = scroll down (~1.0 per wheel detent)
     //   AXIS_HSCROLL: + = scroll right, - = scroll left
-    bool isTrackpad = (axisAction == 1 || axisAction == 2 || axisAction == 3) && (sourceType != 1);
+    bool isTrackpad = (sourceType != 1) && (axisAction == 1 || axisAction == 2 || axisAction == 3 || axisAction == 4);
+
+    if (isTrackpad) {
+        struct timeval tv = NowMonotonicTv();
+        int64_t nowUs = static_cast<int64_t>(tv.tv_sec) * 1000000LL + tv.tv_usec;
+
+        if (axisAction == 4 /* CANCEL */) {
+            std::lock_guard<std::mutex> lk(tpMu_);
+            tpState_.inContact = false;
+            tpState_.coasting = false;
+            tpState_.samples.clear();
+            return;
+        }
+        if (axisAction == 3 /* END */) {
+            bool startCoast = false;
+            {
+                std::lock_guard<std::mutex> lk(tpMu_);
+                tpState_.inContact = false;
+                while (!tpState_.samples.empty() && nowUs - tpState_.samples.front().tsUs > 90000) {
+                    tpState_.samples.pop_front();
+                }
+                if (tpState_.samples.size() >= 2 && (nowUs - tpState_.lastSampleUs) <= 85000) {
+                    int64_t spanUs = tpState_.samples.back().tsUs - tpState_.samples.front().tsUs;
+                    if (spanUs < 12000) spanUs = 12000;
+                    float sumX = 0.0f;
+                    float sumY = 0.0f;
+                    for (const auto& s : tpState_.samples) {
+                        sumX += s.hscroll;
+                        sumY += s.vscroll;
+                    }
+                    float spanSec = static_cast<float>(spanUs) * 1e-6f;
+                    float vx = std::clamp(sumX / spanSec, -60.0f, 60.0f);
+                    float vy = std::clamp(sumY / spanSec, -60.0f, 60.0f);
+                    if (std::hypot(vx, vy) >= 1.8f) {
+                        tpState_.displaySlot = displaySlot;
+                        tpState_.nx = nx;
+                        tpState_.ny = ny;
+                        tpState_.velX = vx;
+                        tpState_.velY = vy;
+                        tpState_.coastStartUs = nowUs;
+                        tpState_.lastTickUs = nowUs;
+                        tpState_.coasting = true;
+                        startCoast = true;
+                    }
+                }
+                tpState_.samples.clear();
+            }
+            if (startCoast) {
+                tpCv_.notify_one();
+            }
+            return;
+        }
+
+        // BEGIN (1) or UPDATE (2)
+        float vscroll = std::clamp(-deltaY / 42.0f, -12.0f, 12.0f);
+        float hscroll = std::clamp(deltaX / 42.0f, -12.0f, 12.0f);
+        {
+            std::lock_guard<std::mutex> lk(tpMu_);
+            if (axisAction == 1 || !tpState_.inContact || tpState_.displaySlot != displaySlot) {
+                tpState_.coasting = false;
+                tpState_.inContact = true;
+                tpState_.displaySlot = displaySlot;
+                tpState_.samples.clear();
+            }
+            tpState_.nx = nx;
+            tpState_.ny = ny;
+            if (std::fabs(vscroll) >= 0.005f || std::fabs(hscroll) >= 0.005f) {
+                tpState_.samples.push_back({ nowUs, hscroll, vscroll });
+                tpState_.lastSampleUs = nowUs;
+                while (!tpState_.samples.empty() && nowUs - tpState_.samples.front().tsUs > 90000) {
+                    tpState_.samples.pop_front();
+                }
+            }
+        }
+        if (std::fabs(vscroll) < 0.005f && std::fabs(hscroll) < 0.005f) return;
+
+        ScrollInjectFn cb;
+        {
+            std::lock_guard<std::mutex> lk(scrollCbMu_);
+            cb = scrollInjectFn_;
+        }
+        if (cb) {
+            cb(displaySlot, nx, ny, vscroll, hscroll);
+            return;
+        }
+    } else {
+        // Mouse wheel cancels any active trackpad coasting immediately.
+        CancelTrackpadCoast();
+        // HarmonyOS may repeat the last wheel delta on END/CANCEL; drop END (3) and CANCEL (4).
+        if (axisAction == 3 || axisAction == 4) return;
+        if (std::fabs(deltaX) < 0.001f && std::fabs(deltaY) < 0.001f) return;
+
+        float vscroll = std::clamp(-deltaY / 15.0f, -12.0f, 12.0f);
+        float hscroll = std::clamp(deltaX / 15.0f, -12.0f, 12.0f);
+        if (std::fabs(vscroll) < 0.01f && std::fabs(hscroll) < 0.01f) return;
+
+        ScrollInjectFn cb;
+        {
+            std::lock_guard<std::mutex> lk(scrollCbMu_);
+            cb = scrollInjectFn_;
+        }
+        if (cb) {
+            cb(displaySlot, nx, ny, vscroll, hscroll);
+            return;
+        }
+    }
+
+    // Fallback when WM agent is not yet online: smooth synthetic touch swipe
     float divisor = isTrackpad ? 42.0f : 15.0f;
     float vscroll = std::clamp(-deltaY / divisor, -12.0f, 12.0f);
     float hscroll = std::clamp(deltaX / divisor, -12.0f, 12.0f);
     if (std::fabs(vscroll) < 0.01f && std::fabs(hscroll) < 0.01f) return;
-
-    ScrollInjectFn cb;
-    {
-        std::lock_guard<std::mutex> lk(scrollCbMu_);
-        cb = scrollInjectFn_;
-    }
-    if (cb) {
-        cb(displaySlot, nx, ny, vscroll, hscroll);
-        return;
-    }
-
-    // Fallback when WM agent is not yet online: smooth synthetic touch swipe
     constexpr int32_t kScrollFinger = 9001;
     float stepY = std::clamp(-vscroll * 48.0f, -180.0f, 180.0f);
     float stepX = std::clamp(hscroll * 48.0f, -180.0f, 180.0f);
@@ -1222,25 +1417,75 @@ void InputBridge::InjectAxisForDisplay(int displaySlot, float x, float y,
     InjectTouchForDisplay(displaySlot, kScrollFinger, 2, x - stepX, y - stepY);
 }
 
+static uint32_t ShortcutModBit(uint16_t linuxKey) {
+    switch (linuxKey) {
+        case KEY_LEFTCTRL:  return 1u;
+        case KEY_RIGHTCTRL: return 2u;
+        case KEY_LEFTALT:   return 4u;
+        case KEY_RIGHTALT:  return 8u;
+        case KEY_LEFTMETA:  return 16u;
+        case KEY_RIGHTMETA: return 32u;
+        default: return 0u;
+    }
+}
+
 void InputBridge::InjectLinuxKey(uint16_t linuxKey, bool down) {
     if (!running_.load() || linuxKey == 0 || linuxKey >= kMaxLinuxKeyCode) return;
+    std::vector<uint16_t> shortcutReleases;
     {
         std::lock_guard<std::mutex> lk(kbdStateMu_);
+        uint32_t modBit = ShortcutModBit(linuxKey);
         if (down) {
             // Like real Linux kernel evdev, never emit redundant EV_KEY value=1 while already held.
             // HarmonyOS MMI emits software key-repeat KEY_DOWN events while Android InputDispatcher
             // also runs its own repeat timer; suppressing duplicate DOWN prevents 2x repeat bursts.
             if (evdevKeyDown_[linuxKey]) return;
             evdevKeyDown_[linuxKey] = true;
+            if (modBit != 0u) {
+                shortcutModMask_ |= modBit;
+            } else if (shortcutModMask_ != 0u) {
+                evdevKeyWithShortcutMod_[linuxKey] = true;
+            }
         } else {
+            // When Ctrl / Alt / Meta is released, immediately release any non-modifier keys
+            // pressed while that modifier was held (e.g. C/V/A/Z from Ctrl+C/Ctrl+V) BEFORE
+            // releasing the modifier, so HarmonyOS swallowing a shortcut letter's KEY_UP can
+            // NEVER cause infinite auto-repeat in Android.
+            if (modBit != 0u) {
+                shortcutModMask_ &= ~modBit;
+                if (shortcutModMask_ == 0u) {
+                    for (size_t k = 1; k < kMaxLinuxKeyCode; ++k) {
+                        if (evdevKeyDown_[k] && evdevKeyWithShortcutMod_[k]) {
+                            evdevKeyDown_[k] = false;
+                            evdevKeyWithShortcutMod_[k] = false;
+                            shortcutReleases.push_back(static_cast<uint16_t>(k));
+                        }
+                    }
+                }
+            }
+            evdevKeyWithShortcutMod_[linuxKey] = false;
             // Drop orphan KEY_UP for keys whose KEY_DOWN was consumed in Stage 2 by HarmonyOS IME.
-            if (!evdevKeyDown_[linuxKey]) return;
+            if (!evdevKeyDown_[linuxKey]) {
+                if (shortcutReleases.empty()) return;
+                struct timeval tv = NowMonotonicTv();
+                std::vector<struct input_event> evs;
+                evs.reserve(shortcutReleases.size() + 1);
+                for (uint16_t rk : shortcutReleases) {
+                    PushEv(evs, tv, EV_KEY, rk, 0);
+                }
+                PushEv(evs, tv, EV_SYN, SYN_REPORT, 0);
+                BroadcastEvents(&kbdSrv_, evs.data(), evs.size() * sizeof(struct input_event));
+                return;
+            }
             evdevKeyDown_[linuxKey] = false;
         }
     }
     struct timeval tv = NowMonotonicTv();
     std::vector<struct input_event> evs;
-    evs.reserve(2);
+    evs.reserve(shortcutReleases.size() + 2);
+    for (uint16_t rk : shortcutReleases) {
+        PushEv(evs, tv, EV_KEY, rk, 0);
+    }
     PushEv(evs, tv, EV_KEY, linuxKey, down ? 1 : 0);
     PushEv(evs, tv, EV_SYN, SYN_REPORT, 0);
     BroadcastEvents(&kbdSrv_, evs.data(), evs.size() * sizeof(struct input_event));
@@ -1250,7 +1495,9 @@ void InputBridge::ReleaseAllKeys() {
     std::vector<uint16_t> held;
     {
         std::lock_guard<std::mutex> lk(kbdStateMu_);
+        shortcutModMask_ = 0;
         for (size_t k = 1; k < kMaxLinuxKeyCode; ++k) {
+            evdevKeyWithShortcutMod_[k] = false;
             if (evdevKeyDown_[k]) {
                 evdevKeyDown_[k] = false;
                 held.push_back(static_cast<uint16_t>(k));

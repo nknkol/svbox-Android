@@ -76,6 +76,7 @@ def main() -> None:
         (os.path.join(repo, "wm_agent", "libsvbox_wm_jni.so"), "bin/libsvbox_wm_jni.so", 0o755),
         (os.path.join(repo, "wm_agent", "svbox-wm-agent.jar"), "bin/svbox-wm-agent.jar", 0o644),
         (os.path.join(repo, "ime_bridge", "SvboxHostIme.apk"), "bin/SvboxHostIme.apk", 0o644),
+        (os.path.join(repo, "browser", "SvboxBrowser.apk"), "bin/SvboxBrowser.apk", 0o644),
     ]
     if os.path.exists(qemu_arm_bin):
         guest_bins.append((qemu_arm_bin, "bin/qemu-arm", 0o755))

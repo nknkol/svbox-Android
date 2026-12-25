@@ -22,16 +22,23 @@ import {
 } from '../common/DeviceProfile';
 import { getAppLang, initAppLang, normalizeLangPref, tr } from '../common/I18n';
 import {
+  ensurePhoneShareDirAuthorized,
   ensurePublicDownloadAccess,
   getAppBundleName,
+  isSandboxShareDir,
+  openDirInSystemFileManager,
   PersistedMountEntry,
+  PhoneShareAuthResult,
   pickAndPersistFolder,
   requestDesktopDirPermission,
   requestDocumentsDirPermission,
   requestDownloadDirPermission,
   requestWriteImagePermission,
   resolveBestBackupDir,
+  resolveBestShareDir,
   revokePersistedFolder,
+  supportsFolderPersist,
+  supportsFolderSelection,
   supportsPublicDirObtain
 } from '../common/UserDirHelper';
 import { defaultGlobalSettings, DeviceInstance, GlobalSettings } from '../model/InstanceModel';
@@ -1168,47 +1175,111 @@ export struct GlobalSettingsSheet {
               .width('100%')
             }
 
-            Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+            if (!supportsPublicDirObtain()) {
+              Divider().color($r('sys.color.comp_divider')).opacity(0.35)
 
-            Row({ space: Spacing.MD }) {
-              Column({ space: Spacing.XS }) {
-                Text(tr('自定义持久化目录挂载', 'Custom Persisted Folder Mounts', this.appLang))
-                  .fontSize(FontSize.BODY_LG)
-                  .fontColor($r('sys.color.font_primary'))
-                Text(tr(
-                  '选取鸿蒙任意文件夹挂载至 /sdcard/HarmonyMounts/<目录名>（重启应用自动保持授权）',
-                  'Mount any HarmonyOS folder into /sdcard/HarmonyMounts/<name> (persists across restarts)',
-                  this.appLang
-                ))
-                  .fontSize(FontSize.MICRO)
-                  .fontColor($r('sys.color.font_tertiary'))
+              Row({ space: Spacing.MD }) {
+                Column({ space: Spacing.XS }) {
+                  Text(tr('手机端共享存储目录', 'Phone Shared Storage Folder', this.appLang))
+                    .fontSize(FontSize.BODY_LG)
+                    .fontColor($r('sys.color.font_primary'))
+                  Text(isSandboxShareDir(resolveBestShareDir(this.filesDir))
+                    ? tr(
+                        `当前位于应用私有沙箱，点击授权以在系统「文件管理 → Download/${getAppBundleName()}/share」直接查看`,
+                        `Currently in private sandbox. Authorize to view in Files → Download/${getAppBundleName()}/share`,
+                        this.appLang
+                      )
+                    : tr(
+                        `已开启公共目录：${resolveBestShareDir(this.filesDir)}`,
+                        `Authorized public folder: ${resolveBestShareDir(this.filesDir)}`,
+                        this.appLang
+                      ))
+                    .fontSize(FontSize.MICRO)
+                    .fontColor($r('sys.color.font_tertiary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Button(
+                  isSandboxShareDir(resolveBestShareDir(this.filesDir))
+                    ? tr('授权下载目录', 'Authorize Folder', this.appLang)
+                    : tr('打开文件管理', 'Open in Files', this.appLang),
+                  { type: ButtonType.Capsule }
+                )
+                  .height(ControlSize.BTN_SM)
+                  .padding({ left: Spacing.MD, right: Spacing.MD })
+                  .fontSize(FontSize.CAPTION)
+                  .fontColor($r('sys.color.font_emphasize'))
+                  .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+                  .onClick(async () => {
+                    const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+                    if (!ctx) return;
+                    const curShare: string = resolveBestShareDir(this.filesDir);
+                    if (!isSandboxShareDir(curShare)) {
+                      const opened: boolean = await openDirInSystemFileManager(ctx, curShare);
+                      if (!opened) {
+                        this.onToast(tr('无法拉起系统文件管理，请在「下载」目录中查看', 'Could not open File Manager', this.appLang));
+                      }
+                      return;
+                    }
+                    const res: PhoneShareAuthResult = await ensurePhoneShareDirAuthorized(ctx, this.filesDir);
+                    if (res.authorized) {
+                      this.onToast(tr(
+                        `已授权共享目录：Download/${getAppBundleName()}/share（重启设备后生效）`,
+                        `Authorized Download/${getAppBundleName()}/share (restart device to apply)`,
+                        this.appLang
+                      ));
+                    } else {
+                      this.onToast(tr('未完成授权，请在系统弹窗中允许访问下载目录', 'Authorization not granted', this.appLang));
+                    }
+                  })
               }
-              .alignItems(HorizontalAlign.Start)
-              .layoutWeight(1)
-
-              Button(tr('+ 添加目录', '+ Add Folder', this.appLang), { type: ButtonType.Capsule })
-                .height(ControlSize.BTN_SM)
-                .padding({ left: Spacing.MD, right: Spacing.MD })
-                .fontSize(FontSize.CAPTION)
-                .fontColor($r('sys.color.font_emphasize'))
-                .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
-                .hoverEffect(HoverEffect.Highlight)
-                .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
-                .onClick(async () => {
-                  const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
-                  if (!ctx) return;
-                  const entry: PersistedMountEntry | undefined = await pickAndPersistFolder(ctx);
-                  if (!entry) return;
-                  const dup: boolean = this.customMounts.some((m: PersistedMountEntry): boolean => m.hostPath === entry.hostPath);
-                  if (dup) {
-                    this.onToast(tr('该目录已在挂载列表中', 'Folder is already mounted', this.appLang));
-                    return;
-                  }
-                  this.customMounts = this.customMounts.concat([entry]);
-                  this.onToast(tr(`已添加挂载：${entry.name}（保存并重启设备生效）`, `Added mount: ${entry.name} (save & restart device to apply)`, this.appLang));
-                })
+              .width('100%')
             }
-            .width('100%')
+
+            if (supportsFolderSelection() && supportsFolderPersist()) {
+              Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+
+              Row({ space: Spacing.MD }) {
+                Column({ space: Spacing.XS }) {
+                  Text(tr('自定义持久化目录挂载', 'Custom Persisted Folder Mounts', this.appLang))
+                    .fontSize(FontSize.BODY_LG)
+                    .fontColor($r('sys.color.font_primary'))
+                  Text(tr(
+                    '选取鸿蒙任意文件夹挂载至 /sdcard/HarmonyMounts/<目录名>（重启应用自动保持授权）',
+                    'Mount any HarmonyOS folder into /sdcard/HarmonyMounts/<name> (persists across restarts)',
+                    this.appLang
+                  ))
+                    .fontSize(FontSize.MICRO)
+                    .fontColor($r('sys.color.font_tertiary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Button(tr('+ 添加目录', '+ Add Folder', this.appLang), { type: ButtonType.Capsule })
+                  .height(ControlSize.BTN_SM)
+                  .padding({ left: Spacing.MD, right: Spacing.MD })
+                  .fontSize(FontSize.CAPTION)
+                  .fontColor($r('sys.color.font_emphasize'))
+                  .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+                  .hoverEffect(HoverEffect.Highlight)
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                  .onClick(async () => {
+                    const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+                    if (!ctx) return;
+                    const entry: PersistedMountEntry | undefined = await pickAndPersistFolder(ctx);
+                    if (!entry) return;
+                    const dup: boolean = this.customMounts.some((m: PersistedMountEntry): boolean => m.hostPath === entry.hostPath);
+                    if (dup) {
+                      this.onToast(tr('该目录已在挂载列表中', 'Folder is already mounted', this.appLang));
+                      return;
+                    }
+                    this.customMounts = this.customMounts.concat([entry]);
+                    this.onToast(tr(`已添加挂载：${entry.name}（保存并重启设备生效）`, `Added mount: ${entry.name} (save & restart device to apply)`, this.appLang));
+                  })
+              }
+              .width('100%')
+            }
 
             if (this.customMounts.length > 0) {
               Column({ space: Spacing.XS }) {

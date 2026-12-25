@@ -7,6 +7,7 @@ import { daemonClient } from '../common/DaemonClient';
 import { getDeviceFormFactor, getHostCapability, isPcDevice, isPhoneStandaloneOnlyMode } from '../common/DeviceProfile';
 import { getAppBundleName } from '../common/UserDirHelper';
 import { hostImeManager } from '../common/HostImeController';
+import { setHostClipboardForeground } from '../common/InputBridgeHelper';
 import { registerActiveBridgeContext } from '../common/ShareAndSafBridge';
 import { initAppLang } from '../common/I18n';
 import { DeviceInstance, GlobalSettings, instanceManager } from '../model/InstanceModel';
@@ -178,12 +179,14 @@ export default class AppWindowAbility extends UIAbility {
         native.daemonNotifyWindowActive(this.instanceId, slot, true);
         hostImeManager.setWindowActive(slot, true, this.instanceId);
         native.daemonWmRpcAsync(this.instanceId, `FOCUS_DISPLAY ${slot}`).catch(() => {});
+        setHostClipboardForeground(true, this.instanceId);
       } catch (_e) {
       }
     }
   }
 
   onBackground(): void {
+    setHostClipboardForeground(false);
     const slot: number = this.getCurrentSlot();
     if (slot >= 1 && daemonClient.isRunning(this.instanceId)) {
       try {

@@ -498,6 +498,7 @@ target_compile_definitions(vulkan.ranchu PRIVATE
 )
 target_compile_options(vulkan.ranchu PRIVATE -fvisibility=hidden -fstrict-aliasing)
 target_include_directories(vulkan.ranchu PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
     "${GF_ROOT}/system/vulkan"
     "${GF_ROOT}/host/include"
     "${GF_ROOT}/host/include/vulkan"

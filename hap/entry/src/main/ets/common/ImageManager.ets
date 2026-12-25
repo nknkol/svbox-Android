@@ -315,17 +315,19 @@ class ImageManagerService {
   private isRedroid64ManagedReady(filesDir: string): boolean {
     const managedDir: string = `${filesDir}/images/redroid14`;
     const managedRootfs: string = `${managedDir}/rootfs`;
-    // Note: never check system/bin/linker64 via accessSync — it is an absolute symlink
-    // to /apex/com.android.runtime/bin/linker64 which dangles on the host filesystem.
+    // Use native.entryExists (lstat) for linker64 so dangling symlinks on PC AND
+    // materialized copies on Phone both match android_runtime.cpp::hasUsableSandboxRootfs().
     return pathExistsSync(`${managedRootfs}/system/build.prop`) &&
       pathExistsSync(`${managedRootfs}/system/bin/surfaceflinger`) &&
+      native.entryExists(`${managedRootfs}/system/bin/linker64`) &&
       pathExistsSync(`${managedDir}/.ready`);
   }
 
   private isRedroid64LegacyReady(filesDir: string): boolean {
     const legacySandbox: string = `${filesDir}/rootfs14`;
     return pathExistsSync(`${legacySandbox}/system/build.prop`) &&
-      pathExistsSync(`${legacySandbox}/system/bin/surfaceflinger`);
+      pathExistsSync(`${legacySandbox}/system/bin/surfaceflinger`) &&
+      native.entryExists(`${legacySandbox}/system/bin/linker64`);
   }
 
   private isRedroid3264ManagedReady(filesDir: string): boolean {
@@ -333,6 +335,7 @@ class ImageManagerService {
     const managedRootfs: string = `${managedDir}/rootfs`;
     return pathExistsSync(`${managedRootfs}/system/build.prop`) &&
       pathExistsSync(`${managedRootfs}/system/bin/surfaceflinger`) &&
+      native.entryExists(`${managedRootfs}/system/bin/linker64`) &&
       pathExistsSync(`${managedRootfs}/system/bin/app_process32`) &&
       pathExistsSync(`${managedDir}/.ready`);
   }
@@ -523,10 +526,17 @@ class ImageManagerService {
   private async httpGetJsonText(url: string, headers: Record<string, string>): Promise<string> {
     const req: http.HttpRequest = http.createHttp();
     this.activeReq = req;
+    const reqHeaders: Record<string, string> = {};
+    reqHeaders['User-Agent'] = 'svbox-android/0.2.1 (HarmonyOS)';
+    const keys: string[] = Object.keys(headers);
+    for (let i: number = 0; i < keys.length; i++) {
+      const k: string = keys[i];
+      reqHeaders[k] = headers[k];
+    }
     try {
       const resp: http.HttpResponse = await req.request(url, {
         method: http.RequestMethod.GET,
-        header: headers,
+        header: reqHeaders,
         expectDataType: http.HttpDataType.STRING,
         usingCache: false,
         usingProxy: true,
@@ -553,7 +563,8 @@ class ImageManagerService {
     destPath: string,
     estBytes: number,
     onChunkProgress: (receivedBytes: number, totalBytes: number) => void,
-    headers?: Record<string, string>
+    headers?: Record<string, string>,
+    exactExpectedBytes: number = 0
   ): Promise<void> {
     const slashIdx: number = destPath.lastIndexOf('/');
     if (slashIdx > 0) {
@@ -609,16 +620,23 @@ class ImageManagerService {
 
     let httpCode: number = 0;
     try {
+      const reqHeaders: Record<string, string> = {};
+      reqHeaders['User-Agent'] = 'svbox-android/0.2.1 (HarmonyOS)';
+      if (headers) {
+        const hKeys: string[] = Object.keys(headers);
+        for (let i: number = 0; i < hKeys.length; i++) {
+          const k: string = hKeys[i];
+          reqHeaders[k] = headers[k];
+        }
+      }
       const reqOpts: http.HttpRequestOptions = {
         method: http.RequestMethod.GET,
+        header: reqHeaders,
         usingCache: false,
         usingProxy: true,
         connectTimeout: 30000,
         readTimeout: 0,
       };
-      if (headers) {
-        reqOpts.header = headers;
-      }
       httpCode = await req.requestInStream(url, reqOpts);
     } finally {
       try { req.off('dataReceive'); } catch (_e) {}
@@ -645,6 +663,13 @@ class ImageManagerService {
     if (received <= 0) {
       try { fileIo.unlinkSync(partPath); } catch (_e) {}
       throw new Error(tr('下载内容为空，请重试', 'Downloaded content is empty, please retry'));
+    }
+    if (exactExpectedBytes > 0 && received < exactExpectedBytes) {
+      try { fileIo.unlinkSync(partPath); } catch (_e) {}
+      throw new Error(tr(
+        `下载未完成（已接收 ${(received / (1024 * 1024)).toFixed(1)} MB / 预期 ${(exactExpectedBytes / (1024 * 1024)).toFixed(1)} MB），正在重试`,
+        `Download truncated (${(received / (1024 * 1024)).toFixed(1)} / ${(exactExpectedBytes / (1024 * 1024)).toFixed(1)} MB)`
+      ));
     }
     onChunkProgress(received, total > received ? total : received);
     try {
@@ -758,6 +783,7 @@ class ImageManagerService {
             const layerSize: number = layer.size ?? estBytes;
             const dst: string = i === 0 ? archivePath : `${filesDir}/image_cache/${itemId}_layer${i}.tar.gz`;
             const blobUrl: string = `${ep.registry}/v2/${repo}/blobs/${digest}`;
+            const exactSz: number = (layer.size && layer.size > 0) ? layer.size : 0;
             await this.downloadFileStreaming(
               blobUrl,
               dst,
@@ -778,8 +804,23 @@ class ImageManagerService {
                   ),
                 });
               },
-              { 'Authorization': `Bearer ${token}` }
+              { 'Authorization': `Bearer ${token}` },
+              exactSz
             );
+            // Verify gzip magic header (0x1f 0x8b) so HTML/CDN error responses never get passed to extractor
+            try {
+              const chkFd: fileIo.File = fileIo.openSync(dst, fileIo.OpenMode.READ_ONLY);
+              const magicBuf: ArrayBuffer = new ArrayBuffer(2);
+              const rd: number = fileIo.readSync(chkFd.fd, magicBuf);
+              fileIo.closeSync(chkFd);
+              const u8: Uint8Array = new Uint8Array(magicBuf);
+              if (rd < 2 || u8[0] !== 0x1f || u8[1] !== 0x8b) {
+                try { fileIo.unlinkSync(dst); } catch (_u) {}
+                throw new Error(tr('下载内容格式校验失败（非有效 gzip 镜像包）', 'Invalid gzip header from mirror'));
+              }
+            } catch (mErr) {
+              throw new Error(formatErrorMsg(mErr));
+            }
             doneBytes += layerSize;
           }
           downloadedOk = true;
@@ -814,6 +855,10 @@ class ImageManagerService {
 
     const extRes: string = await native.extractTarGzAsync(srcArchivePath, rootfsDir);
     if (!extRes.startsWith('OK')) {
+      await native.deleteManagedPathAsync(outDir);
+      if (!usingExternalSeed) {
+        await native.deleteManagedPathAsync(archivePath);
+      }
       return extRes;
     }
     // Extract any secondary layers if present
@@ -823,12 +868,29 @@ class ImageManagerService {
         if (!pathExistsSync(extraLayer)) break;
         const r2: string = await native.extractTarGzAsync(extraLayer, rootfsDir);
         if (!r2.startsWith('OK')) {
+          await native.deleteManagedPathAsync(outDir);
           return r2;
         }
         if (!keepArchive) {
           await native.deleteManagedPathAsync(extraLayer);
         }
       }
+    }
+
+    // Strict post-extract integrity check matching both isRedroid*ManagedReady() and native hasUsableSandboxRootfs()
+    const hasBuildProp: boolean = pathExistsSync(`${rootfsDir}/system/build.prop`);
+    const hasSf: boolean = pathExistsSync(`${rootfsDir}/system/bin/surfaceflinger`);
+    const hasLinker64: boolean = native.entryExists(`${rootfsDir}/system/bin/linker64`);
+    const hasApp32: boolean = itemId !== 'redroid14_3264' || pathExistsSync(`${rootfsDir}/system/bin/app_process32`);
+    if (!hasBuildProp || !hasSf || !hasLinker64 || !hasApp32) {
+      await native.deleteManagedPathAsync(outDir);
+      if (!usingExternalSeed) {
+        await native.deleteManagedPathAsync(archivePath);
+      }
+      return `ERR:${tr(
+        '固件解压后完整性校验失败（缺少关键系统文件），已清理残缺文件，请重新下载',
+        'Firmware integrity verification failed after extraction. Incomplete files were removed; please retry.'
+      )}`;
     }
 
     writeTextFileSync(`${outDir}/.ready`, `image=${repo}:${tag}\n`);
@@ -1141,9 +1203,11 @@ class ImageManagerService {
       if (!extRes.startsWith('OK')) {
         return extRes;
       }
-      if (!pathExistsSync(`${rootfsDir}/system/build.prop`)) {
+      if (!pathExistsSync(`${rootfsDir}/system/build.prop`) ||
+          !pathExistsSync(`${rootfsDir}/system/bin/surfaceflinger`) ||
+          !native.entryExists(`${rootfsDir}/system/bin/linker64`)) {
         await native.deleteManagedPathAsync(outDir);
-        return `ERR:${tr('解压后未检测到有效 Android 系统文件，请确认固件包格式正确', 'No valid Android system files found after extraction. Please verify the package.')}`;
+        return `ERR:${tr('解压后未检测到完整 Android 系统文件（缺少核心系统组件），请确认固件包格式正确', 'Incomplete Android system files after extraction. Please verify the firmware package.')}`;
       }
       if (itemId === 'redroid14_3264' && !pathExistsSync(`${rootfsDir}/system/bin/app_process32`)) {
         await native.deleteManagedPathAsync(outDir);

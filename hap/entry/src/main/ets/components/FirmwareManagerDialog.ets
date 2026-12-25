@@ -10,6 +10,7 @@ import {
   Spacing
 } from '../common/DesignTokens';
 import { ENABLE_PHONE_FORT_UI, getHostCapability, isPhoneStandaloneOnlyMode } from '../common/DeviceProfile';
+import { backgroundKeepAlive } from '../common/BackgroundKeepAlive';
 import { getAppLang, tr } from '../common/I18n';
 import {
   ImageDownloadProgress,
@@ -242,7 +243,7 @@ export struct FirmwareManagerSheet {
   @Prop promptDeviceName: string = '';
   onClose: () => void = (): void => {};
   onToast: (msg: string) => void = (_msg: string): void => {};
-  onFirmwareChanged: () => void = (): void => {};
+  onFirmwareChanged: (installedItemId?: string) => void = (_installedItemId?: string): void => {};
 
   @StorageProp('appLang') appLang: string = getAppLang();
   @State private status64: ImageItemStatus = emptyFwStatus('redroid14', false);
@@ -294,7 +295,7 @@ export struct FirmwareManagerSheet {
       this.detailText = p.detail;
       if (!this.localTaskActive) {
         this.refreshStatuses();
-        this.onFirmwareChanged();
+        this.onFirmwareChanged(p.phase === 'done' ? p.itemId : undefined);
       }
       return;
     }
@@ -346,20 +347,27 @@ export struct FirmwareManagerSheet {
     this.totalMb = 0;
     this.detailText = tr('正在连接高速下载节点...', 'Connecting to high-speed mirror...', this.appLang);
 
-    const res: string = await imageManager.downloadAndInstall(
-      itemId,
-      this.filesDir,
-      this.androidDir,
-      false,
-      (_p: ImageDownloadProgress): void => {}
-    );
+    const ctx: common.UIAbilityContext | undefined = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    await backgroundKeepAlive.setDownloadActive(ctx, true);
+    let res: string = 'ERR:Unknown';
+    try {
+      res = await imageManager.downloadAndInstall(
+        itemId,
+        this.filesDir,
+        this.androidDir,
+        false,
+        (_p: ImageDownloadProgress): void => {}
+      );
+    } finally {
+      await backgroundKeepAlive.setDownloadActive(ctx, false);
+    }
 
     this.localTaskActive = false;
     if (this.isAlive) {
       this.activeId = '';
       await this.refreshStatuses();
     }
-    this.onFirmwareChanged();
+    this.onFirmwareChanged(res === 'OK' ? itemId : undefined);
 
     if (res === 'OK') {
       const isGms: boolean = itemId === 'gms_full' || itemId === 'gms_microg';
@@ -412,7 +420,7 @@ export struct FirmwareManagerSheet {
         this.activeId = '';
         await this.refreshStatuses();
       }
-      this.onFirmwareChanged();
+      this.onFirmwareChanged(res === 'OK' ? itemId : undefined);
       if (res === 'OK') {
         this.onToast((isGmsFull || isMicrog)
           ? tr('Google 服务扩展包本地导入完成，可在设备设置中启用', 'Google Services add-on imported. Enable it in Device Settings.', this.appLang)

@@ -1774,6 +1774,10 @@ void AndroidRuntime::OnDisplaySurfaceDestroyed(int32_t displaySlot, OHNativeWind
 void AndroidRuntime::SetDisplayVisible(int32_t displaySlot, bool visible) {
     const bool show = visible && !paused_.load();
     bool stateChanged = true;
+    int64_t hiddenDurMs = 0;
+    uint64_t thawSeq = 0;
+    const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
     if (displaySlot >= 0 && displaySlot < 16) {
         const uint32_t bit = 1u << static_cast<uint32_t>(displaySlot);
         uint32_t prev = visibleDisplayMask_.load();
@@ -1784,7 +1788,14 @@ void AndroidRuntime::SetDisplayVisible(int32_t displaySlot, bool visible) {
         stateChanged = (((prev & bit) != 0) != visible);
         if (visible) {
             hideSeq_.fetch_add(1);
+            int64_t since = displayHiddenSinceMs_[displaySlot].exchange(0, std::memory_order_acq_rel);
+            if (since > 0 && nowMs > since) {
+                hiddenDurMs = nowMs - since;
+            }
+            thawSeq = displayThawSeq_[displaySlot].fetch_add(1, std::memory_order_acq_rel) + 1;
         } else {
+            displayHiddenSinceMs_[displaySlot].store(nowMs, std::memory_order_release);
+            displayThawSeq_[displaySlot].fetch_add(1, std::memory_order_acq_rel);
             if (displaySlot == 0) {
                 wasHiddenOrBg_.store(true, std::memory_order_release);
             }
@@ -1808,16 +1819,33 @@ void AndroidRuntime::SetDisplayVisible(int32_t displaySlot, bool visible) {
     if (!stateChanged && show) {
         return;
     }
-    if (displaySlot == 0) {
-        if (UseGfxstream()) {
-            GfxstreamBridge::Instance().SetVisible(show);
-        } else {
-            HwcRenderer::Instance().SetVisible(show);
+    auto applyVisible = [this](int32_t slot, bool v) {
+        if (slot == 0) {
+            if (UseGfxstream()) {
+                GfxstreamBridge::Instance().SetVisible(v);
+            } else {
+                HwcRenderer::Instance().SetVisible(v);
+            }
+            return;
         }
+        if (slot < 1 || slot >= SVBOX_GFX_MAX_DISPLAYS) return;
+        GfxstreamBridge::Instance().SetDisplayVisible(slot, v);
+    };
+    // Backported from svbox-Linux Invariant 3: after >= 1.5s in background / Dock (APP_NAP),
+    // defer resuming eglSwapBuffers/repaint by a 120ms thaw window (hidden inside Dock's 547ms
+    // AttractionAnimation) so APP_NAP thaw & OnAttachToFrameNode settle without RenderService stalls.
+    if (show && stateChanged && hiddenDurMs >= 1500 && displaySlot >= 0 && displaySlot < 16 && running_.load()) {
+        const uint32_t bit = 1u << static_cast<uint32_t>(displaySlot);
+        std::thread([this, displaySlot, bit, thawSeq, applyVisible]() {
+            if (!SleepCancelableMs(120)) return;
+            if (!running_.load() || paused_.load()) return;
+            if (displayThawSeq_[displaySlot].load(std::memory_order_acquire) != thawSeq) return;
+            if ((visibleDisplayMask_.load(std::memory_order_acquire) & bit) == 0) return;
+            applyVisible(displaySlot, true);
+        }).detach();
         return;
     }
-    if (displaySlot < 1 || displaySlot >= SVBOX_GFX_MAX_DISPLAYS) return;
-    GfxstreamBridge::Instance().SetDisplayVisible(displaySlot, show);
+    applyVisible(displaySlot, show);
 }
 
 void AndroidRuntime::PulseGuestRefreshRate() {
@@ -2614,23 +2642,36 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         mounts.push_back(injectLayer_ + "/system/etc/prop.default:/etc/prop.default");
     }
     if (includeStorageSubmounts) {
+        // Mount order: svbox's vfs_preferred_guest_path() picks the longest host-prefix match
+        // and breaks ties in favor of the LAST (most recently stacked) mount.
+        // Zygote clones ONE of /mnt/{installer,androidwritable,pass_through,user}/0/emulated
+        // onto /storage/emulated via MS_BIND|MS_REC (e.g., MediaProvider uses pass_through,
+        // ExternalStorageProvider/apps use user). Giving ALL FOUR trees identical /0 (+ share
+        // + extra_mounts) submounts AND putting static /storage/emulated/0 LAST guarantees
+        // File.getCanonicalPath() / realpath() ALWAYS returns /storage/emulated/0/... in
+        // MediaProvider, ExternalStorageProvider, Gallery, DocumentsUI, and every app!
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media/0:/sdcard");
-        mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media/0:/storage/emulated/0");
-        mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media/0:/storage/self/primary");
-        // Android 14 Zygote MountEmulatedStorage() bind-mounts /mnt/user/0/emulated onto
-        // /storage/emulated for every app process; bind all Android 14 scoped-storage views
-        // to persistent dataBase_/data/media so app external files never land in ephemeral runBase_.
-        mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media:/mnt/user/0/emulated");
-        mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media:/mnt/pass_through/0/emulated");
+        mounts.push_back(dataBase_ + "/data/media:/mnt/installer/0/emulated");
         mounts.push_back("-v");
         mounts.push_back(dataBase_ + "/data/media:/mnt/androidwritable/0/emulated");
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media:/mnt/installer/0/emulated");
+        mounts.push_back(dataBase_ + "/data/media:/mnt/pass_through/0/emulated");
+        mounts.push_back("-v");
+        mounts.push_back(dataBase_ + "/data/media:/mnt/user/0/emulated");
+        mounts.push_back("-v");
+        mounts.push_back(dataBase_ + "/data/media/0:/sdcard");
+        mounts.push_back("-v");
+        mounts.push_back(dataBase_ + "/data/media/0:/storage/self/primary");
+        mounts.push_back("-v");
+        mounts.push_back(dataBase_ + "/data/media/0:/mnt/installer/0/emulated/0");
+        mounts.push_back("-v");
+        mounts.push_back(dataBase_ + "/data/media/0:/mnt/androidwritable/0/emulated/0");
+        mounts.push_back("-v");
+        mounts.push_back(dataBase_ + "/data/media/0:/mnt/pass_through/0/emulated/0");
+        mounts.push_back("-v");
+        mounts.push_back(dataBase_ + "/data/media/0:/mnt/user/0/emulated/0");
+        mounts.push_back("-v");
+        mounts.push_back(dataBase_ + "/data/media/0:/storage/emulated/0");
     }
     if (!shareHostDir_.empty() && FileExists(shareHostDir_)) {
         mounts.push_back("-v");
@@ -2639,11 +2680,18 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
             mounts.push_back("-v");
             mounts.push_back(shareHostDir_ + ":/sdcard/Download/HarmonyShare:rw,nomnt");
             mounts.push_back("-v");
-            mounts.push_back(shareHostDir_ + ":/storage/emulated/0/Download/HarmonyShare:rw,nomnt");
-            mounts.push_back("-v");
             mounts.push_back(shareHostDir_ + ":/storage/self/primary/Download/HarmonyShare:rw,nomnt");
             mounts.push_back("-v");
+            mounts.push_back(shareHostDir_ + ":/mnt/installer/0/emulated/0/Download/HarmonyShare:rw,nomnt");
+            mounts.push_back("-v");
+            mounts.push_back(shareHostDir_ + ":/mnt/androidwritable/0/emulated/0/Download/HarmonyShare:rw,nomnt");
+            mounts.push_back("-v");
+            mounts.push_back(shareHostDir_ + ":/mnt/pass_through/0/emulated/0/Download/HarmonyShare:rw,nomnt");
+            mounts.push_back("-v");
             mounts.push_back(shareHostDir_ + ":/mnt/user/0/emulated/0/Download/HarmonyShare:rw,nomnt");
+            // Canonical /storage/emulated/0 path MUST come LAST!
+            mounts.push_back("-v");
+            mounts.push_back(shareHostDir_ + ":/storage/emulated/0/Download/HarmonyShare:rw,nomnt");
         }
     }
     // Optional HarmonyOS subdirectory passthroughs (Download/Documents/Desktop) &
@@ -2661,7 +2709,9 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
             std::string guestRel = line.substr(sep + 1);
             if (guestRel.find("..") != std::string::npos || guestRel.find(':') != std::string::npos) continue;
             if (access(hostDir.c_str(), R_OK | X_OK) != 0) continue;
-            MkdirP(dataBase_ + "/data/media/0/" + guestRel);
+            const std::string mntStub = dataBase_ + "/data/media/0/" + guestRel;
+            MkdirP(mntStub);
+            chmod(mntStub.c_str(), 0777);
             const char* modeFlag = (access(hostDir.c_str(), W_OK) == 0) ? ":rw,nomnt" : ":ro,nomnt";
             mounts.push_back("-v");
             mounts.push_back(hostDir + ":/data/media/0/" + guestRel + modeFlag);
@@ -2669,11 +2719,17 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
                 mounts.push_back("-v");
                 mounts.push_back(hostDir + ":/sdcard/" + guestRel + modeFlag);
                 mounts.push_back("-v");
-                mounts.push_back(hostDir + ":/storage/emulated/0/" + guestRel + modeFlag);
-                mounts.push_back("-v");
                 mounts.push_back(hostDir + ":/storage/self/primary/" + guestRel + modeFlag);
                 mounts.push_back("-v");
+                mounts.push_back(hostDir + ":/mnt/installer/0/emulated/0/" + guestRel + modeFlag);
+                mounts.push_back("-v");
+                mounts.push_back(hostDir + ":/mnt/androidwritable/0/emulated/0/" + guestRel + modeFlag);
+                mounts.push_back("-v");
+                mounts.push_back(hostDir + ":/mnt/pass_through/0/emulated/0/" + guestRel + modeFlag);
+                mounts.push_back("-v");
                 mounts.push_back(hostDir + ":/mnt/user/0/emulated/0/" + guestRel + modeFlag);
+                mounts.push_back("-v");
+                mounts.push_back(hostDir + ":/storage/emulated/0/" + guestRel + modeFlag);
             }
         }
     }
@@ -3452,11 +3508,28 @@ static std::string ResolveWritableShareDir(const std::string& sandboxFiles) {
     auto tryDir = [](const std::string& p) -> bool {
         if (p.empty()) return false;
         MkdirP(p);
-        return access(p.c_str(), W_OK | X_OK) == 0;
+        if (access(p.c_str(), W_OK | X_OK) == 0) {
+            chmod(p.c_str(), 0777);
+            return true;
+        }
+        return false;
     };
     if (access("/storage/Users/currentUser/Download", W_OK | X_OK) == 0 &&
         tryDir("/storage/Users/currentUser/Download/svbox-share")) {
         return "/storage/Users/currentUser/Download/svbox-share";
+    }
+    // Check persisted Phone DocumentPickerMode.DOWNLOAD directory (works for any bundle name)
+    if (!sandboxFiles.empty()) {
+        std::ifstream af(sandboxFiles + "/authorized_download_dir.txt");
+        std::string authDir;
+        if (std::getline(af, authDir)) {
+            while (!authDir.empty() && (authDir.back() == '\r' || authDir.back() == '\n' || authDir.back() == '/')) {
+                authDir.pop_back();
+            }
+            if (!authDir.empty() && access(authDir.c_str(), W_OK | X_OK) == 0 && tryDir(authDir + "/share")) {
+                return authDir + "/share";
+            }
+        }
     }
     if (access("/storage/Users/currentUser/Download/org.svbox.android", W_OK | X_OK) == 0 &&
         tryDir("/storage/Users/currentUser/Download/org.svbox.android/share")) {
@@ -3466,6 +3539,7 @@ static std::string ResolveWritableShareDir(const std::string& sandboxFiles) {
         ? "/data/storage/el2/base/haps/entry/files/share"
         : (sandboxFiles + "/share");
     MkdirP(fallback);
+    chmod(fallback.c_str(), 0777);
     return fallback;
 }
 
@@ -3636,6 +3710,8 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
         } else if (FileExists(rootfs3264TarGz)) {
             useSandboxTar3264 = true;
             rootfs = imgRedroid3264;
+        } else if (hasUsableSandboxRootfs(imgRedroid64)) {
+            rootfs = imgRedroid64;
         } else {
             return "尚未下载 Android 14 兼容版（32/64位）系统固件，请先下载或导入固件后再启动";
         }
@@ -3646,6 +3722,8 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
             rootfs = imgRedroid64;
         } else if (hasUsableSandboxRootfs(sandboxRootfs)) {
             rootfs = sandboxRootfs;
+        } else if (hasUsableSandboxRootfs(imgRedroid3264) && FileExists(imgRedroid3264 + "/system/bin/app_process32")) {
+            rootfs = imgRedroid3264;
         } else if (FileExists(sandboxRootfs + "/.imported_a14_v2") ||
                    FileExists(sandboxRootfs + "/.imported_a14_v1") ||
                    FileExists(rootfsTar)) {
@@ -4650,11 +4728,50 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     chmod((dataBase_ + "/data/misc/shared_relro").c_str(), 01777);
     if (!shareHostDir_.empty()) {
         MkdirP(shareHostDir_);
+        chmod(shareHostDir_.c_str(), 0777);
     }
     MkdirP(runBase_ + "/ipc/host_bridge");
     chmod((runBase_ + "/ipc/host_bridge").c_str(), 0777);
     MkdirP(dataBase_ + "/data/media/0/Pictures/HarmonyShare");
     MkdirP(dataBase_ + "/data/media/0/Download/HarmonyShare");
+    MkdirP(dataBase_ + "/data/media/0/.transforms");
+    // Without FUSE/sdcardfs, host-created external storage dirs appear as root:root inside svbox;
+    // grant 0777 so non-root Android apps (Gallery2, DownloadProvider, MediaProvider, browsers)
+    // can freely read/write Downloads, Pictures, DCIM, Movies, Music, Android/data, and HarmonyShare.
+    const char* extMediaDirs[] = {
+        "/data/media",
+        "/data/media/0",
+        "/data/media/0/.transforms",
+        "/data/media/0/Download",
+        "/data/media/0/Download/HarmonyShare",
+        "/data/media/0/Pictures",
+        "/data/media/0/Pictures/HarmonyShare",
+        "/data/media/0/DCIM",
+        "/data/media/0/DCIM/Camera",
+        "/data/media/0/Documents",
+        "/data/media/0/Movies",
+        "/data/media/0/Music",
+        "/data/media/0/Android",
+        "/data/media/0/Android/data",
+        "/data/media/0/Android/obb",
+    };
+    for (const char* msub : extMediaDirs) {
+        const std::string mp = dataBase_ + msub;
+        MkdirP(mp);
+        chmod(mp.c_str(), 0777);
+    }
+    // Migrate any files previously imported underneath the HarmonyShare bind-mount into shareHostDir_
+    // so they immediately reappear inside /storage/emulated/0/Download/HarmonyShare!
+    if (!shareHostDir_.empty()) {
+        const std::string shadowedShare = dataBase_ + "/data/media/0/Download/HarmonyShare";
+        if (shadowedShare != shareHostDir_ && FileExists(shadowedShare)) {
+            int movedShare = MergeDirMove(shadowedShare, shareHostDir_);
+            if (movedShare > 0) {
+                OH_LOG_INFO(LOG_APP, "Migrated %d shadowed HarmonyShare entries into %s",
+                            movedShare, shareHostDir_.c_str());
+            }
+        }
+    }
     {
         const std::string legacyEmulated = runBase_ + "/mnt/user/0/emulated/0";
         if (FileExists(legacyEmulated)) {
@@ -5774,10 +5891,26 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 }
             }
         }
+        // Stage download-capable WebView Browser APK into /system/app/SvboxBrowser (replaces AOSP Browser2 which lacks DownloadListener)
+        bool hasSvboxBrowser = false;
+        {
+            const std::string browserApkSrc =
+                pickFirst3(guestBin + "/SvboxBrowser.apk", hnpBin + "/SvboxBrowser.apk",
+                           androidDir_ + "/browser/SvboxBrowser.apk");
+            if (FileExists(browserApkSrc)) {
+                MkdirP(injectLayer_ + "/system/app/SvboxBrowser");
+                const std::string browserDst = injectLayer_ + "/system/app/SvboxBrowser/SvboxBrowser.apk";
+                if (CopyRegularFile(browserApkSrc, browserDst)) {
+                    chmod(browserDst.c_str(), 0644);
+                    hasSvboxBrowser = true;
+                }
+            }
+        }
         logLine("Staged injectLayer=" + injectLayer_ + " (gpuLibs=" + std::to_string(gpuCopied) +
                 ", audioHal=" + std::to_string(!audioHalPath_.empty()) +
                 ", cameraStub=" + std::to_string(!cameraSvcPath_.empty()) +
                 ", hostIme=" + std::to_string(hasHostIme) +
+                ", browser=" + std::to_string(hasSvboxBrowser) +
                 ", root=" + std::to_string(allowRoot) + ")");
     }
 
@@ -6559,6 +6692,15 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                     "pm disable-user --user 0 com.android.bluetooth >/dev/null 2>&1 || true; "
                     "ime enable org.svbox.ime/.SvboxHostImeService >/dev/null 2>&1 || true; "
                     "ime set org.svbox.ime/.SvboxHostImeService >/dev/null 2>&1 || true; "
+                    "chmod 0777 /storage/emulated/0/Download/HarmonyShare >/dev/null 2>&1 || true; "
+                    "pm enable --user 0 com.android.documentsui/.picker.PickActivity >/dev/null 2>&1 || true; "
+                    "cmd role add-role-holder --user 0 android.app.role.SYSTEM_DOCUMENT_MANAGER com.android.documentsui >/dev/null 2>&1 || true; "
+                    "pm grant com.android.gallery3d android.permission.READ_EXTERNAL_STORAGE >/dev/null 2>&1 || true; "
+                    "pm grant com.android.gallery3d android.permission.WRITE_EXTERNAL_STORAGE >/dev/null 2>&1 || true; "
+                    "pm grant com.android.gallery3d android.permission.READ_MEDIA_IMAGES >/dev/null 2>&1 || true; "
+                    "pm grant com.android.gallery3d android.permission.READ_MEDIA_VIDEO >/dev/null 2>&1 || true; "
+                    "(pm path org.svbox.browser >/dev/null 2>&1 && pm disable-user --user 0 org.chromium.webview_shell >/dev/null 2>&1) || true; "
+                    "content call --uri content://media --method scan_volume --arg external_primary >/dev/null 2>&1 || true; "
                     "wm fixed-to-user-rotation default >/dev/null 2>&1 || true; "
                     "LP=/data/user/0/com.android.launcher3/shared_prefs/com.android.launcher3.prefs.xml; "
                     "if [ -f \"$LP\" ] && ! grep -q 'pref_allowRotation.*true' \"$LP\"; then "
@@ -8228,6 +8370,12 @@ std::string AndroidRuntime::ExtractTarGzSync(const std::string& tarGzPath,
         }
     }
 
+    int gzErrNum = Z_OK;
+    const char* gzErrMsg = gzerror(gz, &gzErrNum);
+    if (gzErrNum != Z_OK && gzErrNum != Z_STREAM_END) {
+        return std::string("ERR:镜像解压校验失败 (") + (gzErrMsg ? gzErrMsg : "gzip error") + ")";
+    }
+
     int matOk = 0;
     for (int pass = 0; pass < 3 && !deferredSymlinks.empty(); ++pass) {
         std::vector<std::pair<std::string, std::string>> stillPending;
@@ -8252,6 +8400,26 @@ std::string AndroidRuntime::ExtractTarGzSync(const std::string& tarGzPath,
         }
         if (stillPending.size() == deferredSymlinks.size()) break;
         deferredSymlinks.swap(stillPending);
+    }
+
+    // Guarantee dynamic linker entries exist even on devices where symlink(2) is denied by SELinux (e.g. HarmonyOS Phone).
+    auto ensureLinkerMaterialized = [&](const std::string& linkRel, const std::string& targetRel) {
+        const std::string dst = outDir + "/" + linkRel;
+        const std::string src = outDir + "/" + targetRel;
+        if (!EntryExists(dst) && FileExists(src)) {
+            size_t sl = dst.rfind('/');
+            if (sl != std::string::npos) MkdirP(dst.substr(0, sl));
+            if (link(src.c_str(), dst.c_str()) == 0 || CopyRegularFile(src, dst)) {
+                chmod(dst.c_str(), 0755);
+                matOk++;
+            }
+        }
+    };
+    ensureLinkerMaterialized("system/bin/linker64", "system/apex/com.android.runtime/bin/linker64");
+    ensureLinkerMaterialized("system/bin/linker", "system/apex/com.android.runtime/bin/linker");
+
+    if (filesExtracted == 0 && matOk == 0) {
+        return "ERR:镜像包内容为空或已损坏，请重新下载";
     }
 
     return "OK:" + std::to_string(filesExtracted) + ":mat=" + std::to_string(matOk);

@@ -509,8 +509,8 @@ def main():
         "manifest",
         [
             (None, "package", TYPE_STRING, "org.svbox.ime"),
-            (ANDROID_NS, "versionCode", TYPE_INT_DEC, 2),
-            (ANDROID_NS, "versionName", TYPE_STRING, "1.1"),
+            (ANDROID_NS, "versionCode", TYPE_INT_DEC, 4),
+            (ANDROID_NS, "versionName", TYPE_STRING, "1.3"),
         ],
         [
             (
@@ -596,6 +596,7 @@ def main():
                             (ANDROID_NS, "name", TYPE_STRING, ".SafBridgeActivity"),
                             (ANDROID_NS, "label", TYPE_STRING, "HarmonyOS 文件"),
                             (ANDROID_NS, "theme", TYPE_REFERENCE, THEME_TRANSLUCENT_NO_TITLE),
+                            (ANDROID_NS, "enabled", TYPE_INT_BOOLEAN, True),
                             (ANDROID_NS, "exported", TYPE_INT_BOOLEAN, True),
                             (ANDROID_NS, "excludeFromRecents", TYPE_INT_BOOLEAN, True),
                         ],
@@ -604,7 +605,9 @@ def main():
                                 "intent-filter",
                                 [(ANDROID_NS, "priority", TYPE_INT_DEC, 1000)],
                                 [
-                                    ("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.OPEN_DOCUMENT")], []),
+                                    # Intentionally omit ACTION_OPEN_DOCUMENT so Android 14
+                                    # DocumentManagerRoleBehavior sees strictly one documenter
+                                    # (com.android.documentsui) and grants SYSTEM_DOCUMENT_MANAGER.
                                     ("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.GET_CONTENT")], []),
                                     ("action", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.action.CREATE_DOCUMENT")], []),
                                     ("category", [(ANDROID_NS, "name", TYPE_STRING, "android.intent.category.DEFAULT")], []),

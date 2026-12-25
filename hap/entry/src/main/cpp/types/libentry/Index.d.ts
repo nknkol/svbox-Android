@@ -136,6 +136,8 @@ export const assembleGmsLayerAsync: (stagingDir: string, outDir: string) => Prom
 export const extractZip64Async: (zipPath: string, outDir: string) => Promise<string>;
 export const extractTarGzAsync: (tarGzPath: string, outDir: string) => Promise<string>;
 export const ensureDir: (path: string) => boolean;
+export const entryExists: (path: string) => boolean;
+export const chmodWorldRw: (path: string) => boolean;
 export interface Arm32TranslatorInfo {
   installed: boolean;
   kind: string;       // 'tango' | 'exagear' | 'qemu'

@@ -284,6 +284,7 @@ export struct MultiOpenWallView {
           .focusable(true)
           .width(this.computeTileSurfaceSize(totalCount)[0])
           .height(this.computeTileSurfaceSize(totalCount)[1])
+          .renderFit(RenderFit.RESIZE_FILL)
           .backgroundColor('#000000')
 
         if (!this.isInstanceRunning(inst.id) ||
@@ -338,6 +339,7 @@ export struct MultiOpenWallView {
         .defaultFocus(true)
         .width(this.computeFocusedSurfaceSize()[0])
         .height(this.computeFocusedSurfaceSize()[1])
+        .renderFit(RenderFit.RESIZE_FILL)
         .backgroundColor('#000000')
 
       // Subtle top-center handle pill when chrome is hidden (guarantees access even if canvas fills 100%)

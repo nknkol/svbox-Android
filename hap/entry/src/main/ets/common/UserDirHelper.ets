@@ -1,4 +1,4 @@
-import { abilityAccessCtrl, bundleManager, common, Permissions } from '@kit.AbilityKit';
+import { abilityAccessCtrl, bundleManager, common, OpenLinkOptions, Permissions } from '@kit.AbilityKit';
 import { Environment, fileIo, fileShare, fileUri, picker } from '@kit.CoreFileKit';
 import { photoAccessHelper } from '@kit.MediaLibraryKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
@@ -7,7 +7,9 @@ import native from 'libentry.so';
 const TAG: string = 'SvboxUserDir';
 const FOLDER_OBTAIN_SYSCAP: string = 'SystemCapability.FileManagement.File.Environment.FolderObtain';
 const FOLDER_AUTH_SYSCAP: string = 'SystemCapability.FileManagement.AppFileService.FolderAuthorization';
+const FOLDER_SELECT_SYSCAP: string = 'SystemCapability.FileManagement.UserFileService.FolderSelection';
 const BUNDLE_NAME: string = 'org.svbox.android';
+const AUTH_DOWNLOAD_DIR_FILE: string = 'authorized_download_dir.txt';
 
 export interface PersistedMountEntry {
   id: string;
@@ -31,6 +33,49 @@ export function supportsFolderPersist(): boolean {
     return canIUse(FOLDER_AUTH_SYSCAP);
   } catch (_e) {
     return false;
+  }
+}
+
+export function supportsFolderSelection(): boolean {
+  try {
+    return canIUse(FOLDER_SELECT_SYSCAP);
+  } catch (_e) {
+    return false;
+  }
+}
+
+export function isSandboxShareDir(dirPath: string): boolean {
+  return dirPath.startsWith('/data/storage/');
+}
+
+export function readPersistedDownloadDir(filesDir: string): string {
+  if (!filesDir || filesDir.length === 0) return '';
+  const p: string = `${filesDir}/${AUTH_DOWNLOAD_DIR_FILE}`;
+  try {
+    if (!fileIo.accessSync(p)) return '';
+    const txt: string = fileIo.readTextSync(p).trim();
+    return txt.endsWith('/') ? txt.substring(0, txt.length - 1) : txt;
+  } catch (_e) {
+    return '';
+  }
+}
+
+export function persistAuthorizedDownloadDir(filesDir: string, dirPath: string): void {
+  if (!filesDir || filesDir.length === 0 || !dirPath || dirPath.length === 0) return;
+  const clean: string = dirPath.endsWith('/') ? dirPath.substring(0, dirPath.length - 1) : dirPath;
+  const p: string = `${filesDir}/${AUTH_DOWNLOAD_DIR_FILE}`;
+  try {
+    const f: fileIo.File = fileIo.openSync(
+      p,
+      fileIo.OpenMode.CREATE | fileIo.OpenMode.TRUNC | fileIo.OpenMode.WRITE_ONLY
+    );
+    try {
+      fileIo.writeSync(f.fd, `${clean}\n`);
+    } finally {
+      fileIo.closeSync(f);
+    }
+  } catch (e) {
+    hilog.warn(0x0000, TAG, 'persistAuthorizedDownloadDir warn: %{public}s', String(e));
   }
 }
 
@@ -174,7 +219,10 @@ export async function requestPublicDirPermissions(ctx: common.UIAbilityContext):
   return false;
 }
 
-export async function authorizeAppDownloadDir(ctx: common.UIAbilityContext): Promise<string> {
+export async function authorizeAppDownloadDir(
+  ctx: common.UIAbilityContext,
+  filesDir: string = ''
+): Promise<string> {
   try {
     const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
     const saveOpts: picker.DocumentSaveOptions = new picker.DocumentSaveOptions();
@@ -183,6 +231,9 @@ export async function authorizeAppDownloadDir(ctx: common.UIAbilityContext): Pro
     if (uris && uris.length > 0 && uris[0].length > 0) {
       const path: string = new fileUri.FileUri(uris[0]).path;
       if (path && path.length > 0) {
+        if (filesDir.length > 0) {
+          persistAuthorizedDownloadDir(filesDir, path);
+        }
         return path;
       }
     }
@@ -190,6 +241,59 @@ export async function authorizeAppDownloadDir(ctx: common.UIAbilityContext): Pro
     hilog.warn(0x0000, TAG, 'authorizeAppDownloadDir failed: %{public}s', String(e));
   }
   return '';
+}
+
+export interface PhoneShareAuthResult {
+  authorized: boolean;
+  shareDir: string;
+  migratedCount: number;
+}
+
+/**
+ * Authorizes the HarmonyOS public Download/<bundleName>/share directory on Phone
+ * via zero-permission DocumentPickerMode.DOWNLOAD and migrates any files from
+ * the private sandbox share directory into it.
+ */
+export async function ensurePhoneShareDirAuthorized(
+  ctx: common.UIAbilityContext,
+  filesDir: string
+): Promise<PhoneShareAuthResult> {
+  const authBase: string = await authorizeAppDownloadDir(ctx, filesDir);
+  if (authBase.length === 0) {
+    return { authorized: false, shareDir: resolveBestShareDir(filesDir), migratedCount: 0 };
+  }
+  const targetShare: string = `${authBase}/share`;
+  if (!isDirWritable(targetShare)) {
+    return { authorized: false, shareDir: resolveBestShareDir(filesDir), migratedCount: 0 };
+  }
+  native.chmodWorldRw(targetShare);
+  let migrated: number = 0;
+  const oldSandbox: string = filesDir.length > 0 ? `${filesDir}/share` : '';
+  if (oldSandbox.length > 0 && oldSandbox !== targetShare) {
+    try {
+      if (fileIo.accessSync(oldSandbox)) {
+        const names: string[] = fileIo.listFileSync(oldSandbox);
+        for (let i: number = 0; i < names.length; i++) {
+          const name: string = names[i];
+          const src: string = `${oldSandbox}/${name}`;
+          const dst: string = `${targetShare}/${name}`;
+          try {
+            const st: fileIo.Stat = fileIo.statSync(src);
+            if (!st.isFile()) continue;
+            if (!fileIo.accessSync(dst)) {
+              fileIo.copyFileSync(src, dst);
+              native.chmodWorldRw(dst);
+              fileIo.unlinkSync(src);
+              migrated += 1;
+            }
+          } catch (_fe) {
+          }
+        }
+      }
+    } catch (_le) {
+    }
+  }
+  return { authorized: true, shareDir: targetShare, migratedCount: migrated };
 }
 
 export async function ensurePublicDownloadAccess(ctx: common.UIAbilityContext): Promise<string> {
@@ -314,6 +418,13 @@ export function resolveBestBackupDir(filesDir: string, preferred?: string): stri
       return cand;
     }
   }
+  const persisted: string = readPersistedDownloadDir(filesDir);
+  if (persisted.length > 0) {
+    const cand: string = `${persisted}/backups`;
+    if (isDirWritable(cand)) {
+      return cand;
+    }
+  }
   const appDl: string = getAppDownloadDirPath();
   if (appDl.length > 0) {
     const cand: string = `${appDl}/backups`;
@@ -331,6 +442,15 @@ export function resolveBestShareDir(filesDir: string): string {
   if (dlRoot.length > 0) {
     const cand: string = `${dlRoot}/svbox-share`;
     if (isDirWritable(cand)) {
+      native.chmodWorldRw(cand);
+      return cand;
+    }
+  }
+  const persisted: string = readPersistedDownloadDir(filesDir);
+  if (persisted.length > 0) {
+    const cand: string = `${persisted}/share`;
+    if (isDirWritable(cand)) {
+      native.chmodWorldRw(cand);
       return cand;
     }
   }
@@ -338,12 +458,26 @@ export function resolveBestShareDir(filesDir: string): string {
   if (appDl.length > 0) {
     const cand: string = `${appDl}/share`;
     if (isDirWritable(cand)) {
+      native.chmodWorldRw(cand);
       return cand;
     }
   }
   const sandboxFallback: string = filesDir.length > 0 ? `${filesDir}/share` : '/data/storage/el2/base/haps/entry/files/share';
   native.ensureDir(sandboxFallback);
+  native.chmodWorldRw(sandboxFallback);
   return sandboxFallback;
+}
+
+export function buildAndroidMediaScanCmd(guestPaths: string[]): string {
+  let cmds: string = '';
+  for (let i: number = 0; i < guestPaths.length; i++) {
+    const safe: string = guestPaths[i].replace(/"/g, '').replace(/\$/g, '').replace(/`/g, '');
+    if (safe.length === 0) continue;
+    cmds += `chmod 0666 "${safe}" >/dev/null 2>&1 || true; `;
+    cmds += `content call --uri content://media --method scan_file --arg "${safe}" >/dev/null 2>&1 || true; `;
+    cmds += `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file://${safe}" >/dev/null 2>&1 || true; `;
+  }
+  return cmds;
 }
 
 function streamCopyFd(srcFd: number, dstFd: number): void {
@@ -463,6 +597,7 @@ export async function importMultipleFilesToDir(
   const imported: string[] = [];
   try {
     native.ensureDir(dstDir);
+    native.chmodWorldRw(dstDir);
     const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
     const opts: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
     opts.maxSelectNumber = maxSelect;
@@ -482,6 +617,7 @@ export async function importMultipleFilesToDir(
       const clean: string = sanitizeMountSubdirName(name);
       const dstPath: string = `${dstDir}/${clean}`;
       if (copyUriToLocalFile(uri, dstPath)) {
+        native.chmodWorldRw(dstPath);
         imported.push(clean);
       }
     }
@@ -504,6 +640,7 @@ export async function pickPhotosToDir(
   const imported: string[] = [];
   try {
     native.ensureDir(dstDir);
+    native.chmodWorldRw(dstDir);
     const photoPicker: photoAccessHelper.PhotoViewPicker = new photoAccessHelper.PhotoViewPicker();
     const opts: photoAccessHelper.PhotoSelectOptions = new photoAccessHelper.PhotoSelectOptions();
     opts.maxSelectNumber = maxSelect;
@@ -530,6 +667,7 @@ export async function pickPhotosToDir(
       const clean: string = sanitizeMountSubdirName(name);
       const dstPath: string = `${dstDir}/${clean}`;
       if (copyUriToLocalFile(uri, dstPath)) {
+        native.chmodWorldRw(dstPath);
         imported.push(clean);
       }
     }
@@ -547,18 +685,46 @@ export async function saveMediaToHostGallery(
   srcFilePath: string,
   extRaw: string
 ): Promise<boolean> {
+  const extClean: string = extRaw.replace('.', '').toLowerCase();
+  const ext: string = extClean.length > 0 ? extClean : 'jpg';
+  const isVideo: boolean = ext === 'mp4' || ext === 'mov' || ext === 'mkv' || ext === 'webm';
+  const mediaType: photoAccessHelper.PhotoType = isVideo
+    ? photoAccessHelper.PhotoType.VIDEO
+    : photoAccessHelper.PhotoType.IMAGE;
+  const helper: photoAccessHelper.PhotoAccessHelper = photoAccessHelper.getPhotoAccessHelper(ctx);
   try {
-    const ext: string = extRaw.replace('.', '').toLowerCase();
-    const isVideo: boolean = ext === 'mp4' || ext === 'mov' || ext === 'mkv' || ext === 'webm';
-    const mediaType: photoAccessHelper.PhotoType = isVideo
-      ? photoAccessHelper.PhotoType.VIDEO
-      : photoAccessHelper.PhotoType.IMAGE;
-    const helper: photoAccessHelper.PhotoAccessHelper = photoAccessHelper.getPhotoAccessHelper(ctx);
-    const uri: string = await helper.createAsset(mediaType, ext.length > 0 ? ext : 'jpg');
-    if (!uri || uri.length === 0) return false;
+    const uri: string = await helper.createAsset(mediaType, ext);
+    if (uri && uri.length > 0) {
+      const src: fileIo.File = fileIo.openSync(srcFilePath, fileIo.OpenMode.READ_ONLY);
+      try {
+        const dst: fileIo.File = fileIo.openSync(uri, fileIo.OpenMode.READ_WRITE);
+        try {
+          streamCopyFd(src.fd, dst.fd);
+        } finally {
+          fileIo.closeSync(dst);
+        }
+      } finally {
+        fileIo.closeSync(src);
+      }
+      return true;
+    }
+  } catch (e) {
+    hilog.warn(0x0000, TAG, 'createAsset fallback to showAssetsCreationDialog: %{public}s', String(e));
+  }
+  // Zero-permission official HarmonyOS fallback (works on Phone without WRITE_IMAGEVIDEO)
+  try {
+    const srcUri: string = fileUri.getUriFromPath(srcFilePath);
+    const cfg: photoAccessHelper.PhotoCreationConfig = {
+      fileNameExtension: ext,
+      photoType: mediaType,
+    };
+    const desUris: Array<string> = await helper.showAssetsCreationDialog([srcUri], [cfg]);
+    if (!desUris || desUris.length === 0 || desUris[0].length === 0) {
+      return false;
+    }
     const src: fileIo.File = fileIo.openSync(srcFilePath, fileIo.OpenMode.READ_ONLY);
     try {
-      const dst: fileIo.File = fileIo.openSync(uri, fileIo.OpenMode.READ_WRITE);
+      const dst: fileIo.File = fileIo.openSync(desUris[0], fileIo.OpenMode.READ_WRITE | fileIo.OpenMode.CREATE);
       try {
         streamCopyFd(src.fd, dst.fd);
       } finally {
@@ -568,8 +734,37 @@ export async function saveMediaToHostGallery(
       fileIo.closeSync(src);
     }
     return true;
+  } catch (e2) {
+    hilog.warn(0x0000, TAG, 'saveMediaToHostGallery dialog failed: %{public}s', String(e2));
+    return false;
+  }
+}
+
+/**
+ * Open a host directory directly in HarmonyOS File Manager via filemanager://openDirectory
+ * (backported from svbox-Linux commit 4618a8c). Works on PC/Tablet and Phone for public
+ * Download directories (e.g. Download/svbox-share or Download/org.svbox.android/share).
+ */
+export async function openDirInSystemFileManager(
+  ctx: common.UIAbilityContext,
+  dirPath: string
+): Promise<boolean> {
+  if (!dirPath || dirPath.length === 0) return false;
+  try {
+    let dirUri: string = dirPath;
+    if (dirPath.startsWith('/')) {
+      dirUri = fileUri.getUriFromPath(dirPath);
+    }
+    const params: Record<string, Object> = {};
+    params['fileUri'] = dirUri;
+    const opts: OpenLinkOptions = {
+      parameters: params
+    };
+    await ctx.openLink('filemanager://openDirectory', opts);
+    return true;
   } catch (e) {
-    hilog.warn(0x0000, TAG, 'saveMediaToHostGallery failed: %{public}s', String(e));
+    hilog.warn(0x0000, TAG, 'openDirInSystemFileManager(%{public}s) failed: %{public}s',
+      dirPath, String(e));
     return false;
   }
 }

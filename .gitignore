@@ -65,6 +65,10 @@ ime_bridge/.tools/
 ime_bridge/build/
 ime_bridge/SvboxHostIme.apk
 
+# Built-in lightweight WebView browser build outputs
+browser/build/
+browser/SvboxBrowser.apk
+
 # Cross-platform benchmark suite signing keys & build/run artifacts
 bench_suite/.tools/
 bench_suite/build/

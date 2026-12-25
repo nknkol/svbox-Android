@@ -9,10 +9,12 @@ import native from 'libentry.so';
 import { daemonClient } from './DaemonClient';
 import { getAppLang, tr } from './I18n';
 import {
+  buildAndroidMediaScanCmd,
   copyUriToLocalFile,
   exportFileViaPicker,
   importMultipleFilesToDir,
-  pickPhotosToDir
+  pickPhotosToDir,
+  resolveBestShareDir
 } from './UserDirHelper';
 import { DeviceInstance, GlobalSettings, instanceManager } from '../model/InstanceModel';
 
@@ -453,27 +455,33 @@ export async function handleIncomingHarmonyShare(
                 hilog.warn(0x0000, TAG, 'incoming APK install warn: %{public}s', String(err));
               });
             } else {
-              // Store in Download/HarmonyShare if device is stopped so user doesn't lose the APK
-              const fallbackDir: string = `${filesDir}/${target.dataSubdir}/data/media/0/Download/HarmonyShare`;
+              // Store in active shareHostDir (mounted at /storage/emulated/0/Download/HarmonyShare)
+              const fallbackDir: string = resolveBestShareDir(filesDir);
               native.ensureDir(fallbackDir);
-              copyUriToLocalFile(recUri, `${fallbackDir}/${cleanName}`);
+              native.chmodWorldRw(fallbackDir);
+              if (copyUriToLocalFile(recUri, `${fallbackDir}/${cleanName}`)) {
+                native.chmodWorldRw(`${fallbackDir}/${cleanName}`);
+              }
             }
           }
         } else if (isMediaRecord(recUtd, cleanName)) {
           const dstDir: string = `${filesDir}/${target.dataSubdir}/data/media/0/Pictures/HarmonyShare`;
           native.ensureDir(dstDir);
+          native.chmodWorldRw(dstDir);
           if (copyUriToLocalFile(recUri, `${dstDir}/${cleanName}`)) {
+            native.chmodWorldRw(`${dstDir}/${cleanName}`);
             mediaCount += 1;
-            const safe: string = cleanName.replace(/"/g, '');
-            scanCmds += `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file:///sdcard/Pictures/HarmonyShare/${safe}" >/dev/null 2>&1; `;
+            scanCmds += buildAndroidMediaScanCmd([`/storage/emulated/0/Pictures/HarmonyShare/${cleanName}`]);
           }
         } else {
-          const dstDir: string = `${filesDir}/${target.dataSubdir}/data/media/0/Download/HarmonyShare`;
+          // Write directly into active shareHostDir (mounted at /storage/emulated/0/Download/HarmonyShare)
+          const dstDir: string = resolveBestShareDir(filesDir);
           native.ensureDir(dstDir);
+          native.chmodWorldRw(dstDir);
           if (copyUriToLocalFile(recUri, `${dstDir}/${cleanName}`)) {
+            native.chmodWorldRw(`${dstDir}/${cleanName}`);
             fileCount += 1;
-            const safe: string = cleanName.replace(/"/g, '');
-            scanCmds += `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file:///sdcard/Download/HarmonyShare/${safe}" >/dev/null 2>&1; `;
+            scanCmds += buildAndroidMediaScanCmd([`/storage/emulated/0/Download/HarmonyShare/${cleanName}`]);
           }
         }
       } else if (recContent.length > 0) {

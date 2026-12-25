@@ -2445,13 +2445,15 @@ public class SvboxWmAgent {
     private String cmdSetSafBridge(boolean enabled) {
         final String script = enabled
                 ? "pm enable --user 0 org.svbox.ime/.SafBridgeActivity >/dev/null 2>&1 || true; "
-                  + "pm disable --user 0 com.android.documentsui/.picker.PickActivity >/dev/null 2>&1 || true; "
+                  + "pm enable --user 0 com.android.documentsui/.picker.PickActivity >/dev/null 2>&1 || true; "
                   + "pm disable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity >/dev/null 2>&1 || true; "
-                  + "pm disable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerGetContentActivity >/dev/null 2>&1 || true"
+                  + "pm disable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerGetContentActivity >/dev/null 2>&1 || true; "
+                  + "cmd role add-role-holder --user 0 android.app.role.SYSTEM_DOCUMENT_MANAGER com.android.documentsui >/dev/null 2>&1 || true"
                 : "pm disable --user 0 org.svbox.ime/.SafBridgeActivity >/dev/null 2>&1 || true; "
                   + "pm enable --user 0 com.android.documentsui/.picker.PickActivity >/dev/null 2>&1 || true; "
                   + "pm enable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerActivity >/dev/null 2>&1 || true; "
-                  + "pm enable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerGetContentActivity >/dev/null 2>&1 || true";
+                  + "pm enable --user 0 com.android.providers.media.module/com.android.providers.media.photopicker.PhotoPickerGetContentActivity >/dev/null 2>&1 || true; "
+                  + "cmd role add-role-holder --user 0 android.app.role.SYSTEM_DOCUMENT_MANAGER com.android.documentsui >/dev/null 2>&1 || true";
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {

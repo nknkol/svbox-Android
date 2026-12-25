@@ -807,10 +807,19 @@ static void vold_mkdir_p(const char *path, mode_t mode)
     if (len >= sizeof(tmp)) return;
     memcpy(tmp, path, len + 1);
     while (len > 1 && tmp[len - 1] == '/') tmp[--len] = '\0';
+    size_t media_root_len = 0;
+    if (g_data_dir[0] && (mode & 0002)) {
+        char mroot[1024];
+        snprintf(mroot, sizeof(mroot), "%s/data/media", g_data_dir);
+        size_t ml = strlen(mroot);
+        if (strncmp(tmp, mroot, ml) == 0 && (tmp[ml] == '/' || tmp[ml] == '\0'))
+            media_root_len = ml;
+    }
     for (char *p = tmp + 1; *p; p++) {
         if (*p == '/') {
             *p = '\0';
-            if (mkdir(tmp, mode) == 0 && (mode & 0002))
+            int created = (mkdir(tmp, mode) == 0);
+            if ((mode & 0002) && (created || (media_root_len > 0 && (size_t)(p - tmp) >= media_root_len)))
                 (void)chmod(tmp, mode);
             *p = '/';
         }
@@ -852,12 +861,19 @@ static void vold_prepare_user_dirs(int32_t user_id)
     if (!g_data_dir[0] || user_id < 0 || user_id > 999) return;
     const char *sub[] = {
         "data/media/%d",
+        "data/media/%d/.transforms",
+        "data/media/%d/Android",
         "data/media/%d/Android/data",
         "data/media/%d/Android/obb",
         "data/media/%d/Download",
+        "data/media/%d/Download/HarmonyShare",
         "data/media/%d/Pictures",
+        "data/media/%d/Pictures/HarmonyShare",
         "data/media/%d/DCIM",
+        "data/media/%d/DCIM/Camera",
         "data/media/%d/Documents",
+        "data/media/%d/Movies",
+        "data/media/%d/Music",
         "data/system_ce/%d",
         "data/system_de/%d",
         "data/misc_ce/%d",
@@ -1078,10 +1094,15 @@ static int add_service(const char *name, uint64_t node_ptr)
     for (int tries = 0; tries < 8; tries++) {
         size_t pos = 0;
         int got_reply = 0;
+        int failed_reply = 0;
         while (pos + 4 <= rcons) {
             uint32_t bcmd = 0;
             memcpy(&bcmd, rbuf + pos, 4); pos += 4;
             if (bcmd == SV_BR_NOOP || bcmd == SV_BR_TRANSACTION_COMPLETE || bcmd == SV_BR_SPAWN_LOOPER) continue;
+            else if (bcmd == SV_BR_DEAD_REPLY || bcmd == SV_BR_FAILED_REPLY) {
+                failed_reply = 1;
+                break;
+            }
             else if (bcmd == SV_BR_INCREFS || bcmd == SV_BR_ACQUIRE || bcmd == SV_BR_RELEASE || bcmd == SV_BR_DECREFS) pos += 16;
             else if (bcmd == SV_BR_REPLY) {
                 struct sv_binder_transaction_data rtr;
@@ -1091,9 +1112,22 @@ static int add_service(const char *name, uint64_t node_ptr)
             } else break;
         }
         if (got_reply) return 0;
+        if (failed_reply) return -1;
         if (binder_wr(NULL, 0, 0, rbuf, sizeof(rbuf), &rcons) < 0) return -1;
     }
-    return 0;
+    return -1;
+}
+
+static int add_service_retry(const char *name, uint64_t node_ptr, int max_tries)
+{
+    for (int i = 0; i < max_tries; i++) {
+        if (add_service(name, node_ptr) == 0)
+            return 0;
+        usleep(100000);
+    }
+    fprintf(stderr, "[svbox-netd] WARNING: failed to register '%s' after %d tries\n", name, max_tries);
+    fflush(stderr);
+    return -1;
 }
 
 static void handle_transaction(const struct sv_binder_transaction_data *tr)
@@ -1789,6 +1823,27 @@ int main(int argc, char **argv)
         return 1;
     }
     signal(SIGPIPE, SIG_IGN);
+    /* Reset mutable globals for clean in-process reuse. */
+    g_ctrl_sock = -1;
+    g_rpc_sock = -1;
+    g_proc_id = 0;
+    g_mmap_base = NULL;
+    g_mmap_len = 0;
+    g_net_sock_path[0] = '\0';
+    g_fwmark_sock_path[0] = '\0';
+    g_data_dir[0] = '\0';
+    g_net_state = NULL;
+    g_vold_listener = 0;
+    g_vold_has_listener = 0;
+    g_vold_created_users_mask = 0;
+    g_vold_unlocked_users_mask = 1u;
+    g_default_netid = 100;
+    g_phys_netid = 100;
+    g_vpn_netid = 0;
+    g_vpn_iface[0] = '\0';
+    g_vpn_uid_count = 0;
+    g_unsol_count = 0;
+
     const char *binder_sock = argv[1];
     int register_audio_stubs = 1;
     int register_vold = 1;
@@ -1831,28 +1886,28 @@ int main(int argc, char **argv)
     uint32_t enter = SV_BC_ENTER_LOOPER;
     binder_wr((const uint8_t *)&enter, sizeof(enter), sizeof(enter), NULL, 0, NULL);
 
-    if (add_service("netd", NODE_NETD) == 0)
+    if (add_service_retry("netd", NODE_NETD, 60) == 0)
         fprintf(stderr, "[svbox-netd] registered 'netd' (net_state=%s)\n", g_net_state ? "connected" : "fallback");
-    if (add_service("dnsresolver", NODE_DNSRESOLVER) == 0)
+    if (add_service_retry("dnsresolver", NODE_DNSRESOLVER, 30) == 0)
         fprintf(stderr, "[svbox-netd] registered 'dnsresolver'\n");
-    if (add_service("media.metrics", NODE_MEDIA_METRICS) == 0)
+    if (add_service_retry("media.metrics", NODE_MEDIA_METRICS, 20) == 0)
         fprintf(stderr, "[svbox-netd] registered 'media.metrics'\n");
-    if (add_service("android.system.suspend.ISystemSuspend/default", NODE_SYSTEM_SUSPEND) == 0)
+    if (add_service_retry("android.system.suspend.ISystemSuspend/default", NODE_SYSTEM_SUSPEND, 20) == 0)
         fprintf(stderr, "[svbox-netd] registered 'android.system.suspend.ISystemSuspend/default'\n");
-    if (add_service("suspend_control", NODE_SUSPEND_CTRL) == 0)
+    if (add_service_retry("suspend_control", NODE_SUSPEND_CTRL, 20) == 0)
         fprintf(stderr, "[svbox-netd] registered 'suspend_control'\n");
-    if (add_service("suspend_control_internal", NODE_SUSPEND_CTRL_INT) == 0)
+    if (add_service_retry("suspend_control_internal", NODE_SUSPEND_CTRL_INT, 20) == 0)
         fprintf(stderr, "[svbox-netd] registered 'suspend_control_internal'\n");
-    if (register_vold && add_service("vold", NODE_VOLD) == 0)
+    if (register_vold && add_service_retry("vold", NODE_VOLD, 60) == 0)
         fprintf(stderr, "[svbox-netd] registered 'vold' (FUSE-less, data_dir=%s)\n",
                 g_data_dir[0] ? g_data_dir : "<none>");
-    if (add_service("stats", NODE_STATSD) == 0)
+    if (add_service_retry("stats", NODE_STATSD, 20) == 0)
         fprintf(stderr, "[svbox-netd] registered 'stats' (stub)\n");
-    if (add_service("mdns", NODE_MDNS) == 0)
+    if (add_service_retry("mdns", NODE_MDNS, 20) == 0)
         fprintf(stderr, "[svbox-netd] registered 'mdns' (stub)\n");
     if (register_audio_stubs) {
-        add_service("media.audio_policy", NODE_AUDIO_POLICY);
-        add_service("media.audio_flinger", NODE_AUDIO_FLINGER);
+        add_service_retry("media.audio_policy", NODE_AUDIO_POLICY, 20);
+        add_service_retry("media.audio_flinger", NODE_AUDIO_FLINGER, 20);
     }
     fflush(stderr);
 

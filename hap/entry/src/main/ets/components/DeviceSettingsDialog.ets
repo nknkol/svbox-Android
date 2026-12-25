@@ -34,7 +34,16 @@ import {
 import { daemonClient, DaemonRuntimeStatus } from '../common/DaemonClient';
 import { getAppLang, tr } from '../common/I18n';
 import { imageManager } from '../common/ImageManager';
-import { resolveBestBackupDir, resolveBestShareDir } from '../common/UserDirHelper';
+import {
+  ensurePhoneShareDirAuthorized,
+  getAppBundleName,
+  isSandboxShareDir,
+  PhoneShareAuthResult,
+  resolveBestBackupDir,
+  resolveBestShareDir,
+  supportsPublicDirObtain
+} from '../common/UserDirHelper';
+import { SharedStorageSheet } from './SharedStorageDialog';
 import {
   TANGO_OTA_PRESETS,
   tangoOtaFetcher,
@@ -52,6 +61,7 @@ import {
   formatGpuModeLabel,
   formatRunModeLabel,
   normalizeArm32TranslatorMode,
+  normalizeBaseImageId,
   normalizeCloseAction,
   normalizeDiskLimitGb,
   normalizeDisplayHost,
@@ -213,6 +223,9 @@ export struct DeviceSettingsSheet {
   @State private draftBrand: string = '';
   @State private draftModel: string = '';
   @State private draftAdbPort: number = 5555;
+  @State private draftBaseImageId: string = 'redroid14';
+  @State private showSharedStorageSheet: boolean = false;
+  @State private authorizingShareDir: boolean = false;
 
   @State private diskUsageMb: number = 0;
   @State private loadingDisk: boolean = false;
@@ -286,6 +299,7 @@ export struct DeviceSettingsSheet {
       this.draftBrand = snap.deviceBrand;
       this.draftModel = snap.deviceModel;
       this.draftAdbPort = snap.adbPort;
+      this.draftBaseImageId = normalizeBaseImageId(snap.baseImageId);
       this.aspectLandscape = snap.width > snap.height;
     }
     this.hostCap = getHostCapability(this.filesDir);
@@ -364,7 +378,8 @@ export struct DeviceSettingsSheet {
       this.draftCompactDisk !== b.compactDisk ||
       this.draftBrand.trim() !== b.deviceBrand.trim() ||
       this.draftModel.trim() !== b.deviceModel.trim() ||
-      this.draftAdbPort !== b.adbPort;
+      this.draftAdbPort !== b.adbPort ||
+      normalizeBaseImageId(this.draftBaseImageId) !== normalizeBaseImageId(b.baseImageId);
   }
 
   private isModifiedFromDefault(): boolean {
@@ -1010,6 +1025,7 @@ export struct DeviceSettingsSheet {
     next.deviceBrand = this.draftBrand.trim();
     next.deviceModel = this.draftModel.trim();
     next.adbPort = this.draftAdbPort;
+    next.baseImageId = normalizeBaseImageId(this.draftBaseImageId);
     this.savedBaseline = cloneInstanceRecord(next);
     this.savedEpoch += 1;
     this.onSave(next);
@@ -2347,27 +2363,57 @@ export struct DeviceSettingsSheet {
             .fontSize(FontSize.CAPTION)
             .fontColor($r('sys.color.font_primary'))
             .layoutWeight(1)
-            .maxLines(1)
+            .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
-          Button(tr('检查目录', 'Check Folder', this.appLang), { type: ButtonType.Capsule })
+          Button(tr('管理共享文件', 'Browse Files', this.appLang), { type: ButtonType.Capsule })
             .height(ControlSize.BTN_SM)
             .padding({ left: Spacing.MD, right: Spacing.MD })
             .fontSize(FontSize.CAPTION)
-            .fontColor($r('sys.color.font_primary'))
-            .backgroundColor($r('sys.color.comp_background_tertiary'))
+            .fontColor($r('sys.color.font_on_primary'))
+            .backgroundColor($r('sys.color.brand'))
             .hoverEffect(HoverEffect.Highlight)
             .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
             .onClick(() => {
-              const ok: boolean = native.ensureDir(this.shareDir);
-              this.onToast(ok
-                ? tr(`共享目录已就绪：${this.shareDir}`, `Shared folder ready: ${this.shareDir}`, this.appLang)
-                : tr('创建共享目录失败', 'Failed to create shared folder', this.appLang));
+              this.showSharedStorageSheet = true;
             })
         }
         .width('100%')
+        if (!supportsPublicDirObtain() && isSandboxShareDir(this.shareDir)) {
+          Button(
+            this.authorizingShareDir
+              ? tr('正在授权系统下载目录...', 'Authorizing...', this.appLang)
+              : tr(`开启系统「文件管理 → Download/${getAppBundleName()}/share」`, `Authorize Download/${getAppBundleName()}/share`, this.appLang),
+            { type: ButtonType.Capsule }
+          )
+            .height(ControlSize.BTN_SM)
+            .padding({ left: Spacing.MD, right: Spacing.MD })
+            .fontSize(FontSize.CAPTION)
+            .fontColor($r('sys.color.font_emphasize'))
+            .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+            .enabled(!this.authorizingShareDir)
+            .onClick(async () => {
+              this.authorizingShareDir = true;
+              try {
+                const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+                const res: PhoneShareAuthResult = await ensurePhoneShareDirAuthorized(ctx, this.filesDir);
+                if (res.authorized) {
+                  this.shareDir = res.shareDir;
+                  this.onToast(tr(
+                    `已开启系统下载目录：Download/${getAppBundleName()}/share${this.isInstanceRunning ? '（重启设备后生效）' : ''}`,
+                    `Authorized Download/${getAppBundleName()}/share${this.isInstanceRunning ? ' (restart device to apply)' : ''}`,
+                    this.appLang
+                  ));
+                } else {
+                  this.onToast(tr('未获得目录授权，可点击「管理共享文件」直接在应用内查看和导出', 'Not authorized; tap Browse Files to view and export inside the app', this.appLang));
+                }
+              } finally {
+                this.authorizingShareDir = false;
+              }
+            })
+        }
         Text(tr(
-          '放入此目录的文件可在虚拟设备的「下载」共享目录中直接访问',
-          'Files placed here can be accessed directly in the virtual device\'s Downloads folder',
+          '放入此目录的文件可在虚拟设备的「Download/HarmonyShare」中直接访问',
+          'Files placed here appear inside the virtual device under Download/HarmonyShare',
           this.appLang
         ))
           .fontSize(FontSize.MICRO)
@@ -2379,6 +2425,13 @@ export struct DeviceSettingsSheet {
       .backgroundColor($r('sys.color.comp_background_primary'))
       .border({ width: 0.6, color: $r('sys.color.comp_divider') })
       .alignItems(HorizontalAlign.Start)
+      .bindSheet($$this.showSharedStorageSheet, this.sharedStorageSheetBuilder(), {
+        height: SheetSize.LARGE,
+        dragBar: true,
+        showClose: false,
+        backgroundColor: $r('sys.color.background_secondary'),
+        onDisappear: (): void => { this.showSharedStorageSheet = false; }
+      })
     }
     .width('100%')
   }
@@ -2906,6 +2959,52 @@ export struct DeviceSettingsSheet {
           .backgroundColor($r('sys.color.comp_background_tertiary'))
         }
         Divider().color($r('sys.color.comp_divider')).opacity(0.35)
+        Column({ space: Spacing.SM }) {
+          Row() {
+            Text(tr('系统固件版本', 'Android System Firmware', this.appLang))
+              .fontSize(FontSize.BODY_MD)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_primary'))
+            Blank()
+            Button(tr('管理固件', 'Manage Firmware', this.appLang), { type: ButtonType.Normal })
+              .height(26)
+              .padding({ left: Spacing.SM, right: Spacing.SM })
+              .fontSize(FontSize.CAPTION)
+              .fontColor($r('sys.color.font_emphasize'))
+              .backgroundColor(Color.Transparent)
+              .onClick(() => {
+                this.onOpenFirmwareManager(this.draftBaseImageId);
+              })
+          }
+          .width('100%')
+          Text(tr(
+            '切换该设备使用的 Android 14 系统镜像（需先在固件管理中完成下载，保存并重启生效）',
+            'Select which Android 14 firmware image this device boots (download in Firmware Manager first; restart to apply)',
+            this.appLang
+          ))
+            .fontSize(FontSize.MICRO)
+            .fontColor($r('sys.color.font_tertiary'))
+          Flex({
+            wrap: FlexWrap.Wrap,
+            space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
+          }) {
+            SettingsOptionPill({
+              label: tr('Android 14 纯 64 位（推荐）', 'Android 14 64-bit', this.appLang),
+              active: this.draftBaseImageId === 'redroid14',
+              onTap: () => { this.animateOption(() => { this.draftBaseImageId = 'redroid14'; }); }
+            })
+            SettingsOptionPill({
+              label: tr('Android 14 兼容版（32/64 位）', 'Android 14 32/64-bit Compat', this.appLang),
+              active: this.draftBaseImageId === 'redroid14_3264',
+              onTap: () => { this.animateOption(() => { this.draftBaseImageId = 'redroid14_3264'; }); }
+            })
+          }
+          .width('100%')
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        Divider().color($r('sys.color.comp_divider')).opacity(0.35)
         SettingsToggleRow({
           title: tr('开启 ADB Root 权限', 'Enable ADB Root Access', this.appLang),
           desc: tr('允许通过 ADB 调试工具获取高级调试权限', 'Allow root-level debugging privileges over ADB', this.appLang),
@@ -2973,6 +3072,20 @@ export struct DeviceSettingsSheet {
       .border({ width: 0.6, color: $r('sys.color.comp_divider') })
     }
     .width('100%')
+  }
+
+  @Builder
+  private sharedStorageSheetBuilder() {
+    SharedStorageSheet({
+      filesDir: this.filesDir,
+      tempDir: '/data/storage/el2/base/haps/entry/temp',
+      instanceId: this.instance ? this.instance.id : 'inst_0',
+      dataSubdir: this.instance ? this.instance.dataSubdir : 'userdata14',
+      isInstanceRunning: this.isInstanceRunning,
+      onClose: (): void => { this.showSharedStorageSheet = false; },
+      onToast: (msg: string): void => { this.onToast(msg); },
+      onShareDirUpdated: (newDir: string): void => { this.shareDir = newDir; }
+    })
   }
 
   @Builder

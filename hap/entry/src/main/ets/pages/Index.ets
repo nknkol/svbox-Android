@@ -77,6 +77,7 @@ import { GlobalSettingsSheet } from '../components/GlobalSettingsDialog';
 import { RunningInstanceBrief, SharedAppPoolDialog } from '../components/SharedAppPoolDialog';
 import { FirmwareManagerSheet } from '../components/FirmwareManagerDialog';
 import { BenchmarkSheet } from '../components/BenchmarkDialog';
+import { SharedStorageSheet } from '../components/SharedStorageDialog';
 import { AotPrecompileSheet } from '../components/AotPrecompileDialog';
 import { MultiOpenWallView } from '../components/MultiOpenWallView';
 import { checkPhoneRuntimeInstalled, fetchPhoneRuntimeModule, PhoneRuntimeDownloadProgress } from '../common/PhoneRuntimeHelper';
@@ -85,7 +86,13 @@ import { daemonClient, DaemonRuntimeStatus } from '../common/DaemonClient';
 import { backgroundKeepAlive } from '../common/BackgroundKeepAlive';
 import { notificationBridge } from '../common/NotificationBridge';
 import { gallerySyncManager } from '../common/GallerySyncHelper';
-import { getAppBundleName, importMultipleFilesToDir, pickPhotosToDir } from '../common/UserDirHelper';
+import {
+  buildAndroidMediaScanCmd,
+  getAppBundleName,
+  importMultipleFilesToDir,
+  pickPhotosToDir,
+  resolveBestShareDir
+} from '../common/UserDirHelper';
 import {
   handleHostPickEvent,
   handleHostSaveEvent,
@@ -162,6 +169,8 @@ struct Index {
   @State private showDeviceSettingsSheet: boolean = false;
   @State private showGmsRegisterSheet: boolean = false;
   @State private showBenchmarkSheet: boolean = false;
+  @State private showSharedStorageSheet: boolean = false;
+  @State private sharedStorageTargetInst: DeviceInstance | undefined = undefined;
   @State private showAotPrecompileSheet: boolean = false;
   @State private showBackupSheet: boolean = false;
   @State private showGlobalSettingsSheet: boolean = false;
@@ -592,16 +601,17 @@ struct Index {
   private async importFilesToDevice(inst: DeviceInstance): Promise<void> {
     try {
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
-      const dstDir: string = `${this.getSandboxFilesDir()}/${inst.dataSubdir}/data/media/0/Download/HarmonyShare`;
+      // Write directly into active shareHostDir (bind-mounted at /storage/emulated/0/Download/HarmonyShare)
+      const dstDir: string = resolveBestShareDir(this.getSandboxFilesDir());
       const imported: string[] = await importMultipleFilesToDir(ctx, dstDir, 12);
       if (imported.length === 0) return;
       if (this.isInstanceRunning(inst)) {
         const tmpOut: string = `${this.getSandboxTempDir()}/scan_${Date.now()}.txt`;
-        let cmds: string = '';
+        const gPaths: string[] = [];
         for (let i: number = 0; i < imported.length; i++) {
-          const safe: string = imported[i].replace(/"/g, '');
-          cmds += `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file:///sdcard/Download/HarmonyShare/${safe}" >/dev/null 2>&1; `;
+          gPaths.push(`/storage/emulated/0/Download/HarmonyShare/${imported[i]}`);
         }
+        const cmds: string = buildAndroidMediaScanCmd(gPaths);
         native.daemonRunGuestCmdAsync(inst.id, cmds, tmpOut).catch(() => {});
       }
       this.showToast(tr(
@@ -622,11 +632,11 @@ struct Index {
       if (imported.length === 0) return;
       if (this.isInstanceRunning(inst)) {
         const tmpOut: string = `${this.getSandboxTempDir()}/scan_${Date.now()}.txt`;
-        let cmds: string = '';
+        const gPaths: string[] = [];
         for (let i: number = 0; i < imported.length; i++) {
-          const safe: string = imported[i].replace(/"/g, '');
-          cmds += `am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d "file:///sdcard/Pictures/HarmonyShare/${safe}" >/dev/null 2>&1; `;
+          gPaths.push(`/storage/emulated/0/Pictures/HarmonyShare/${imported[i]}`);
         }
+        const cmds: string = buildAndroidMediaScanCmd(gPaths);
         native.daemonRunGuestCmdAsync(inst.id, cmds, tmpOut).catch(() => {});
       }
       this.showToast(tr(
@@ -1418,6 +1428,7 @@ struct Index {
         if (!targetInst) return;
         const appName: string = label.length > 0 ? label : pkg;
         if (!daemonClient.isRunning(targetInst.id)) {
+          this.alignInstanceToAvailableFirmware(targetInst);
           if (!this.isInstanceFirmwareReady(targetInst)) {
             this.openFirmwareSheet(targetInst.baseImageId, targetInst.name);
             return;
@@ -1464,6 +1475,7 @@ struct Index {
         this.getInstanceById(this.activeInstanceId) ?? this.getInstanceById('inst_0') ?? this.instances[0];
       const targetId: string = fusionTarget ? fusionTarget.id : 'inst_0';
       if (fusionTarget && !daemonClient.isRunning(fusionTarget.id)) {
+        this.alignInstanceToAvailableFirmware(fusionTarget);
         if (!this.isInstanceFirmwareReady(fusionTarget)) {
           this.openFirmwareSheet(fusionTarget.baseImageId, fusionTarget.name);
           return;
@@ -1578,9 +1590,12 @@ struct Index {
   }
 
   private startIntoMultiOpenWall(inst: DeviceInstance): void {
-    if (!this.isInstanceRunning(inst) && !this.isInstanceFirmwareReady(inst)) {
-      this.openFirmwareSheet(inst.baseImageId, inst.name);
-      return;
+    if (!this.isInstanceRunning(inst)) {
+      inst = this.alignInstanceToAvailableFirmware(inst);
+      if (!this.isInstanceFirmwareReady(inst)) {
+        this.openFirmwareSheet(inst.baseImageId, inst.name);
+        return;
+      }
     }
     if (!daemonClient.isRunning(inst.id)) {
       if (!this.checkBudgetBeforeStart(inst)) return;
@@ -1638,7 +1653,57 @@ struct Index {
 
   private isInstanceFirmwareReady(inst: DeviceInstance): boolean {
     if (this.fwEpoch < 0) return false;
-    return imageManager.isBaseImageInstalledSync(inst.baseImageId, this.getSandboxFilesDir(), this.androidDir);
+    const filesDir: string = this.getSandboxFilesDir();
+    if (imageManager.isBaseImageInstalledSync(inst.baseImageId, filesDir, this.androidDir)) {
+      return true;
+    }
+    // If user installed the alternate Android 14 firmware (e.g. 32/64-bit compat vs 64-bit),
+    // treat device as ready so tapping Start won't endlessly prompt to re-download.
+    const altId: string = inst.baseImageId === 'redroid14_3264' ? 'redroid14' : 'redroid14_3264';
+    return imageManager.isBaseImageInstalledSync(altId, filesDir, this.androidDir);
+  }
+
+  private alignInstanceToAvailableFirmware(inst: DeviceInstance, preferredItemId?: string): DeviceInstance {
+    const filesDir: string = this.getSandboxFilesDir();
+    if (imageManager.isBaseImageInstalledSync(inst.baseImageId, filesDir, this.androidDir)) {
+      return inst;
+    }
+    const candidates: string[] = [];
+    if (preferredItemId === 'redroid14' || preferredItemId === 'redroid14_3264') {
+      candidates.push(preferredItemId);
+    }
+    candidates.push('redroid14_3264', 'redroid14');
+    for (let i: number = 0; i < candidates.length; i++) {
+      const cid: string = candidates[i];
+      if (imageManager.isBaseImageInstalledSync(cid, filesDir, this.androidDir)) {
+        inst.baseImageId = cid;
+        instanceManager.updateInstance(filesDir, inst);
+        this.reloadInstances(false);
+        return inst;
+      }
+    }
+    return inst;
+  }
+
+  private onFirmwareInstalledUpdateDevices(installedItemId?: string): void {
+    this.fwEpoch += 1;
+    if (installedItemId !== 'redroid14' && installedItemId !== 'redroid14_3264') {
+      return;
+    }
+    const filesDir: string = this.getSandboxFilesDir();
+    let alignedCount: number = 0;
+    for (let i: number = 0; i < this.instances.length; i++) {
+      const dev: DeviceInstance = this.instances[i];
+      if (!this.isInstanceRunning(dev) &&
+          !imageManager.isBaseImageInstalledSync(dev.baseImageId, filesDir, this.androidDir)) {
+        dev.baseImageId = installedItemId;
+        instanceManager.updateInstance(filesDir, dev);
+        alignedCount += 1;
+      }
+    }
+    if (alignedCount > 0) {
+      this.reloadInstances(false);
+    }
   }
 
   private openFirmwareSheet(highlightId: string, promptDeviceName: string): void {
@@ -1676,9 +1741,12 @@ struct Index {
       }
     }
     // 0b. Ensure required Android system firmware is installed before booting
-    if (!this.isInstanceRunning(inst) && !this.isInstanceFirmwareReady(inst)) {
-      this.openFirmwareSheet(inst.baseImageId, inst.name);
-      return;
+    if (!this.isInstanceRunning(inst)) {
+      inst = this.alignInstanceToAvailableFirmware(inst);
+      if (!this.isInstanceFirmwareReady(inst)) {
+        this.openFirmwareSheet(inst.baseImageId, inst.name);
+        return;
+      }
     }
 
     // 1. If already running, route cleanly to Apps (Fusion) / Multi-Open Wall / Standalone Window
@@ -2533,9 +2601,22 @@ struct Index {
       onToast: (msg: string) => {
         this.showToast(msg);
       },
-      onFirmwareChanged: () => {
-        this.fwEpoch += 1;
+      onFirmwareChanged: (installedItemId?: string) => {
+        this.onFirmwareInstalledUpdateDevices(installedItemId);
       }
+    })
+  }
+
+  @Builder
+  private sharedStorageSheetBuilder() {
+    SharedStorageSheet({
+      filesDir: this.getSandboxFilesDir(),
+      tempDir: this.getSandboxTempDir(),
+      instanceId: this.sharedStorageTargetInst ? this.sharedStorageTargetInst.id : 'inst_0',
+      dataSubdir: this.sharedStorageTargetInst ? this.sharedStorageTargetInst.dataSubdir : 'userdata14',
+      isInstanceRunning: this.sharedStorageTargetInst ? this.isInstanceRunning(this.sharedStorageTargetInst) : false,
+      onClose: (): void => { this.showSharedStorageSheet = false; },
+      onToast: (msg: string): void => { this.showToast(msg); }
     })
   }
 
@@ -2833,6 +2914,11 @@ struct Index {
             this.openEmulatorWindow(inst);
           })
       }
+      MenuItem({ content: tr('共享存储与文件管理...', 'Shared Storage & Files...', this.appLang) })
+        .onClick(() => {
+          this.sharedStorageTargetInst = inst;
+          this.showSharedStorageSheet = true;
+        })
       MenuItem({ content: tr('导入文件到 Android...', 'Import Files to Android...', this.appLang) })
         .onClick(() => { this.importFilesToDevice(inst); })
       MenuItem({ content: tr('导入相册图片/视频...', 'Import Photos / Videos...', this.appLang) })
@@ -4798,6 +4884,7 @@ struct Index {
             })
               .width(this.computeFoldFitW())
               .height(this.computeFoldFitH())
+              .renderFit(RenderFit.RESIZE_FILL)
               .backgroundColor('#000000')
           }
           .width('100%')
@@ -5420,6 +5507,16 @@ struct Index {
       dragBar: false,
       showClose: false,
       shadow: ShadowStyle.OUTER_DEFAULT_LG
+    })
+    .bindSheet($$this.showSharedStorageSheet, this.sharedStorageSheetBuilder(), {
+      preferType: this.computeSheetType(),
+      width: this.computeSheetWidth(640),
+      height: this.computeSheetHeight(620),
+      blurStyle: BlurStyle.COMPONENT_ULTRA_THICK,
+      dragBar: true,
+      showClose: false,
+      shadow: ShadowStyle.OUTER_DEFAULT_LG,
+      onDisappear: (): void => { this.showSharedStorageSheet = false; }
     })
   }
 }

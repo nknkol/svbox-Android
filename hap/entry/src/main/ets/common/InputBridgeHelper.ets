@@ -27,7 +27,12 @@ export type SystemBarChangedHandler = (
 export type AppOrientationChangedHandler = (androidOrientation: number) => void;
 
 let gLastSyncedClip: string = '';
+let gLastHostChangeCount: number = -1;
 let gLastCtrlVPasteMs: number = 0;
+let gClipboardWatcherRegistered: boolean = false;
+let gHostForegroundActive: boolean = false;
+let gHostForegroundInstanceId: string = '';
+let gSelfWriteSuppressUntilMs: number = 0;
 let gCrossAppLaunchHandler: CrossAppLaunchHandler | undefined = undefined;
 const gSystemBarHandlers: Map<number, SystemBarChangedHandler> = new Map<number, SystemBarChangedHandler>();
 const gAppOrientationHandlers: Map<number, AppOrientationChangedHandler> = new Map<number, AppOrientationChangedHandler>();
@@ -137,6 +142,51 @@ export async function readHostClipboardText(retryOnDeny: boolean = false): Promi
   return '';
 }
 
+function getHostPasteboardChangeCount(): number {
+  try {
+    const sysPb: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+    return sysPb.getChangeCount();
+  } catch (_e) {
+    return -1;
+  }
+}
+
+export function ensureHostClipboardWatcher(): void {
+  if (gClipboardWatcherRegistered) return;
+  try {
+    const sysPb: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
+    sysPb.on('update', (): void => {
+      if (!gHostForegroundActive) return;
+      if (Date.now() < gSelfWriteSuppressUntilMs) return;
+      const targetId: string | undefined = gHostForegroundInstanceId.length > 0
+        ? gHostForegroundInstanceId
+        : undefined;
+      syncHostClipboardToAndroid(false, false, targetId).catch(() => {});
+    });
+    gClipboardWatcherRegistered = true;
+    hilog.info(0x0000, TAG, 'Registered event-driven Pasteboard update listener');
+  } catch (err) {
+    hilog.warn(0x0000, TAG, 'ensureHostClipboardWatcher warn: %{public}s', String(err));
+  }
+}
+
+export function setHostClipboardForeground(active: boolean, instanceId?: string): void {
+  gHostForegroundActive = active;
+  if (instanceId && instanceId.length > 0) {
+    gHostForegroundInstanceId = instanceId;
+  }
+  if (!active) return;
+  ensureHostClipboardWatcher();
+  if (Date.now() < gSelfWriteSuppressUntilMs) return;
+  // Zero-permission change-count pre-check: skips getData() (and avoids any
+  // unnecessary HarmonyOS clipboard read banner) when clipboard has not changed.
+  const curCount: number = getHostPasteboardChangeCount();
+  if (curCount >= 0 && curCount === gLastHostChangeCount) {
+    return;
+  }
+  syncHostClipboardToAndroid(false, false, instanceId).catch(() => {});
+}
+
 export async function syncHostClipboardToAndroid(
   force: boolean = false,
   retryOnDeny: boolean = false,
@@ -144,7 +194,14 @@ export async function syncHostClipboardToAndroid(
 ): Promise<string> {
   if (!isDaemonWmReady(instanceId)) return '';
   try {
+    const curCount: number = getHostPasteboardChangeCount();
+    if (!force && curCount >= 0 && curCount === gLastHostChangeCount && gLastSyncedClip.length > 0) {
+      return gLastSyncedClip;
+    }
     const txt: string = await readHostClipboardText(retryOnDeny);
+    if (curCount >= 0) {
+      gLastHostChangeCount = curCount;
+    }
     if (txt.length === 0) return '';
     if (!force && txt === gLastSyncedClip) return txt;
     gLastSyncedClip = txt;
@@ -162,9 +219,14 @@ export async function applyAndroidClipboardToHost(b64: string): Promise<void> {
   if (txt.length === 0) return;
   try {
     gLastSyncedClip = txt;
+    gSelfWriteSuppressUntilMs = Date.now() + 800;
     const sysPb: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
     const pd: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, txt);
     await sysPb.setData(pd);
+    const afterCount: number = getHostPasteboardChangeCount();
+    if (afterCount >= 0) {
+      gLastHostChangeCount = afterCount;
+    }
   } catch (err) {
     hilog.warn(0x0000, TAG, 'applyAndroidClipboardToHost failed: %{public}s', String(err));
   }

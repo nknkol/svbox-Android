@@ -8,6 +8,7 @@ import { isPcDevice } from '../common/DeviceProfile';
 import { initAppLang } from '../common/I18n';
 import { StatusBarTray } from '../common/StatusBarTray';
 import { activatePersistedFolders, requestClipboardPermission, requestPublicDirPermissions } from '../common/UserDirHelper';
+import { setHostClipboardForeground } from '../common/InputBridgeHelper';
 import {
   handleIncomingHarmonyShare,
   registerActiveBridgeContext,
@@ -319,10 +320,12 @@ export default class EntryAbility extends UIAbility {
   onForeground(): void {
     registerActiveBridgeContext(this.context);
     AppStorage.setOrCreate<boolean>('entryForeground', true);
+    setHostClipboardForeground(true);
   }
 
   onBackground(): void {
     AppStorage.setOrCreate<boolean>('entryForeground', false);
+    setHostClipboardForeground(false);
   }
 
   onDestroy(): void {
