@@ -55,10 +55,16 @@ private:
 
     static int32_t OnWriteData(void* renderer, void* userData,
                                void* audioData, int32_t audioDataSize);
+    static void OnInterruptEvent(void* renderer, void* userData,
+                                 int32_t type, int32_t hint);
+    static void OnRendererError(void* renderer, void* userData,
+                                int32_t error);
 
     std::atomic<bool> running_{false};
     std::atomic<bool> muted_{false};
     std::atomic<bool> active_{false};
+    std::atomic<bool> rendererInterrupted_{false};
+    std::atomic<bool> rendererFaulted_{false};
     std::atomic<bool> micActive_{false};
     std::atomic<bool> fastMode_{false};
     std::atomic<bool> backendAvailable_{false};

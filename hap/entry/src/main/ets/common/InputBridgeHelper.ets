@@ -4,7 +4,9 @@ import { KeyCode } from '@kit.InputKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import native from 'libentry.so';
 import { daemonClient } from './DaemonClient';
+import { isPcDevice } from './DeviceProfile';
 import { notificationBridge } from './NotificationBridge';
+import { isPermissionGranted } from './UserDirHelper';
 import {
   handleHostPickEvent,
   handleHostSaveEvent,
@@ -151,12 +153,19 @@ function getHostPasteboardChangeCount(): number {
   }
 }
 
+function canAutoReadHostClipboard(): boolean {
+  if (isPcDevice()) {
+    return true;
+  }
+  return isPermissionGranted('ohos.permission.READ_PASTEBOARD');
+}
+
 export function ensureHostClipboardWatcher(): void {
-  if (gClipboardWatcherRegistered) return;
+  if (gClipboardWatcherRegistered || !canAutoReadHostClipboard()) return;
   try {
     const sysPb: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard();
     sysPb.on('update', (): void => {
-      if (!gHostForegroundActive) return;
+      if (!gHostForegroundActive || !canAutoReadHostClipboard()) return;
       if (Date.now() < gSelfWriteSuppressUntilMs) return;
       const targetId: string | undefined = gHostForegroundInstanceId.length > 0
         ? gHostForegroundInstanceId
@@ -175,7 +184,7 @@ export function setHostClipboardForeground(active: boolean, instanceId?: string)
   if (instanceId && instanceId.length > 0) {
     gHostForegroundInstanceId = instanceId;
   }
-  if (!active) return;
+  if (!active || !canAutoReadHostClipboard()) return;
   ensureHostClipboardWatcher();
   if (Date.now() < gSelfWriteSuppressUntilMs) return;
   // Zero-permission change-count pre-check: skips getData() (and avoids any

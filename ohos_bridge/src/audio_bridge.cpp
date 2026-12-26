@@ -34,8 +34,18 @@ constexpr int32_t kAudioLatencyFast = 1;
 constexpr int32_t kAudioFastStatusFast = 1;
 constexpr int32_t kAudioDataCallbackInvalid = -1;
 constexpr int32_t kAudioDataCallbackValid = 0;
+constexpr int32_t kAudioStatePrepared = 1;
+constexpr int32_t kAudioStateRunning = 2;
+constexpr int32_t kAudioStateStopped = 3;
+constexpr int32_t kAudioStateReleased = 4;
+constexpr int32_t kAudioStatePaused = 5;
+constexpr int32_t kAudioInterruptHintResume = 1;
+constexpr int32_t kAudioInterruptHintPause = 2;
+constexpr int32_t kAudioInterruptHintStop = 3;
 
 using WriteDataCb = int32_t (*)(void* renderer, void* userData, void* audioData, int32_t audioDataSize);
+using InterruptCbV20 = void (*)(void* renderer, void* userData, int32_t type, int32_t hint);
+using ErrorCbV20 = void (*)(void* renderer, void* userData, int32_t error);
 using ReadDataCbV20 = void (*)(void* capturer, void* userData, void* audioData, int32_t audioDataSize);
 
 /* Legacy API 10+ OH_AudioCapturer_Callbacks_Struct for API < 20 compatibility */
@@ -60,12 +70,15 @@ struct OhAudioApi {
     /* Renderer */
     int32_t (*setRendererInfo)(void* builder, int32_t usage) = nullptr;
     int32_t (*setWriteDataCb)(void* builder, WriteDataCb cb, void* userData) = nullptr;
+    int32_t (*setInterruptCb)(void* builder, InterruptCbV20 cb, void* userData) = nullptr;
+    int32_t (*setErrorCb)(void* builder, ErrorCbV20 cb, void* userData) = nullptr;
     int32_t (*generateRenderer)(void* builder, void** renderer) = nullptr;
     int32_t (*rendererStart)(void* renderer) = nullptr;
     int32_t (*rendererPause)(void* renderer) = nullptr;
     int32_t (*rendererStop)(void* renderer) = nullptr;
     int32_t (*rendererFlush)(void* renderer) = nullptr;
     int32_t (*rendererRelease)(void* renderer) = nullptr;
+    int32_t (*rendererGetCurrentState)(void* renderer, int32_t* state) = nullptr;
     int32_t (*rendererGetFastStatus)(void* renderer, int32_t* status) = nullptr;
     int32_t (*rendererGetFrameSize)(void* renderer, int32_t* frameSize) = nullptr;
 
@@ -320,12 +333,15 @@ bool AudioBridge::EnsureOhAudioLoaded() {
 
     g_ohAudio.setRendererInfo = reinterpret_cast<decltype(g_ohAudio.setRendererInfo)>(loadSym("OH_AudioStreamBuilder_SetRendererInfo"));
     g_ohAudio.setWriteDataCb = reinterpret_cast<decltype(g_ohAudio.setWriteDataCb)>(loadSym("OH_AudioStreamBuilder_SetRendererWriteDataCallback"));
+    g_ohAudio.setInterruptCb = reinterpret_cast<decltype(g_ohAudio.setInterruptCb)>(loadSym("OH_AudioStreamBuilder_SetRendererInterruptCallback"));
+    g_ohAudio.setErrorCb = reinterpret_cast<decltype(g_ohAudio.setErrorCb)>(loadSym("OH_AudioStreamBuilder_SetRendererErrorCallback"));
     g_ohAudio.generateRenderer = reinterpret_cast<decltype(g_ohAudio.generateRenderer)>(loadSym("OH_AudioStreamBuilder_GenerateRenderer"));
     g_ohAudio.rendererStart = reinterpret_cast<decltype(g_ohAudio.rendererStart)>(loadSym("OH_AudioRenderer_Start"));
     g_ohAudio.rendererPause = reinterpret_cast<decltype(g_ohAudio.rendererPause)>(loadSym("OH_AudioRenderer_Pause"));
     g_ohAudio.rendererStop = reinterpret_cast<decltype(g_ohAudio.rendererStop)>(loadSym("OH_AudioRenderer_Stop"));
     g_ohAudio.rendererFlush = reinterpret_cast<decltype(g_ohAudio.rendererFlush)>(loadSym("OH_AudioRenderer_Flush"));
     g_ohAudio.rendererRelease = reinterpret_cast<decltype(g_ohAudio.rendererRelease)>(loadSym("OH_AudioRenderer_Release"));
+    g_ohAudio.rendererGetCurrentState = reinterpret_cast<decltype(g_ohAudio.rendererGetCurrentState)>(loadSym("OH_AudioRenderer_GetCurrentState"));
     g_ohAudio.rendererGetFastStatus = reinterpret_cast<decltype(g_ohAudio.rendererGetFastStatus)>(loadSym("OH_AudioRenderer_GetFastStatus"));
     g_ohAudio.rendererGetFrameSize = reinterpret_cast<decltype(g_ohAudio.rendererGetFrameSize)>(loadSym("OH_AudioRenderer_GetFrameSizeInCallback"));
 
@@ -384,6 +400,8 @@ void AudioBridge::Start(const std::string& sockPath) {
     bytesReceived_.store(0);
     bytesCaptured_.store(0);
     active_.store(false);
+    rendererInterrupted_.store(false);
+    rendererFaulted_.store(false);
     micActive_.store(false);
     fastMode_.store(false);
     micPermissionDenied_.store(false);
@@ -411,6 +429,8 @@ void AudioBridge::Stop() {
         unlink(sockPath_.c_str());
     }
     active_.store(false);
+    rendererInterrupted_.store(false);
+    rendererFaulted_.store(false);
     micActive_.store(false);
 }
 
@@ -501,9 +521,37 @@ int32_t AudioBridge::OnWriteData(void*, void* userData,
     return kAudioDataCallbackValid;
 }
 
+void AudioBridge::OnInterruptEvent(void*, void* userData, int32_t /*type*/, int32_t hint) {
+    auto* self = static_cast<AudioBridge*>(userData);
+    if (!self) return;
+    /* Never call OH_AudioRenderer control APIs from inside OHAudio callbacks!
+     * Just flag state so HandlePlaybackClient cleanly resumes/recreates off-thread. */
+    if (hint == kAudioInterruptHintPause || hint == kAudioInterruptHintStop) {
+        self->rendererInterrupted_.store(true, std::memory_order_release);
+        self->active_.store(false, std::memory_order_release);
+    } else if (hint == kAudioInterruptHintResume) {
+        self->rendererInterrupted_.store(true, std::memory_order_release);
+    }
+}
+
+void AudioBridge::OnRendererError(void*, void* userData, int32_t /*error*/) {
+    auto* self = static_cast<AudioBridge*>(userData);
+    if (!self) return;
+    self->rendererFaulted_.store(true, std::memory_order_release);
+    self->active_.store(false, std::memory_order_release);
+}
+
 void AudioBridge::PauseRenderer() {
     std::lock_guard<std::mutex> lk(ohMu_);
     if (renderer_ && rendererStarted_ && g_ohAudio.rendererPause) {
+        int32_t st = kAudioStateRunning;
+        if (g_ohAudio.rendererGetCurrentState &&
+            g_ohAudio.rendererGetCurrentState(renderer_, &st) == kAudioStreamSuccess &&
+            st != kAudioStateRunning) {
+            rendererStarted_ = false;
+            active_.store(false);
+            return;
+        }
         g_ohAudio.rendererPause(renderer_);
         rendererStarted_ = false;
         active_.store(false);
@@ -515,18 +563,43 @@ bool AudioBridge::EnsureRenderer(uint32_t sampleRate, uint32_t channels) {
     if (!EnsureOhAudioLoaded()) {
         return false;
     }
-    if (renderer_ && curRate_ == sampleRate && curChannels_ == channels) {
-        if (!rendererStarted_) {
-            ClearRing();
-            if (g_ohAudio.rendererFlush) {
-                g_ohAudio.rendererFlush(renderer_);
-            }
-            if (g_ohAudio.rendererStart(renderer_) == kAudioStreamSuccess) {
+    bool needRecreate = rendererFaulted_.exchange(false, std::memory_order_acq_rel);
+    bool wasInterrupted = rendererInterrupted_.exchange(false, std::memory_order_acq_rel);
+    if (renderer_ && !needRecreate && curRate_ == sampleRate && curChannels_ == channels) {
+        int32_t st = rendererStarted_ ? kAudioStateRunning : kAudioStatePaused;
+        if (g_ohAudio.rendererGetCurrentState &&
+            g_ohAudio.rendererGetCurrentState(renderer_, &st) == kAudioStreamSuccess) {
+            if (st == kAudioStateReleased || st < 0) {
+                needRecreate = true;
+            } else if (st == kAudioStateRunning) {
                 rendererStarted_ = true;
                 active_.store(true);
+                return true;
+            } else {
+                rendererStarted_ = false;
+            }
+        } else if (wasInterrupted) {
+            rendererStarted_ = false;
+        }
+        if (!needRecreate) {
+            if (!rendererStarted_) {
+                ClearRing();
+                /* Flush is only legal in PAUSED or STOPPED state per OHAudio contract. */
+                if (g_ohAudio.rendererFlush && (st == kAudioStatePaused || st == kAudioStateStopped)) {
+                    g_ohAudio.rendererFlush(renderer_);
+                }
+                if (g_ohAudio.rendererStart(renderer_) == kAudioStreamSuccess) {
+                    rendererStarted_ = true;
+                    active_.store(true);
+                    return true;
+                }
+                /* Restart failed (e.g. session invalidated after phone audio interrupt): recreate. */
+                needRecreate = true;
+            } else {
+                active_.store(true);
+                return true;
             }
         }
-        return true;
     }
     if (renderer_) {
         g_ohAudio.rendererStop(renderer_);
@@ -551,6 +624,12 @@ bool AudioBridge::EnsureRenderer(uint32_t sampleRate, uint32_t channels) {
         g_ohAudio.setRendererInfo(b, kAudioUsageMusic);
         g_ohAudio.setLatencyMode(b, latencyMode);
         g_ohAudio.setWriteDataCb(b, &AudioBridge::OnWriteData, this);
+        if (g_ohAudio.setInterruptCb) {
+            g_ohAudio.setInterruptCb(b, &AudioBridge::OnInterruptEvent, this);
+        }
+        if (g_ohAudio.setErrorCb) {
+            g_ohAudio.setErrorCb(b, &AudioBridge::OnRendererError, this);
+        }
 
         void* r = nullptr;
         int32_t rc = g_ohAudio.generateRenderer(b, &r);
@@ -612,14 +691,33 @@ bool AudioBridge::EnsureRenderer(uint32_t sampleRate, uint32_t channels) {
 
     curRate_ = sampleRate;
     curChannels_ = channels;
-    if (g_ohAudio.rendererStart(renderer_) == kAudioStreamSuccess) {
+    int32_t startRc = g_ohAudio.rendererStart(renderer_);
+    if (startRc != kAudioStreamSuccess && requestedFast) {
+        OB_LOG_WARN("SvboxAudio", "OHAudio FAST rendererStart failed (%d), falling back to NORMAL", startRc);
+        g_ohAudio.rendererStop(renderer_);
+        g_ohAudio.rendererRelease(renderer_);
+        renderer_ = nullptr;
+        if (builder_) {
+            g_ohAudio.builderDestroy(builder_);
+            builder_ = nullptr;
+        }
+        requestedFast = false;
+        if (!tryCreate(kAudioLatencyNormal)) {
+            return false;
+        }
+        fastMode_.store(false);
+        startRc = g_ohAudio.rendererStart(renderer_);
+    }
+    if (startRc == kAudioStreamSuccess) {
         rendererStarted_ = true;
         active_.store(true);
         OB_LOG_WARN("SvboxAudio",
                     "OHAudio renderer started: %{public}u Hz %{public}u ch fast=%{public}d cbFrames=%{public}d ringCap=%{public}zuB target=%{public}zuB",
-                    sampleRate, channels, isFast ? 1 : 0, cbFrames, ringHighWater_, ringTargetLevel_);
+                    sampleRate, channels, fastMode_.load() ? 1 : 0, cbFrames, ringHighWater_, ringTargetLevel_);
+        return true;
     }
-    return true;
+    OB_LOG_WARN("SvboxAudio", "OHAudio rendererStart failed: %d", startRc);
+    return false;
 }
 
 void AudioBridge::ReleaseRenderer() {
@@ -662,15 +760,6 @@ void AudioBridge::ServerLoop() {
         struct pollfd pfd = { sfd, POLLIN, 0 };
         int r = poll(&pfd, 1, 250);
         if (r <= 0) {
-            uint32_t empties = 0;
-            {
-                std::lock_guard<std::mutex> lk(ringMu_);
-                empties = emptyCallbacks_;
-            }
-            /* Only auto-pause after sustained silence (~2.5s of empty callbacks) */
-            if (empties >= 250) {
-                PauseRenderer();
-            }
             continue;
         }
         int cfd = accept4(sfd, nullptr, nullptr, SOCK_CLOEXEC);
@@ -726,7 +815,7 @@ void AudioBridge::HandlePlaybackClient(int fd, uint32_t rate, uint32_t ch) {
             if (active_.load()) {
                 auto idleMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - lastAudioAt).count();
-                if (idleMs >= 2500) {
+                if (idleMs >= 5000) {
                     PauseRenderer();
                 }
             }
@@ -743,7 +832,9 @@ void AudioBridge::HandlePlaybackClient(int fd, uint32_t rate, uint32_t ch) {
         if (HasNonSilentSamples(buf, static_cast<size_t>(n))) {
             lastAudioAt = std::chrono::steady_clock::now();
             everHeardAudio = true;
-            if (!active_.load()) {
+            if (!active_.load() ||
+                rendererInterrupted_.load(std::memory_order_acquire) ||
+                rendererFaulted_.load(std::memory_order_acquire)) {
                 EnsureRenderer(rate, ch);
             }
             PushPcm(buf, static_cast<size_t>(n));
@@ -751,7 +842,7 @@ void AudioBridge::HandlePlaybackClient(int fd, uint32_t rate, uint32_t ch) {
             PushPcm(buf, static_cast<size_t>(n));
             auto idleMs = std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - lastAudioAt).count();
-            if (idleMs >= 2500) {
+            if (idleMs >= 5000) {
                 PauseRenderer();
             }
         }

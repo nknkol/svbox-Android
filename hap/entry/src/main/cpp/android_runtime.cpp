@@ -2764,6 +2764,10 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         vdevsAndEnv.push_back("/dev/net/tun:" + netSockPath_ + ":tun");
     }
     std::vector<std::string> envArgs = {
+        // Android Zygote preloads core shared libraries (libart/libhwui/libskia) once and
+        // shares them across all forked app processes via kernel COW. Eager loading keeps
+        // shared pages COW-clean across apps and avoids SIGSEGV demand-paging races with ART GC.
+        "-e", "SVBOX_LAZY_EXEC=0",
         "-e", "ANDROID_BOOTLOGO=1",
         "-e", "ANDROID_ROOT=/system",
         "-e", "ANDROID_ASSETS=/system/app",

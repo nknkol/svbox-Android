@@ -1216,15 +1216,9 @@ bool CameraBridge::Start(const std::string& sockPath) {
     size_t slash = sockPath.rfind('/');
     ipcDir_ = (slash != std::string::npos) ? sockPath.substr(0, slash) : "/tmp";
 
-    bool ok = EnsureOhCameraLoaded();
-#if !defined(OHOS_BRIDGE_HEADLESS)
-    auto cams = EnumerateOhCameras(ok);
-    cameraCount_.store(static_cast<uint32_t>(cams.size()));
-    OB_LOG_WARN("SvboxCam", "CameraBridge probed %{public}zu camera(s) (backend=%{public}d)", cams.size(), ok ? 1 : 0);
-#else
-    (void)ok;
-    cameraCount_.store(1);
-#endif
+    /* Defer OH_Camera dlopen + multi-lens enumeration until the first LIST/OPEN
+     * client request on a worker thread so BootWorker never blocks on host
+     * camera-service IPC or simultaneous CAMERA permission dialogs at boot. */
 
     unlink(sockPath_.c_str());
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
