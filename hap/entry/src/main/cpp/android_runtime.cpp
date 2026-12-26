@@ -1688,7 +1688,15 @@ void AndroidRuntime::OnSurfaceChanged(OHNativeWindow* window, int32_t w, int32_t
         // Calling SetWindow() redundantly would tear down & rebuild the Vulkan swapchain
         // on the ArkUI main thread on every drag pixel.
         if (!sameWindow) {
+            {
+                std::lock_guard<std::mutex> vlk(displayVisMu_);
+                appliedVisibleMask_.fetch_and(~1u, std::memory_order_acq_rel);
+            }
             GfxstreamBridge::Instance().SetWindow(window, w, h);
+            if (window != nullptr && running_.load() && !paused_.load() &&
+                (visibleDisplayMask_.load(std::memory_order_acquire) & 1u) != 0) {
+                SetDisplayVisible(0, true, /*forceImmediate=*/true);
+            }
         }
     } else {
         HwcRenderer::Instance().SetWindow(window, w, h);
@@ -1704,6 +1712,12 @@ void AndroidRuntime::OnSurfaceDestroyed(OHNativeWindow* window) {
         surfaceWindow_ = nullptr;
         surfaceW_ = 0;
         surfaceH_ = 0;
+    }
+    {
+        std::lock_guard<std::mutex> vlk(displayVisMu_);
+        appliedVisibleMask_.fetch_and(~1u, std::memory_order_acq_rel);
+        displayThawSeq_[0].fetch_add(1, std::memory_order_acq_rel);
+        displayThawPending_[0] = false;
     }
     HwcRenderer::Instance().ClearWindow();
     GfxstreamBridge::Instance().ClearWindow();
@@ -1724,10 +1738,27 @@ std::string AndroidRuntime::SetPaused(bool paused) {
             kill(p, sig);
         }
     }
-    if (UseGfxstream()) {
-        GfxstreamBridge::Instance().SetVisible(!paused);
+    if (paused) {
+        {
+            std::lock_guard<std::mutex> vlk(displayVisMu_);
+            appliedVisibleMask_.store(0, std::memory_order_release);
+            for (int i = 0; i < 16; ++i) {
+                displayThawSeq_[i].fetch_add(1, std::memory_order_acq_rel);
+                displayThawPending_[i] = false;
+            }
+        }
+        if (UseGfxstream()) {
+            GfxstreamBridge::Instance().SetVisible(false);
+        } else {
+            HwcRenderer::Instance().SetVisible(false);
+        }
     } else {
-        HwcRenderer::Instance().SetVisible(!paused);
+        const uint32_t visMask = visibleDisplayMask_.load(std::memory_order_acquire);
+        for (int s = 0; s < SVBOX_GFX_MAX_DISPLAYS; ++s) {
+            if ((visMask & (1u << static_cast<uint32_t>(s))) != 0) {
+                SetDisplayVisible(s, true, /*forceImmediate=*/true);
+            }
+        }
     }
     SetStatus(paused ? "Paused (SIGSTOP · 0% CPU)" : "Running Android 14");
     return StatusText();
@@ -1751,7 +1782,16 @@ void AndroidRuntime::OnDisplaySurfaceChanged(int32_t displaySlot, OHNativeWindow
         secondaryWindow_[displaySlot] = window;
     }
     if (!sameWin) {
+        const uint32_t bit = 1u << static_cast<uint32_t>(displaySlot);
+        {
+            std::lock_guard<std::mutex> vlk(displayVisMu_);
+            appliedVisibleMask_.fetch_and(~bit, std::memory_order_acq_rel);
+        }
         GfxstreamBridge::Instance().SetDisplayWindow(displaySlot, window, w, h);
+        if (window != nullptr && running_.load() && !paused_.load() &&
+            (visibleDisplayMask_.load(std::memory_order_acquire) & bit) != 0) {
+            SetDisplayVisible(displaySlot, true, /*forceImmediate=*/true);
+        }
     }
 }
 
@@ -1769,57 +1809,20 @@ void AndroidRuntime::OnDisplaySurfaceDestroyed(int32_t displaySlot, OHNativeWind
         }
         secondaryWindow_[displaySlot] = nullptr;
     }
+    {
+        const uint32_t bit = 1u << static_cast<uint32_t>(displaySlot);
+        std::lock_guard<std::mutex> vlk(displayVisMu_);
+        appliedVisibleMask_.fetch_and(~bit, std::memory_order_acq_rel);
+        displayThawSeq_[displaySlot].fetch_add(1, std::memory_order_acq_rel);
+        displayThawPending_[displaySlot] = false;
+    }
     GfxstreamBridge::Instance().ClearDisplayWindow(displaySlot);
 }
 
-void AndroidRuntime::SetDisplayVisible(int32_t displaySlot, bool visible) {
+void AndroidRuntime::SetDisplayVisible(int32_t displaySlot, bool visible, bool forceImmediate) {
     const bool show = visible && !paused_.load();
-    bool stateChanged = true;
-    int64_t hiddenDurMs = 0;
-    uint64_t thawSeq = 0;
     const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (displaySlot >= 0 && displaySlot < 16) {
-        const uint32_t bit = 1u << static_cast<uint32_t>(displaySlot);
-        uint32_t prev = visibleDisplayMask_.load();
-        uint32_t next = visible ? (prev | bit) : (prev & ~bit);
-        while (!visibleDisplayMask_.compare_exchange_weak(prev, next)) {
-            next = visible ? (prev | bit) : (prev & ~bit);
-        }
-        stateChanged = (((prev & bit) != 0) != visible);
-        if (visible) {
-            hideSeq_.fetch_add(1);
-            int64_t since = displayHiddenSinceMs_[displaySlot].exchange(0, std::memory_order_acq_rel);
-            if (since > 0 && nowMs > since) {
-                hiddenDurMs = nowMs - since;
-            }
-            thawSeq = displayThawSeq_[displaySlot].fetch_add(1, std::memory_order_acq_rel) + 1;
-        } else {
-            displayHiddenSinceMs_[displaySlot].store(nowMs, std::memory_order_release);
-            displayThawSeq_[displaySlot].fetch_add(1, std::memory_order_acq_rel);
-            if (displaySlot == 0) {
-                wasHiddenOrBg_.store(true, std::memory_order_release);
-            }
-            if (prev != 0 && next == 0 && running_.load() && !paused_.load()) {
-                const uint64_t seq = hideSeq_.fetch_add(1) + 1;
-                std::thread([this, seq]() {
-                    for (int i = 0; i < 40 && running_.load(); ++i) {
-                        if (hideSeq_.load() != seq || visibleDisplayMask_.load() != 0 || paused_.load()) return;
-                        if (!SleepCancelableMs(500)) return;
-                    }
-                    if (running_.load() && !paused_.load() &&
-                        hideSeq_.load() == seq && visibleDisplayMask_.load() == 0) {
-                        TrimMemory();
-                    }
-                }).detach();
-            }
-        }
-    }
-    // Avoid synchronous svbox_gfx_repaint() on the ArkUI thread when the display is
-    // already visible (e.g. clicking focus back from a side-by-side desktop window).
-    if (!stateChanged && show) {
-        return;
-    }
     auto applyVisible = [this](int32_t slot, bool v) {
         if (slot == 0) {
             if (UseGfxstream()) {
@@ -1832,21 +1835,124 @@ void AndroidRuntime::SetDisplayVisible(int32_t displaySlot, bool visible) {
         if (slot < 1 || slot >= SVBOX_GFX_MAX_DISPLAYS) return;
         GfxstreamBridge::Instance().SetDisplayVisible(slot, v);
     };
-    // Backported from svbox-Linux Invariant 3: after >= 1.5s in background / Dock (APP_NAP),
-    // defer resuming eglSwapBuffers/repaint by a 120ms thaw window (hidden inside Dock's 547ms
-    // AttractionAnimation) so APP_NAP thaw & OnAttachToFrameNode settle without RenderService stalls.
-    if (show && stateChanged && hiddenDurMs >= 1500 && displaySlot >= 0 && displaySlot < 16 && running_.load()) {
-        const uint32_t bit = 1u << static_cast<uint32_t>(displaySlot);
+
+    if (displaySlot < 0 || displaySlot >= 16) {
+        applyVisible(displaySlot, show);
+        return;
+    }
+
+    const uint32_t bit = 1u << static_cast<uint32_t>(displaySlot);
+    bool shouldApplyNow = false;
+    bool applyVal = show;
+    bool scheduleThaw = false;
+    uint64_t thawSeq = 0;
+    bool scheduleTrim = false;
+    uint64_t trimSeq = 0;
+
+    {
+        std::lock_guard<std::mutex> vlk(displayVisMu_);
+        const uint32_t prev = visibleDisplayMask_.load(std::memory_order_acquire);
+        const uint32_t next = visible ? (prev | bit) : (prev & ~bit);
+        visibleDisplayMask_.store(next, std::memory_order_release);
+        const bool stateChanged = (((prev & bit) != 0) != visible);
+
+        if (visible) {
+            hideSeq_.fetch_add(1, std::memory_order_acq_rel);
+            if (!show) {
+                // Container is paused: do not make display visible yet.
+                appliedVisibleMask_.fetch_and(~bit, std::memory_order_acq_rel);
+                displayThawSeq_[displaySlot].fetch_add(1, std::memory_order_acq_rel);
+                displayThawPending_[displaySlot] = false;
+            } else {
+                const bool alreadyApplied =
+                    (appliedVisibleMask_.load(std::memory_order_acquire) & bit) != 0;
+                if (alreadyApplied && !forceImmediate) {
+                    // Display is already live in gfxstream: avoid redundant synchronous repaint.
+                    return;
+                }
+                if (displayThawPending_[displaySlot] && !forceImmediate) {
+                    // A 120ms wake-thaw thread is ALREADY scheduled for this slot.
+                    // CRITICAL: Do NOT bump displayThawSeq_ here — back-to-back callers
+                    // (e.g. onNewWant/onForeground calling daemonSetDisplayVisible +
+                    // daemonNotifyWindowActive) must never cancel the in-flight thaw!
+                    return;
+                }
+                int64_t since = displayHiddenSinceMs_[displaySlot].exchange(0, std::memory_order_acq_rel);
+                int64_t hiddenDurMs = (since > 0 && nowMs > since) ? (nowMs - since) : 0;
+                if (!forceImmediate && stateChanged && hiddenDurMs >= 1500 && running_.load()) {
+                    // After >= 1.5s hidden/background (APP_NAP), defer resuming swapchain
+                    // posts by 120ms so HarmonyOS thaw & FrameNode reattach settle cleanly.
+                    thawSeq = displayThawSeq_[displaySlot].fetch_add(1, std::memory_order_acq_rel) + 1;
+                    displayThawPending_[displaySlot] = true;
+                    scheduleThaw = true;
+                } else {
+                    // Immediate visibility enable (short hide, fresh surface attach, or
+                    // recovering from ClearWindow/detach desync).
+                    displayThawSeq_[displaySlot].fetch_add(1, std::memory_order_acq_rel);
+                    displayThawPending_[displaySlot] = false;
+                    appliedVisibleMask_.fetch_or(bit, std::memory_order_acq_rel);
+                    shouldApplyNow = true;
+                    applyVal = true;
+                }
+            }
+        } else {
+            if (stateChanged || displayHiddenSinceMs_[displaySlot].load(std::memory_order_acquire) == 0) {
+                displayHiddenSinceMs_[displaySlot].store(nowMs, std::memory_order_release);
+            }
+            displayThawSeq_[displaySlot].fetch_add(1, std::memory_order_acq_rel);
+            displayThawPending_[displaySlot] = false;
+            appliedVisibleMask_.fetch_and(~bit, std::memory_order_acq_rel);
+            if (displaySlot == 0) {
+                wasHiddenOrBg_.store(true, std::memory_order_release);
+            }
+            if (prev != 0 && next == 0 && running_.load() && !paused_.load()) {
+                trimSeq = hideSeq_.fetch_add(1, std::memory_order_acq_rel) + 1;
+                scheduleTrim = true;
+            }
+            shouldApplyNow = true;
+            applyVal = false;
+        }
+    }
+
+    if (scheduleTrim) {
+        std::thread([this, trimSeq]() {
+            for (int i = 0; i < 40 && running_.load(); ++i) {
+                if (hideSeq_.load() != trimSeq || visibleDisplayMask_.load() != 0 || paused_.load()) return;
+                if (!SleepCancelableMs(500)) return;
+            }
+            if (running_.load() && !paused_.load() &&
+                hideSeq_.load() == trimSeq && visibleDisplayMask_.load() == 0) {
+                TrimMemory();
+            }
+        }).detach();
+    }
+
+    if (scheduleThaw) {
         std::thread([this, displaySlot, bit, thawSeq, applyVisible]() {
-            if (!SleepCancelableMs(120)) return;
-            if (!running_.load() || paused_.load()) return;
-            if (displayThawSeq_[displaySlot].load(std::memory_order_acquire) != thawSeq) return;
-            if ((visibleDisplayMask_.load(std::memory_order_acquire) & bit) == 0) return;
-            applyVisible(displaySlot, true);
+            const bool slept = SleepCancelableMs(120);
+            bool doApply = false;
+            {
+                std::lock_guard<std::mutex> vlk(displayVisMu_);
+                if (displayThawSeq_[displaySlot].load(std::memory_order_acquire) != thawSeq) {
+                    return;
+                }
+                displayThawPending_[displaySlot] = false;
+                if (slept && running_.load() && !paused_.load() &&
+                    (visibleDisplayMask_.load(std::memory_order_acquire) & bit) != 0) {
+                    appliedVisibleMask_.fetch_or(bit, std::memory_order_acq_rel);
+                    doApply = true;
+                }
+            }
+            if (doApply) {
+                applyVisible(displaySlot, true);
+            }
         }).detach();
         return;
     }
-    applyVisible(displaySlot, show);
+
+    if (shouldApplyNow) {
+        applyVisible(displaySlot, applyVal);
+    }
 }
 
 void AndroidRuntime::PulseGuestRefreshRate() {
@@ -3313,7 +3419,16 @@ void AndroidRuntime::FastKillForExit() {
     bootanimPid_.store(-1);
     zygotePid_.store(-1);
     zygote32Pid_.store(-1);
-    visibleDisplayMask_.store(0);
+    {
+        std::lock_guard<std::mutex> vlk(displayVisMu_);
+        visibleDisplayMask_.store(0, std::memory_order_release);
+        appliedVisibleMask_.store(0, std::memory_order_release);
+        for (int i = 0; i < 16; ++i) {
+            displayHiddenSinceMs_[i].store(0, std::memory_order_release);
+            displayThawSeq_[i].fetch_add(1, std::memory_order_acq_rel);
+            displayThawPending_[i] = false;
+        }
+    }
     GfxstreamBridge::Instance().SetVisible(false);
 
     const pid_t myPid = getpid();
@@ -6104,6 +6219,20 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         logLine("GfxstreamBridge started: " + GfxstreamBridge::Instance().RendererName() +
                 " (mode=" + gpuModeSnap + ", " + std::to_string(width) + "x" + std::to_string(height) +
                 "@" + std::to_string(targetHz) + "Hz)");
+        {
+            bool vis0 = false;
+            {
+                std::lock_guard<std::mutex> vlk(displayVisMu_);
+                vis0 = ((visibleDisplayMask_.load(std::memory_order_acquire) & 1u) != 0) && !paused_.load();
+                if (vis0) {
+                    appliedVisibleMask_.fetch_or(1u, std::memory_order_acq_rel);
+                } else {
+                    appliedVisibleMask_.fetch_and(~1u, std::memory_order_acq_rel);
+                }
+                displayThawPending_[0] = false;
+            }
+            GfxstreamBridge::Instance().SetVisible(vis0);
+        }
     } else {
         GfxstreamBridge::Instance().ClearWindow();
         if (winSnap) {
@@ -7076,7 +7205,16 @@ std::string AndroidRuntime::Stop() {
     bootanimPid_.store(-1);
     zygotePid_.store(-1);
     zygote32Pid_.store(-1);
-    visibleDisplayMask_.store(0);
+    {
+        std::lock_guard<std::mutex> vlk(displayVisMu_);
+        visibleDisplayMask_.store(0, std::memory_order_release);
+        appliedVisibleMask_.store(0, std::memory_order_release);
+        for (int i = 0; i < 16; ++i) {
+            displayHiddenSinceMs_[i].store(0, std::memory_order_release);
+            displayThawSeq_[i].fetch_add(1, std::memory_order_acq_rel);
+            displayThawPending_[i] = false;
+        }
+    }
     hideSeq_.fetch_add(1);
     display0Rotation_.store(0);
     InputBridge::Instance().SetDisplay0Rotation(0);

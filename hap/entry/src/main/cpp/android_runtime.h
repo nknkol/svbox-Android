@@ -93,7 +93,7 @@ public:
     void OnSurfaceDestroyed(OHNativeWindow* window = nullptr);
     void OnDisplaySurfaceChanged(int32_t displaySlot, OHNativeWindow* window, int32_t w, int32_t h);
     void OnDisplaySurfaceDestroyed(int32_t displaySlot, OHNativeWindow* window = nullptr);
-    void SetDisplayVisible(int32_t displaySlot, bool visible);
+    void SetDisplayVisible(int32_t displaySlot, bool visible, bool forceImmediate = false);
     void OnWindowActiveChanged(int32_t displaySlot, bool active);
     void MaybeReassertForegroundAffinityAsync();
     std::string SetPaused(bool paused);
@@ -311,12 +311,15 @@ private:
     int reaperWriteFd_ = -1;
     pid_t reaperPid_ = -1;
     std::string pgidFilePath_;
+    std::mutex displayVisMu_;
     std::atomic<uint32_t> visibleDisplayMask_{0};
+    std::atomic<uint32_t> appliedVisibleMask_{0};
     std::atomic<uint32_t> activeDisplayMask_{0};
     std::atomic<uint64_t> hideSeq_{0};
     std::atomic<uint64_t> fgBoostSeq_{0};
     std::atomic<int64_t> displayHiddenSinceMs_[16]{};
     std::atomic<uint64_t> displayThawSeq_[16]{};
+    bool displayThawPending_[16]{};
     std::atomic<bool> wasHiddenOrBg_{false};
     std::atomic<bool> pendingRefreshPulse_{false};
     std::atomic<int64_t> inactiveSinceMs_{0};

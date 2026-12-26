@@ -1009,6 +1009,7 @@ int svbox_gfx_init(int32_t width, int32_t height, int mode, const char* sockPath
     st.fbH.store(height, std::memory_order_release);
     st.sockPath = sockPath;
     st.stop.store(false);
+    st.visible.store(true, std::memory_order_release);
     st.framesPosted.store(0);
     st.fps.store(0);
     st.activeChannels.store(0);
@@ -1230,16 +1231,25 @@ int svbox_gfx_set_window(void* ohNativeWindow, int32_t surfaceW, int32_t surface
     }
     const int32_t w = st.fbW.load(std::memory_order_acquire);
     const int32_t h = st.fbH.load(std::memory_order_acquire);
+    const bool visBefore = st.visible.load(std::memory_order_acquire);
+    if (auto* fb = gfxstream::FrameBuffer::getFB()) {
+        fb->setDisplayVisible(visBefore);
+    }
     bool ok = st.renderer->showOpenGLSubwindow(
         st.window, 0, 0, w, h, w, h, 1.0f, 0.0f, st.windowAttached.load(std::memory_order_acquire), false);
     st.windowAttached.store(ok, std::memory_order_release);
     if (ok) {
+        const bool visAfter = st.visible.load(std::memory_order_acquire);
         if (auto* fb = gfxstream::FrameBuffer::getFB()) {
-            fb->setDisplayVisible(st.visible.load(std::memory_order_acquire));
+            fb->setDisplayVisible(visAfter);
+        }
+        if (visAfter && !visBefore) {
+            st.renderer->repaintOpenGLDisplay();
         }
     }
-    GFX_LOGI("svbox_gfx_set_window(%p, fb=%dx%d surf=%dx%d) -> %d",
-             ohNativeWindow, w, h, surfaceW, surfaceH, ok ? 1 : 0);
+    GFX_LOGI("svbox_gfx_set_window(%p, fb=%dx%d surf=%dx%d vis=%d) -> %d",
+             ohNativeWindow, w, h, surfaceW, surfaceH,
+             st.visible.load(std::memory_order_acquire) ? 1 : 0, ok ? 1 : 0);
     return ok ? 0 : -1;
 }
 

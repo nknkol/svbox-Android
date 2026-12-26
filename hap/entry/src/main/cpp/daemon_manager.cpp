@@ -551,7 +551,7 @@ int OnDaemonRemoteRequest(uint32_t code, const OHIPCParcel* data, OHIPCParcel* r
             }
             InputBridge::Instance().SetDisplaySurfaceSize(slot, w, h);
             AndroidRuntime::Instance().OnDisplaySurfaceChanged(slot, newWin, w, h);
-            AndroidRuntime::Instance().SetDisplayVisible(slot, true);
+            AndroidRuntime::Instance().SetDisplayVisible(slot, true, /*forceImmediate=*/true);
             if (oldWin && oldWin != newWin) {
                 OH_NativeWindow_DestroyNativeWindow(oldWin);
             }
@@ -877,7 +877,7 @@ struct DaemonEntry {
             if (op.kind == SurfaceOp::Attach && op.win) {
                 InputBridge::Instance().SetDisplaySurfaceSize(op.slot, op.w, op.h);
                 AndroidRuntime::Instance().OnDisplaySurfaceChanged(op.slot, op.win, op.w, op.h);
-                AndroidRuntime::Instance().SetDisplayVisible(op.slot, true);
+                AndroidRuntime::Instance().SetDisplayVisible(op.slot, true, /*forceImmediate=*/true);
             } else if (op.kind == SurfaceOp::Resize) {
                 InputBridge::Instance().SetDisplaySurfaceSize(op.slot, op.w, op.h);
             } else if (op.kind == SurfaceOp::Detach) {

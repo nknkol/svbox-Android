@@ -2613,7 +2613,8 @@ def main() -> None:
         "    std::unique_ptr<SwapChainStateVk> m_swapChainStateVk;\n"
         "    bool m_needToRecreateSwapChain = true;",
         "    std::unique_ptr<SwapChainStateVk> m_swapChainStateVk;\n"
-        "    std::atomic<bool> m_needToRecreateSwapChain{true};",
+        "    std::atomic<bool> m_needToRecreateSwapChain{true};\n"
+        "    uint32_t m_consecutiveAcquireTimeouts = 0;",
         "DisplayVk.h atomic m_needToRecreateSwapChain",
     )
     dvk_cpp = os.path.join(gfx, "host/vulkan/DisplayVk.cpp")
@@ -2684,6 +2685,7 @@ def main() -> None:
         "    m_needToRecreateSwapChain = true;\n"
         "}",
         "    m_swapChainStateVk.reset();\n"
+        "    m_consecutiveAcquireTimeouts = 0;\n"
         "    m_needToRecreateSwapChain.store(true, std::memory_order_release);\n"
         "}",
         "DisplayVk::destroySwapchain atomic m_needToRecreateSwapChain",
@@ -2738,6 +2740,7 @@ def main() -> None:
         "    m_needToRecreateSwapChain = false;\n"
         "    return true;",
         "    m_inFlightFrameIndex = 0;\n"
+        "    m_consecutiveAcquireTimeouts = 0;\n"
         "    m_needToRecreateSwapChain.store(false, std::memory_order_release);\n"
         "    return true;",
         "DisplayVk::recreateSwapchain atomic clear",
@@ -2883,19 +2886,29 @@ def main() -> None:
         "#endif\n"
         "    if (acquireRes == VK_TIMEOUT || acquireRes == VK_NOT_READY) {\n"
         "        m_freePostResources.push_front(std::move(postResource));\n"
+        "        m_consecutiveAcquireTimeouts++;\n"
+        "        if (m_consecutiveAcquireTimeouts >= 3) {\n"
+        "            ERR(\"DisplayVk::postImpl: %u consecutive vkAcquireNextImageKHR timeouts — recreating swapchain.\",\n"
+        "                m_consecutiveAcquireTimeouts);\n"
+        "            m_consecutiveAcquireTimeouts = 0;\n"
+        "            return PostResult{false, std::shared_future<void>()};\n"
+        "        }\n"
         "        return PostResult{true, std::move(completedFuture)};\n"
         "    }\n"
         "    if (shouldRecreateSwapchain(acquireRes)) {\n"
         "        m_freePostResources.push_front(std::move(postResource));\n"
+        "        m_consecutiveAcquireTimeouts = 0;\n"
         "        return PostResult{false, std::shared_future<void>()};\n"
         "    }\n"
         "    if (acquireRes != VK_SUCCESS) {\n"
         "        m_freePostResources.push_front(std::move(postResource));\n"
+        "        m_consecutiveAcquireTimeouts = 0;\n"
         "        ERR(\"DisplayVk::postImpl: vkAcquireNextImageKHR failed (%s); skipping frame.\",\n"
         "            string_VkResult(acquireRes));\n"
         "        m_needToRecreateSwapChain.store(true, std::memory_order_release);\n"
         "        return PostResult{true, std::move(completedFuture)};\n"
         "    }\n"
+        "    m_consecutiveAcquireTimeouts = 0;\n"
         "    if (imageIndex >= m_postResourceFutures.size()) {\n"
         "        m_freePostResources.push_front(std::move(postResource));\n"
         "        ERR(\"DisplayVk::postImpl: imageIndex=%u out of range (%zu).\",\n"
