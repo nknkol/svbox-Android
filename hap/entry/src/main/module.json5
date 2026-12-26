@@ -54,6 +54,22 @@
         }
       },
       {
+        "name": "ohos.permission.MICROPHONE",
+        "reason": "$string:perm_microphone",
+        "usedScene": {
+          "abilities": ["EntryAbility", "AppWindowAbility", "EmulatorWindowAbility"],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.CAMERA",
+        "reason": "$string:perm_camera",
+        "usedScene": {
+          "abilities": ["EntryAbility", "AppWindowAbility", "EmulatorWindowAbility"],
+          "when": "inuse"
+        }
+      },
+      {
         "name": "ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY"
       },
       {

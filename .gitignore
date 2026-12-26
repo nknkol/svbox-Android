@@ -19,6 +19,7 @@ audio_hal/svbox-audio-service
 camera_stub/svbox-cameraserver
 sensors_hal/svbox-sensors-service
 codec2_hal/svbox-codec2-service
+camera_hal/svbox-camera-service
 apk_backup/
 mumu/
 *.png

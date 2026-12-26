@@ -7,7 +7,12 @@ import { applyImmersiveDecor, updateDecorButtonTheme } from '../common/WindowHel
 import { isPcDevice } from '../common/DeviceProfile';
 import { initAppLang } from '../common/I18n';
 import { StatusBarTray } from '../common/StatusBarTray';
-import { activatePersistedFolders, requestClipboardPermission, requestPublicDirPermissions } from '../common/UserDirHelper';
+import {
+  activatePersistedFolders,
+  requestClipboardPermission,
+  requestMediaHardwarePermissions,
+  requestPublicDirPermissions
+} from '../common/UserDirHelper';
 import { setHostClipboardForeground } from '../common/InputBridgeHelper';
 import {
   handleIncomingHarmonyShare,
@@ -380,11 +385,21 @@ export default class EntryAbility extends UIAbility {
         hilog.error(0x0000, TAG, 'Failed to load Index: %{public}s', JSON.stringify(err));
         return;
       }
-      requestPublicDirPermissions(this.context).catch(() => {});
       if (isPcDevice()) {
-        requestClipboardPermission(this.context).catch(() => {});
         StatusBarTray.instance().ensureRegistered(this.context).catch(() => {});
       }
+      requestPublicDirPermissions(this.context)
+        .catch(() => false)
+        .finally(() => {
+          const reqMedia = (): void => {
+            requestMediaHardwarePermissions(this.context).catch(() => false);
+          };
+          if (isPcDevice()) {
+            requestClipboardPermission(this.context).catch(() => false).finally(reqMedia);
+          } else {
+            reqMedia();
+          }
+        });
       try {
         const gs: GlobalSettings = instanceManager.getGlobalSettings(this.context.filesDir);
         if (gs.customMounts && gs.customMounts.length > 0) {

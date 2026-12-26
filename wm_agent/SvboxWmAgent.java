@@ -359,39 +359,18 @@ public class SvboxWmAgent {
     }
 
     private boolean isSystemFullyBooted() {
-        // Check that BOTH:
-        // 1) User 0 is unlocked (queryIntentActivities(MAIN/LAUNCHER, 0) returns >1 app;
-        //    during Direct Boot before User 0 unlocks, it only returns Settings [size <= 1]), AND
-        // 2) AMS.systemReady() has completed (either sys.boot_completed == "1" OR
-        //    ATM already has at least one live root task, i.e., Launcher3 started on display 0).
-        // Avoids UserManager.isUserUnlocked() which can throw SecurityException under SHELL_UID.
+        // Strictly require sys.boot_completed == "1" (set by ActivityManagerService.finishBooting()
+        // at Phase 1000, AFTER mProcessesReady = true, PermissionPolicyService Phase 550, User 0
+        // unlock, and draining mProcessesOnHold). Never fall back to queryIntentActivities +
+        // getAllRootTaskInfos: both become true during StartWindowManager BEFORE mProcessesReady,
+        // which would let SET_SAF_BRIDGE / runPostBootSettings invoke `cmd role` / `pm` early and
+        // trap com.android.permissioncontroller in mProcessesOnHold, deadlocking Phase 550.
         if (systemContext == null || atm == null) return false;
         try {
             Class<?> spCls = Class.forName("android.os.SystemProperties");
             String v = (String) spCls.getMethod("get", String.class, String.class)
                     .invoke(null, "sys.boot_completed", "0");
-            if ("1".equals(v)) {
-                return true;
-            }
-        } catch (Throwable ignored) {}
-
-        try {
-            Object pm = systemContext.getClass().getMethod("getPackageManager").invoke(systemContext);
-            if (pm == null) return false;
-            Class<?> intentCls = Class.forName("android.content.Intent");
-            Object qi = intentCls.getConstructor(String.class).newInstance("android.intent.action.MAIN");
-            intentCls.getMethod("addCategory", String.class).invoke(qi, "android.intent.category.LAUNCHER");
-            @SuppressWarnings("unchecked")
-            List<Object> infos = (List<Object>) pm.getClass()
-                    .getMethod("queryIntentActivities", intentCls, int.class)
-                    .invoke(pm, qi, 0);
-            if (infos == null || infos.size() < 2) {
-                return false;
-            }
-            @SuppressWarnings("unchecked")
-            List<Object> tasks = (List<Object>) atm.getClass()
-                    .getMethod("getAllRootTaskInfos").invoke(atm);
-            return tasks != null && !tasks.isEmpty();
+            return "1".equals(v);
         } catch (Throwable t) {
             log("isSystemFullyBooted check warning: " + t);
             return false;
@@ -404,18 +383,18 @@ public class SvboxWmAgent {
             dir.mkdirs();
         }
 
-        // Wait for system_server to finish registering core Binder services AND unlock
-        // User 0 / complete AMS.systemReady() before opening the control socket / answering
-        // PING, preventing both null-DisplayManager NPEs and Direct-Boot 1-app wipeouts.
-        final int maxAttempts = 200; // 200 * 250ms = 50s
+        // Wait for system_server to finish registering core Binder services AND complete
+        // Phase 1000 finishBooting() (sys.boot_completed == "1") before opening the control
+        // socket / answering PING, preventing pre-mProcessesReady races and Direct-Boot wipeouts.
+        final int maxAttempts = 800; // 800 * 250ms = 200s (covers slow first boots & Tier 2/3)
         for (int attempt = 0; attempt < maxAttempts; attempt++) {
             boolean svcsOk = refreshServicesOnce();
             boolean bootOk = svcsOk && isSystemFullyBooted();
             if (svcsOk && bootOk) {
-                log("All core Android services & User 0 ready (attempt=" + (attempt + 1) + ")");
+                log("All core Android services & boot_completed ready (attempt=" + (attempt + 1) + ")");
                 return;
             }
-            if ((attempt % 10) == 0) {
+            if ((attempt % 20) == 0) {
                 log("Waiting for Android services/boot (attempt=" + (attempt + 1)
                         + " display=" + (displayMgr != null)
                         + " atm=" + (atm != null)
@@ -2457,6 +2436,16 @@ public class SvboxWmAgent {
         Thread t = new Thread(new Runnable() {
             @Override
             public void run() {
+                // Defense-in-depth: never invoke `pm` or `cmd role` before sys.boot_completed == "1",
+                // otherwise RoleService / NotificationAssistants bind permissioncontroller / ext.services
+                // while mProcessesReady == false, trapping them in mProcessesOnHold and deadlocking boot.
+                for (int w = 0; w < 240 && !isSystemFullyBooted(); w++) {
+                    try { Thread.sleep(250); } catch (InterruptedException ignored) { return; }
+                }
+                if (!isSystemFullyBooted()) {
+                    log("SET_SAF_BRIDGE=" + enabled + " deferred/skipped: sys.boot_completed != 1");
+                    return;
+                }
                 Process p = null;
                 try {
                     p = new ProcessBuilder("/system/bin/sh", "-c", script)

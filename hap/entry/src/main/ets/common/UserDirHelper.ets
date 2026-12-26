@@ -161,15 +161,76 @@ export function isDirWritable(dirPath: string): boolean {
   }
 }
 
+export function isPermissionGranted(perm: Permissions): boolean {
+  try {
+    const info: bundleManager.BundleInfo = bundleManager.getBundleInfoForSelfSync(
+      bundleManager.BundleFlag.GET_BUNDLE_INFO_WITH_APPLICATION
+    );
+    const tokenId: number = info.appInfo.accessTokenId;
+    const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+    return atManager.checkAccessTokenSync(tokenId, perm) === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED;
+  } catch (_e) {
+    return false;
+  }
+}
+
 export async function requestSinglePermission(ctx: common.UIAbilityContext, perm: Permissions): Promise<boolean> {
   try {
     const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
     const res = await atManager.requestPermissionsFromUser(ctx, [perm]);
-    return !!(res && res.authResults && res.authResults.length > 0 && res.authResults[0] === 0);
+    if (res && res.authResults && res.authResults.length > 0 && res.authResults[0] === 0) {
+      return true;
+    }
+    // If previously denied (dialogShownResults[0] === false), open system settings sheet so user can re-enable
+    if (res && res.dialogShownResults && res.dialogShownResults.length > 0 && !res.dialogShownResults[0]) {
+      try {
+        const settingRes = await atManager.requestPermissionOnSetting(ctx, [perm]);
+        return !!(settingRes && settingRes.length > 0 &&
+          settingRes[0] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED);
+      } catch (_se) {
+      }
+    }
+    return false;
   } catch (e) {
     hilog.warn(0x0000, TAG, 'requestSinglePermission %{public}s failed: %{public}s', String(perm), String(e));
     return false;
   }
+}
+
+export async function requestMicrophonePermission(ctx: common.UIAbilityContext): Promise<boolean> {
+  return requestSinglePermission(ctx, 'ohos.permission.MICROPHONE');
+}
+
+export async function requestCameraPermission(ctx: common.UIAbilityContext): Promise<boolean> {
+  return requestSinglePermission(ctx, 'ohos.permission.CAMERA');
+}
+
+export async function requestMediaHardwarePermissions(ctx: common.UIAbilityContext): Promise<boolean> {
+  const missing: Array<Permissions> = [];
+  if (!isPermissionGranted('ohos.permission.MICROPHONE')) {
+    missing.push('ohos.permission.MICROPHONE');
+  }
+  if (!isPermissionGranted('ohos.permission.CAMERA')) {
+    missing.push('ohos.permission.CAMERA');
+  }
+  if (missing.length === 0) {
+    return true;
+  }
+  try {
+    const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+    const res = await atManager.requestPermissionsFromUser(ctx, missing);
+    if (res && res.authResults && res.authResults.length > 0) {
+      let grantedAny: boolean = false;
+      for (let i = 0; i < res.authResults.length; i++) {
+        if (res.authResults[i] === 0) grantedAny = true;
+      }
+      hilog.info(0x0000, TAG, 'Media hardware perms result: %{public}s', JSON.stringify(res.authResults));
+      return grantedAny;
+    }
+  } catch (e) {
+    hilog.warn(0x0000, TAG, 'requestMediaHardwarePermissions skipped: %{public}s', String(e));
+  }
+  return false;
 }
 
 export async function requestClipboardPermission(ctx: common.UIAbilityContext): Promise<boolean> {

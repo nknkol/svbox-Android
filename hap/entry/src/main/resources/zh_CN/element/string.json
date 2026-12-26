@@ -10,6 +10,8 @@
     { "name": "perm_download_dir", "value": "用于与 Android 共享下载文件及保存设备备份" },
     { "name": "perm_documents_dir", "value": "用于在文档目录共享文件及导入导出备份" },
     { "name": "perm_desktop_dir", "value": "按需与 Android 应用共享桌面文件" },
-    { "name": "perm_write_imagevideo", "value": "将 Android 应用保存的图片与截图同步写入鸿蒙相册" }
+    { "name": "perm_write_imagevideo", "value": "将 Android 应用保存的图片与截图同步写入鸿蒙相册" },
+    { "name": "perm_microphone", "value": "为 Android 语音、通话和录音应用提供麦克风输入" },
+    { "name": "perm_camera", "value": "为 Android 拍照、扫码与视频通话应用提供摄像头画面" }
   ]
 }

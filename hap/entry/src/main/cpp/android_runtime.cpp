@@ -9,6 +9,7 @@
 #include "userspace_exec.h"
 #include "ohos_bridge/audio_bridge.h"
 #include "ohos_bridge/avcodec_bridge.h"
+#include "ohos_bridge/camera_bridge.h"
 #include "ohos_bridge/gpu_bridge.h"
 #include "ohos_bridge/input_bridge.h"
 #include "ohos_bridge/sched_qos.h"
@@ -3570,6 +3571,9 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
     if (hwcodecThread_.joinable()) {
         hwcodecThread_.join();
     }
+    if (cameraSvcThread_.joinable()) {
+        cameraSvcThread_.join();
+    }
     if (lmkdThread_.joinable()) {
         lmkdThread_.join();
     }
@@ -4519,7 +4523,9 @@ void AndroidRuntime::LogdwLoop(std::string sockPath, std::string outPath) {
                 (tagLen == 12 && std::memcmp(tag, "SystemServer", 12) == 0) ||
                 (tagLen == 14 && std::memcmp(tag, "SurfaceFlinger", 14) == 0) ||
                 (tagLen == 20 && std::memcmp(tag, "SystemServiceManager", 20) == 0) ||
-                (tagLen == 15 && std::memcmp(tag, "ActivityManager", 15) == 0)) {
+                (tagLen == 15 && std::memcmp(tag, "ActivityManager", 15) == 0) ||
+                (tagLen >= 6 && std::memcmp(tag, "Camera", 6) == 0) ||
+                (tagLen >= 10 && std::memcmp(tag, "AidlCamera", 10) == 0)) {
                 std::string tStr(tag, tagLen);
                 std::string mStr(msg, std::min<size_t>(msgLen, 480));
                 OH_LOG_WARN(LOG_APP, "[logcat %{public}c/%{public}s(%{public}u)] %{public}s",
@@ -5000,6 +5006,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     deviceProps += "ro.hardware.chipname=" + hostHw + "\n";
     deviceProps += "ro.board.platform=" + socModel + "\n";
     deviceProps += "ro.product.board=" + socModel + "\n";
+    deviceProps += "media.settings.xml=/vendor/etc/svbox_media_profiles.xml\n";
     deviceProps += "vendor.bt.rootcanal_mac_address=" + btMac + "\n";
     const std::string overrideProp = runBase_ + "/override.prop";
     std::string gpuProps;
@@ -5230,6 +5237,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     unlink((ipcDir + "/gfxstream.sock.present").c_str());
     unlink((ipcDir + "/wm_agent.sock").c_str());
     unlink((ipcDir + "/audio.sock").c_str());
+    unlink((ipcDir + "/camera.sock").c_str());
     unlink((sockDir + "/binder.sock").c_str());
     unlink((sockDir + "/hwbinder.sock").c_str());
     unlink((sockDir + "/vndbinder.sock").c_str());
@@ -5369,6 +5377,9 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             } else if (guestPath == "/vendor/lib64/lib_renderControl_enc.so") {
                 const std::string ov = "/data/storage/el1/bundle/libs/arm64/libsvbox_renderControl_enc.so";
                 if (FileExists(ov)) hostSo = ov;
+            } else if (guestPath == "/vendor/lib64/hw/audio.primary.default.so") {
+                const std::string ov = "/data/storage/el1/bundle/libs/arm64/libsvbox_audio_primary.so";
+                if (FileExists(ov)) hostSo = ov;
             }
             if (FileExists(hostSo)) {
                 mapOut += guestPath;
@@ -5403,6 +5414,13 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         if (FileExists(codec2HostSo)) {
             mapOut += "/vendor/bin/hw/svbox-codec2-service\t";
             mapOut += codec2HostSo;
+            mapOut.push_back('\n');
+            ++mappedCount;
+        }
+        const std::string cameraHostSo = "/data/storage/el1/bundle/libs/arm64/libsvbox_camera_service.so";
+        if (FileExists(cameraHostSo)) {
+            mapOut += "/vendor/bin/hw/svbox-camera-service\t";
+            mapOut += cameraHostSo;
             mapOut.push_back('\n');
             ++mappedCount;
         }
@@ -5696,9 +5714,11 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                   "    <feature name=\"android.hardware.touchscreen.multitouch\" />\n"
                   "    <feature name=\"android.hardware.touchscreen.multitouch.distinct\" />\n"
                   "    <feature name=\"android.hardware.touchscreen.multitouch.jazzhand\" />\n"
+                  "    <feature name=\"android.hardware.camera\" />\n"
                   "    <feature name=\"android.hardware.camera.any\" />\n"
                   "    <feature name=\"android.hardware.camera.front\" />\n"
                   "    <feature name=\"android.hardware.camera.autofocus\" />\n"
+                  "    <feature name=\"android.hardware.microphone\" />\n"
                   "    <feature name=\"android.hardware.location.gps\" />\n"
                   "    <feature name=\"android.hardware.sensor.gyroscope\" />\n"
                   "    <feature name=\"android.hardware.sensor.light\" />\n"
@@ -5723,11 +5743,15 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             chmod(secIdc.c_str(), 0644);
         }
 
-        if (!audioHalPath_.empty() && FileExists(audioHalPath_)) {
-            MkdirP(injectLayer_ + "/vendor/lib64/hw");
-            const std::string dst = injectLayer_ + "/vendor/lib64/hw/audio.primary.default.so";
-            if (CopyRegularFile(audioHalPath_, dst)) {
-                chmod(dst.c_str(), 0644);
+        {
+            const std::string audioHostSo = "/data/storage/el1/bundle/libs/arm64/libsvbox_audio_primary.so";
+            const std::string audioSrc = FileExists(audioHostSo) ? audioHostSo : audioHalPath_;
+            if (!audioSrc.empty() && FileExists(audioSrc)) {
+                MkdirP(injectLayer_ + "/vendor/lib64/hw");
+                const std::string dst = injectLayer_ + "/vendor/lib64/hw/audio.primary.default.so";
+                if (CopyRegularFile(audioSrc, dst)) {
+                    chmod(dst.c_str(), 0644);
+                }
             }
         }
         if (has32Bit_ && !audioHal32Path_.empty() && FileExists(audioHal32Path_)) {
@@ -5736,6 +5760,125 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             if (CopyRegularFile(audioHal32Path_, dst)) {
                 chmod(dst.c_str(), 0644);
             }
+        }
+        // Upgraded primary_audio_policy_configuration.xml:
+        //   - 48000 Hz output first so AudioFlinger feeds HarmonyOS OHAudio FAST mode natively (zero resampling!)
+        //   - Full 8k..48k mono/stereo Built-In Mic profiles for WeChat, WebRTC, and voice recording apps.
+        {
+            MkdirP(injectLayer_ + "/vendor/etc");
+            const std::string audioPolXml = injectLayer_ + "/vendor/etc/primary_audio_policy_configuration.xml";
+            WriteFile(audioPolXml,
+                      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                      "<module name=\"primary\" halVersion=\"2.0\">\n"
+                      "    <attachedDevices>\n"
+                      "        <item>Speaker</item>\n"
+                      "        <item>Built-In Mic</item>\n"
+                      "    </attachedDevices>\n"
+                      "    <defaultOutputDevice>Speaker</defaultOutputDevice>\n"
+                      "    <mixPorts>\n"
+                      "        <mixPort name=\"primary output\" role=\"source\" flags=\"AUDIO_OUTPUT_FLAG_PRIMARY\">\n"
+                      "            <profile name=\"\" format=\"AUDIO_FORMAT_PCM_16_BIT\"\n"
+                      "                     samplingRates=\"48000,44100\" channelMasks=\"AUDIO_CHANNEL_OUT_STEREO\"/>\n"
+                      "        </mixPort>\n"
+                      "        <mixPort name=\"primary input\" role=\"sink\">\n"
+                      "            <profile name=\"\" format=\"AUDIO_FORMAT_PCM_16_BIT\"\n"
+                      "                     samplingRates=\"8000,16000,24000,32000,44100,48000\"\n"
+                      "                     channelMasks=\"AUDIO_CHANNEL_IN_MONO,AUDIO_CHANNEL_IN_STEREO\"/>\n"
+                      "        </mixPort>\n"
+                      "    </mixPorts>\n"
+                      "    <devicePorts>\n"
+                      "        <devicePort tagName=\"Speaker\" type=\"AUDIO_DEVICE_OUT_SPEAKER\" role=\"sink\"/>\n"
+                      "        <devicePort tagName=\"Built-In Mic\" type=\"AUDIO_DEVICE_IN_BUILTIN_MIC\" role=\"source\"/>\n"
+                      "    </devicePorts>\n"
+                      "    <routes>\n"
+                      "        <route type=\"mix\" sink=\"Speaker\" sources=\"primary output\"/>\n"
+                      "        <route type=\"mix\" sink=\"primary input\" sources=\"Built-In Mic\"/>\n"
+                      "    </routes>\n"
+                      "</module>\n");
+            chmod(audioPolXml.c_str(), 0644);
+        }
+        // Android 14 AIDL V2 Camera Provider HAL -> HarmonyOS Camera Kit (OH_Camera)
+        {
+            const std::string camHostSo = "/data/storage/el1/bundle/libs/arm64/libsvbox_camera_service.so";
+            const std::string camSrc = FileExists(camHostSo)
+                ? camHostSo
+                : (androidDir_ + "/camera_hal/svbox-camera-service");
+            if (FileExists(camSrc)) {
+                MkdirP(injectLayer_ + "/vendor/bin/hw");
+                const std::string dst = injectLayer_ + "/vendor/bin/hw/svbox-camera-service";
+                if (CopyRegularFile(camSrc, dst)) {
+                    chmod(dst.c_str(), 0755);
+                }
+                MkdirP(injectLayer_ + "/vendor/etc/vintf/manifest");
+                const std::string camXml = injectLayer_ + "/vendor/etc/vintf/manifest/svbox-camera.xml";
+                WriteFile(camXml,
+                          "<manifest version=\"1.0\" type=\"device\">\n"
+                          "    <hal format=\"aidl\">\n"
+                          "        <name>android.hardware.camera.provider</name>\n"
+                          "        <version>2</version>\n"
+                          "        <fqname>ICameraProvider/internal/0</fqname>\n"
+                          "    </hal>\n"
+                          "</manifest>\n");
+                chmod(camXml.c_str(), 0644);
+            }
+            // Clean media_profiles XML for MediaProfiles / CamcorderProfile & Camera1 API
+            // (Redroid's stock /vendor/etc/media_profiles_V1_0.xml has a typo quality="720p "
+            // with a trailing space that triggers LOG_FATAL in Zygote preload).
+            MkdirP(injectLayer_ + "/vendor/etc");
+            const std::string mpXml = injectLayer_ + "/vendor/etc/svbox_media_profiles.xml";
+            auto makeCamProfiles = [](int camId) -> std::string {
+                std::string s = "    <CamcorderProfiles cameraId=\"" + std::to_string(camId) + "\">\n";
+                auto addProf = [&](const char* q, int w, int h, int br, int fps) {
+                    s += "        <EncoderProfile quality=\"" + std::string(q) + "\" fileFormat=\"mp4\" duration=\"60\">\n"
+                         "            <Video codec=\"h264\" bitRate=\"" + std::to_string(br) + "\" width=\"" + std::to_string(w) +
+                         "\" height=\"" + std::to_string(h) + "\" frameRate=\"" + std::to_string(fps) + "\" />\n"
+                         "            <Audio codec=\"aac\" bitRate=\"128000\" sampleRate=\"48000\" channels=\"2\" />\n"
+                         "        </EncoderProfile>\n";
+                };
+                addProf("low", 640, 480, 2000000, 30);
+                addProf("high", 1280, 720, 8000000, 30);
+                addProf("qvga", 320, 240, 512000, 30);
+                addProf("480p", 640, 480, 2000000, 30);
+                addProf("720p", 1280, 720, 8000000, 30);
+                addProf("1080p", 1920, 1080, 12000000, 30);
+                addProf("timelapselow", 640, 480, 2000000, 30);
+                addProf("timelapsehigh", 1280, 720, 8000000, 30);
+                addProf("timelapse480p", 640, 480, 2000000, 30);
+                addProf("timelapse720p", 1280, 720, 8000000, 30);
+                s += "        <ImageEncoding quality=\"95\" />\n"
+                     "        <ImageEncoding quality=\"80\" />\n"
+                     "        <ImageEncoding quality=\"70\" />\n"
+                     "        <ImageDecoding memCap=\"20000000\" />\n"
+                     "    </CamcorderProfiles>\n";
+                return s;
+            };
+            std::string mpContent =
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                "<MediaSettings>\n" +
+                makeCamProfiles(0) +
+                makeCamProfiles(1) +
+                "    <EncoderOutputFileFormat name=\"3gp\" />\n"
+                "    <EncoderOutputFileFormat name=\"mp4\" />\n"
+                "    <VideoEncoderCap name=\"h264\" enabled=\"true\" minBitRate=\"64000\" maxBitRate=\"20000000\""
+                " minFrameWidth=\"176\" maxFrameWidth=\"1920\" minFrameHeight=\"144\" maxFrameHeight=\"1080\""
+                " minFrameRate=\"15\" maxFrameRate=\"60\" />\n"
+                "    <VideoEncoderCap name=\"h263\" enabled=\"true\" minBitRate=\"64000\" maxBitRate=\"12000000\""
+                " minFrameWidth=\"176\" maxFrameWidth=\"1920\" minFrameHeight=\"144\" maxFrameHeight=\"1080\""
+                " minFrameRate=\"15\" maxFrameRate=\"30\" />\n"
+                "    <VideoEncoderCap name=\"m4v\" enabled=\"true\" minBitRate=\"64000\" maxBitRate=\"12000000\""
+                " minFrameWidth=\"176\" maxFrameWidth=\"1920\" minFrameHeight=\"144\" maxFrameHeight=\"1080\""
+                " minFrameRate=\"15\" maxFrameRate=\"30\" />\n"
+                "    <AudioEncoderCap name=\"aac\" enabled=\"true\" minBitRate=\"8000\" maxBitRate=\"256000\""
+                " minSampleRate=\"8000\" maxSampleRate=\"48000\" minChannels=\"1\" maxChannels=\"2\" />\n"
+                "    <AudioEncoderCap name=\"amrwb\" enabled=\"true\" minBitRate=\"6600\" maxBitRate=\"23050\""
+                " minSampleRate=\"16000\" maxSampleRate=\"16000\" minChannels=\"1\" maxChannels=\"1\" />\n"
+                "    <AudioEncoderCap name=\"amrnb\" enabled=\"true\" minBitRate=\"5525\" maxBitRate=\"12200\""
+                " minSampleRate=\"8000\" maxSampleRate=\"8000\" minChannels=\"1\" maxChannels=\"1\" />\n"
+                "    <VideoDecoderCap name=\"wmv\" enabled=\"false\" />\n"
+                "    <AudioDecoderCap name=\"wma\" enabled=\"false\" />\n"
+                "</MediaSettings>\n";
+            WriteFile(mpXml, mpContent);
+            chmod(mpXml.c_str(), 0644);
         }
         if (!sensorsSvcPath_.empty() && FileExists(sensorsSvcPath_)) {
             MkdirP(injectLayer_ + "/vendor/bin/hw");
@@ -5938,6 +6081,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         AudioBridge::Instance().Start(ipcDir + "/audio.sock");
     }
     ohos_bridge::AvcodecBridge::Instance().Start(ipcDir + "/avcodec.sock", ipcDir + "/avcodec_status.json");
+    CameraBridge::Instance().Start(ipcDir + "/camera.sock");
     UsbBridge::Instance().Start(sockDir + "/usb_001_002.sock", sockDir + "/ttyusb0.sock");
     if (useGfx) {
         HwcRenderer::Instance().ClearWindow();
@@ -6260,6 +6404,44 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                                        "vendor/bin/hw/android.hardware.audio.service" });
             SleepCancelableMs(audioHalIs32 ? 200 : 80);
             launchPaced("audioserver", { "-e", sfLdPath, "system/bin/audioserver" });
+        }
+        if (FileExists(injectLayer_ + "/vendor/bin/hw/svbox-camera-service")) {
+            const std::string camLdPath =
+                "LD_LIBRARY_PATH=/system/lib64:/vendor/lib64:/apex/com.android.vndk.current/lib64";
+            pid_t camPid = runSvbox("svbox_camera", { "-e", camLdPath, "vendor/bin/hw/svbox-camera-service" });
+            SleepCancelableMs(40);
+            if (cameraSvcThread_.joinable()) {
+                cameraSvcThread_.join();
+            }
+            cameraSvcThread_ = std::thread([this, camPid, logDir, camLdPath]() {
+                pid_t curPid = camPid;
+                int respawns = 0;
+                while (running_.load() && curPid > 0) {
+                    if (!SleepCancelableMs(400)) break;
+                    if (!running_.load()) break;
+                    int st = 0;
+                    pid_t r = waitpid(curPid, &st, WNOHANG);
+                    if (r == curPid || (r < 0 && errno == ECHILD)) {
+                        if (!running_.load()) break;
+                        if (respawns >= 10) {
+                            OH_LOG_WARN(LOG_APP, "svbox-camera-service exited too many times (%d); stopping supervisor", respawns);
+                            break;
+                        }
+                        ++respawns;
+                        OH_LOG_WARN(LOG_APP, "svbox-camera-service (pid=%{public}d, status=0x%{public}x) exited; respawning (#%{public}d)",
+                                    static_cast<int>(curPid), st, respawns);
+                        if (!SleepCancelableMs(600)) break;
+                        if (!running_.load()) break;
+                        std::vector<std::string> argv = BaseSvboxArgs();
+                        argv.push_back("-e");
+                        argv.push_back(camLdPath);
+                        argv.push_back("--");
+                        argv.push_back("vendor/bin/hw/svbox-camera-service");
+                        curPid = Spawn(argv, true, logDir + "/svbox_camera.log");
+                        if (curPid <= 0) break;
+                    }
+                }
+            });
         }
         if (FileExists(rootfs_ + "/system/bin/cameraserver")) {
             launchPaced("cameraserver", { "-e", sfLdPath, "system/bin/cameraserver" });
@@ -6684,7 +6866,12 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
 
             auto runPostBootSettings = [&]() {
                 if (!running_.load()) return;
+                // Wait until Phase 1000 finishBooting() sets sys.boot_completed=1 before issuing any
+                // `pm` or `cmd role` command: invoking `cmd role` before AMS sets mProcessesReady=true
+                // puts com.android.permissioncontroller into mProcessesOnHold and deadlocks Phase 550.
                 std::string initCmd =
+                    "i=0; while [ \"$(getprop sys.boot_completed)\" != \"1\" ] && [ \"$i\" -lt 90 ]; do sleep 1; i=$((i+1)); done; "
+                    "if [ \"$(getprop sys.boot_completed)\" != \"1\" ]; then exit 0; fi; "
                     "settings put global activity_manager_constants max_cached_processes=" +
                     std::to_string(maxCachedProcs) + "; "
                     "settings put global bluetooth_on 0; "
@@ -6981,6 +7168,7 @@ std::string AndroidRuntime::Stop() {
     InputBridge::Instance().Stop();
     AudioBridge::Instance().Stop();
     ohos_bridge::AvcodecBridge::Instance().Stop();
+    CameraBridge::Instance().Stop();
     UsbBridge::Instance().Stop();
     if (dnsListenFd_ >= 0) {
         shutdown(dnsListenFd_, SHUT_RDWR);
@@ -6997,6 +7185,9 @@ std::string AndroidRuntime::Stop() {
     }
     if (hwcodecThread_.joinable()) {
         hwcodecThread_.join();
+    }
+    if (cameraSvcThread_.joinable()) {
+        cameraSvcThread_.join();
     }
     // Reap any straggler spawned by bootThread_/swcodecThread_ right as Stop() raced with startup.
     killAndReapPids();

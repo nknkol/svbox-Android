@@ -37,8 +37,11 @@ import { imageManager } from '../common/ImageManager';
 import {
   ensurePhoneShareDirAuthorized,
   getAppBundleName,
+  isPermissionGranted,
   isSandboxShareDir,
   PhoneShareAuthResult,
+  requestCameraPermission,
+  requestMicrophonePermission,
   resolveBestBackupDir,
   resolveBestShareDir,
   supportsPublicDirObtain
@@ -241,6 +244,8 @@ export struct DeviceSettingsSheet {
   @State private diagStatus: RuntimeStatus | undefined = undefined;
   @State private hostCap: HostCapabilityInfo | undefined = undefined;
   @State private aspectLandscape: boolean = false;
+  @State private micPermGranted: boolean = false;
+  @State private camPermGranted: boolean = false;
 
   // 32-bit Translator Management State
   @State private translatorInfo: Arm32TranslatorInfo | undefined = undefined;
@@ -740,6 +745,8 @@ export struct DeviceSettingsSheet {
   }
 
   private refreshLightState(): void {
+    this.micPermGranted = isPermissionGranted('ohos.permission.MICROPHONE');
+    this.camPermGranted = isPermissionGranted('ohos.permission.CAMERA');
     this.refreshGmsInstallStates();
     try {
       const st: RuntimeStatus = this.queryLiveStatus(false);
@@ -2124,7 +2131,7 @@ export struct DeviceSettingsSheet {
           .fontSize(FontSize.BODY_MD)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('sys.color.font_secondary'))
-        Text(tr('输出规格：48kHz 立体声 · 低延迟播放', 'Format: 48 kHz Stereo · Low-Latency Playback', this.appLang))
+        Text(tr('输出规格：48kHz 立体声 · OHAudio 低时延直通', 'Format: 48 kHz Stereo · OHAudio Fast Low-Latency', this.appLang))
           .fontSize(FontSize.CAPTION)
           .fontColor($r('sys.color.font_primary'))
         Text(
@@ -2134,6 +2141,99 @@ export struct DeviceSettingsSheet {
         )
           .fontSize(FontSize.MICRO)
           .fontColor($r('sys.color.font_tertiary'))
+      }
+      .width('100%')
+      .padding(Spacing.LG)
+      .borderRadius(Radius.CARD)
+      .backgroundColor($r('sys.color.comp_background_primary'))
+      .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+      .alignItems(HorizontalAlign.Start)
+
+      Column({ space: Spacing.MD }) {
+        Column({ space: 2 }) {
+          Text(tr('麦克风与摄像头直通', 'Microphone & Camera Pass-Through', this.appLang))
+            .fontSize(FontSize.BODY_MD)
+            .fontWeight(FontWeight.Medium)
+            .fontColor($r('sys.color.font_secondary'))
+          Text(tr('授权后，Android 应用可直接使用本机麦克风（录音/语音通话）与摄像头（拍照/扫码/视频通话）',
+            'Grant host permissions so Android apps can use your live microphone and camera directly', this.appLang))
+            .fontSize(FontSize.MICRO)
+            .fontColor($r('sys.color.font_tertiary'))
+        }
+        .width('100%')
+        .alignItems(HorizontalAlign.Start)
+
+        Row({ space: Spacing.SM }) {
+          Column({ space: 2 }) {
+            Text(tr('麦克风权限', 'Microphone Permission', this.appLang))
+              .fontSize(FontSize.BODY_MD)
+              .fontColor($r('sys.color.font_primary'))
+            Text(this.micPermGranted
+              ? tr('已授权 · 实时直通就绪', 'Granted · Live capture ready', this.appLang)
+              : tr('未授权 · 录音将输出静音', 'Not granted · Capture returns silence', this.appLang))
+              .fontSize(FontSize.MICRO)
+              .fontColor(this.micPermGranted ? $r('sys.color.confirm') : $r('sys.color.warning'))
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Button(this.micPermGranted ? tr('已授权', 'Granted', this.appLang) : tr('授予权限', 'Grant', this.appLang))
+            .height(ControlSize.BTN_SM)
+            .fontSize(FontSize.CAPTION)
+            .type(ButtonType.Capsule)
+            .backgroundColor(this.micPermGranted
+              ? $r('sys.color.comp_background_tertiary')
+              : $r('sys.color.comp_background_emphasize'))
+            .fontColor(this.micPermGranted ? $r('sys.color.font_secondary') : $r('sys.color.font_on_primary'))
+            .onClick(() => {
+              const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+              if (!ctx) return;
+              requestMicrophonePermission(ctx).then((ok: boolean) => {
+                this.micPermGranted = ok || isPermissionGranted('ohos.permission.MICROPHONE');
+                this.onToast(this.micPermGranted
+                  ? tr('麦克风权限已授权', 'Microphone permission granted', this.appLang)
+                  : tr('请在系统设置中允许麦克风权限', 'Please allow Microphone in system settings', this.appLang));
+              });
+            })
+        }
+        .width('100%')
+
+        Divider().color($r('sys.color.comp_divider')).strokeWidth(0.5)
+
+        Row({ space: Spacing.SM }) {
+          Column({ space: 2 }) {
+            Text(tr('摄像头权限', 'Camera Permission', this.appLang))
+              .fontSize(FontSize.BODY_MD)
+              .fontColor($r('sys.color.font_primary'))
+            Text(this.camPermGranted
+              ? tr('已授权 · 实时画面直通就绪', 'Granted · Live camera ready', this.appLang)
+              : tr('未授权 · 相机将显示占位测试画面', 'Not granted · Shows placeholder test feed', this.appLang))
+              .fontSize(FontSize.MICRO)
+              .fontColor(this.camPermGranted ? $r('sys.color.confirm') : $r('sys.color.warning'))
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Button(this.camPermGranted ? tr('已授权', 'Granted', this.appLang) : tr('授予权限', 'Grant', this.appLang))
+            .height(ControlSize.BTN_SM)
+            .fontSize(FontSize.CAPTION)
+            .type(ButtonType.Capsule)
+            .backgroundColor(this.camPermGranted
+              ? $r('sys.color.comp_background_tertiary')
+              : $r('sys.color.comp_background_emphasize'))
+            .fontColor(this.camPermGranted ? $r('sys.color.font_secondary') : $r('sys.color.font_on_primary'))
+            .onClick(() => {
+              const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+              if (!ctx) return;
+              requestCameraPermission(ctx).then((ok: boolean) => {
+                this.camPermGranted = ok || isPermissionGranted('ohos.permission.CAMERA');
+                this.onToast(this.camPermGranted
+                  ? tr('摄像头权限已授权', 'Camera permission granted', this.appLang)
+                  : tr('请在系统设置中允许摄像头权限', 'Please allow Camera in system settings', this.appLang));
+              });
+            })
+        }
+        .width('100%')
       }
       .width('100%')
       .padding(Spacing.LG)

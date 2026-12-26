@@ -144,6 +144,7 @@ struct DecoderSession {
     std::mutex mu;
     std::condition_variable cvIn;
     std::condition_variable cvOut;
+    std::condition_variable cvSpace;
     std::deque<InputSlot> freeInputs;
     std::deque<SvboxAvFrameDesc> readyOutputs;
     bool errorSeen = false;
@@ -173,6 +174,7 @@ struct DecoderSession {
         }
         cvIn.notify_all();
         cvOut.notify_all();
+        cvSpace.notify_all();
         if (codec) {
             OH_VideoDecoder_Stop(codec);
             OH_VideoDecoder_Destroy(codec);
@@ -257,10 +259,18 @@ struct DecoderSession {
         }
 
         {
-            std::lock_guard<std::mutex> lk(s->mu);
+            std::unique_lock<std::mutex> lk(s->mu);
+            if (s->readyOutputs.size() >= SVBOX_AVCODEC_RING_SLOTS - 1u && !s->closed) {
+                s->cvSpace.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+                    return s->readyOutputs.size() < SVBOX_AVCODEC_RING_SLOTS - 1u || s->closed;
+                });
+            }
             if (s->closed) {
                 OH_VideoDecoder_FreeOutputBuffer(codec, index);
                 return;
+            }
+            while (s->readyOutputs.size() >= SVBOX_AVCODEC_RING_SLOTS - 1u) {
+                s->readyOutputs.pop_front();
             }
             const uint32_t w = s->picW;
             const uint32_t h = s->picH;
@@ -534,6 +544,9 @@ void AvcodecBridge::HandleClient(int clientFd) {
             outFrames.push_back(sess.readyOutputs.front());
             sess.readyOutputs.pop_front();
         }
+        if (!outFrames.empty()) {
+            sess.cvSpace.notify_all();
+        }
         resp.magic = SVBOX_AVCODEC_MAGIC;
         resp.status = sess.errorSeen ? -5 : 0;
         resp.frame_count = static_cast<uint32_t>(outFrames.size());
@@ -754,6 +767,7 @@ void AvcodecBridge::HandleClient(int clientFd) {
                     sess.eosSeen = false;
                     sess.errorSeen = false;
                 }
+                sess.cvSpace.notify_all();
                 if (err == AV_ERR_OK) {
                     err = OH_VideoDecoder_Start(sess.codec);
                 }

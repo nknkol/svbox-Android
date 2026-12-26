@@ -11,6 +11,7 @@ add_library(ohos_bridge STATIC
     src/input_bridge.cpp
     src/audio_bridge.cpp
     src/avcodec_bridge.cpp
+    src/camera_bridge.cpp
     src/usb_bridge.cpp
     src/surface_bridge.cpp
     src/gpu_bridge.cpp

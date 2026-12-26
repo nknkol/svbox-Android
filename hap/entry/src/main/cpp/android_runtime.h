@@ -245,6 +245,7 @@ private:
     std::thread artdThread_;
     std::thread swcodecThread_;
     std::thread hwcodecThread_;
+    std::thread cameraSvcThread_;
     std::thread lmkdThread_;
     std::thread logdwThread_;
     std::thread dnsThread_;
