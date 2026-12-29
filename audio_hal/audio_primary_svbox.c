@@ -70,7 +70,7 @@
 #define MAP_PRIV_ANON_   0x22
 #define CLOCK_MONOTONIC_ 1
 
-#define EST_PLAY_LATENCY_MS 22u
+#define EST_PLAY_LATENCY_MS 36u
 
 #if defined(__aarch64__)
 static inline long sys6(long nr, long a0, long a1, long a2, long a3, long a4, long a5) {
@@ -348,7 +348,7 @@ static int connect_audio_sock(uint32_t magic, uint32_t sample_rate, uint32_t cha
     long fd = sys6(NR_socket, AF_UNIX_, SOCK_STREAM_ | SOCK_CLOEXEC_, 0, 0, 0, 0);
     if (fd < 0) return -1;
 
-    int32_t sockbuf = 16384;
+    int32_t sockbuf = 32768;
     sys6(NR_setsockopt, fd, SOL_SOCKET_, SO_SNDBUF_, (long)&sockbuf, (long)sizeof(sockbuf), 0);
     sys6(NR_setsockopt, fd, SOL_SOCKET_, SO_RCVBUF_, (long)&sockbuf, (long)sizeof(sockbuf), 0);
 
@@ -380,9 +380,11 @@ static uint32_t out_get_sample_rate(const struct sv_stream_out *s) { return s->s
 static int out_set_sample_rate(struct sv_stream_out *s, uint32_t r) { (void)s; (void)r; return -38; }
 static size_t out_get_buffer_size(const struct sv_stream_out *s) {
     uint32_t ch = out_channel_count(s->channel_mask);
-    /* ~10ms low-latency buffer, 16-frame aligned (480 frames @ 48kHz, 448 @ 44.1kHz) */
-    size_t frames = ((s->sample_rate / 100u) + 15u) & ~15u;
-    if (frames < 256u) frames = 256u;
+    /* ~20ms balanced low-latency buffer (960 frames @ 48kHz, 50 Hz wakeups):
+     * halves AudioFlinger/game mixer CPU overhead vs 10ms while keeping latency low
+     * via tight host ring watermarks. */
+    size_t frames = ((s->sample_rate / 50u) + 15u) & ~15u;
+    if (frames < 512u) frames = 512u;
     return frames * ch * 2u;
 }
 static uint32_t out_get_channels(const struct sv_stream_out *s) { return s->channel_mask; }
@@ -493,11 +495,11 @@ static long out_write(struct sv_stream_out *s, const void *buffer, size_t bytes)
     /* Tight real-time pacing so AudioFlinger never bursts multi-chunk lag into host ring */
     int64_t dur_ns = ((int64_t)frames * 1000000000LL) / (int64_t)rate;
     int64_t now = now_ns();
-    if (s->next_write_ns == 0 || now - s->next_write_ns > 30000000LL) {
+    if (s->next_write_ns == 0 || now - s->next_write_ns > 50000000LL) {
         s->next_write_ns = now + dur_ns;
     } else {
         int64_t rem = s->next_write_ns - now;
-        if (rem > 0 && rem < 40000000LL) {
+        if (rem > 0 && rem < 60000000LL) {
             sleep_ns(rem);
             now = now_ns();
         }

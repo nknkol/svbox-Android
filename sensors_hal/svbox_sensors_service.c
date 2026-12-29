@@ -20,13 +20,57 @@ extern int pthread_create(unsigned long* thread, const void* attr,
 
 /* Linux AArch64 syscall numbers */
 #define SYS_close         57
+#define SYS_read          63
 #define SYS_write         64
 #define SYS_futex         98
 #define SYS_nanosleep    101
 #define SYS_clock_gettime 113
+#define SYS_socket       198
+#define SYS_connect      203
+#define SYS_sendto       206
+#define SYS_shutdown     210
 #define SYS_munmap       215
 #define SYS_mmap         222
 #define SYS_exit_group    94
+
+#define SHUT_RDWR          2
+
+#define AF_UNIX            1
+#define SOCK_STREAM        1
+#define SOCK_CLOEXEC  0x80000
+#define MSG_DONTWAIT     0x40
+#define MSG_NOSIGNAL   0x4000
+
+#define SVBOX_SENS_MAGIC       0x53454E53u
+#define SVBOX_SENS_CMD_ACTIVATE 1u
+#define SVBOX_SENS_CMD_BATCH    2u
+#define SVBOX_SENS_KIND_SAMPLE  1u
+#define SVBOX_SENS_KIND_STATUS  2u
+#define SVBOX_SENS_SOCK_PATH   "/ipc/sensors.sock"
+
+struct SvboxSensorCmd {
+    uint32_t magic;
+    uint16_t cmd;
+    uint16_t reserved;
+    int32_t  handle;
+    int32_t  enabled;
+    int64_t  period_ns;
+};
+
+struct SvboxSensorSample {
+    uint32_t magic;
+    uint16_t kind;
+    uint16_t accuracy;
+    int32_t  handle;
+    int32_t  flags;
+    int64_t  timestamp_ns;
+    float    v[4];
+};
+
+struct SockAddrUn {
+    uint16_t sun_family;
+    char     sun_path[108];
+};
 
 #define CLOCK_BOOTTIME     7
 #define PROT_READ          1
@@ -230,7 +274,72 @@ struct SensorRuntimeState {
     int64_t last_emit_ns;
 };
 
+struct LiveSensorData {
+    volatile uint32_t seq; /* seqlock: odd while updating, even when stable */
+    int32_t has_hw;
+    uint8_t accuracy;
+    float v[4];
+    float last_emitted_scalar;
+    int32_t emitted_once;
+};
+
 static struct SensorRuntimeState g_state[NUM_SENSORS];
+static struct LiveSensorData g_live[NUM_SENSORS];
+static volatile int32_t g_host_fd = -1;
+static volatile int g_host_send_lock = 0;
+static volatile uint32_t g_host_avail_mask = 0;
+
+static void host_send_cmd(uint16_t cmd_type, int32_t handle, int32_t enabled, int64_t period_ns) {
+    int32_t fd = __atomic_load_n(&g_host_fd, __ATOMIC_ACQUIRE);
+    if (fd < 0) return;
+
+    struct SvboxSensorCmd cmd;
+    cmd.magic = SVBOX_SENS_MAGIC;
+    cmd.cmd = cmd_type;
+    cmd.reserved = 0;
+    cmd.handle = handle;
+    cmd.enabled = enabled;
+    cmd.period_ns = period_ns;
+
+    while (__sync_lock_test_and_set(&g_host_send_lock, 1))
+        __asm__ volatile("yield" ::: "memory");
+    fd = __atomic_load_n(&g_host_fd, __ATOMIC_ACQUIRE);
+    if (fd >= 0) {
+        const uint8_t* p = (const uint8_t*)&cmd;
+        size_t total = sizeof(cmd);
+        long n = sys6(SYS_sendto, fd, (long)p, (long)total,
+                      MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
+        if (n > 0 && (size_t)n < total) {
+            size_t sent = (size_t)n;
+            for (int retry = 0; retry < 8 && sent < total; retry++) {
+                sleep_ms(1);
+                long m = sys6(SYS_sendto, fd, (long)(p + sent), (long)(total - sent),
+                              MSG_NOSIGNAL | MSG_DONTWAIT, 0, 0);
+                if (m > 0) {
+                    sent += (size_t)m;
+                } else if (m != -11 /* EAGAIN */ && m != -4 /* EINTR */) {
+                    break;
+                }
+            }
+            if (sent < total) {
+                (void)sys6(SYS_shutdown, fd, SHUT_RDWR, 0, 0, 0, 0);
+            }
+        }
+    }
+    __sync_lock_release(&g_host_send_lock);
+}
+
+static int host_read_full(int fd, void* buf, size_t len) {
+    uint8_t* p = (uint8_t*)buf;
+    size_t got = 0;
+    while (got < len) {
+        long n = sys6(SYS_read, fd, (long)(p + got), (long)(len - got), 0, 0, 0);
+        if (n == -4 /* EINTR */) continue;
+        if (n <= 0) return 0;
+        got += (size_t)n;
+    }
+    return 1;
+}
 
 /* ---- FMQ Event Ring Buffer State ---- */
 
@@ -457,6 +566,23 @@ static void emit_sensor_sample(int idx, int64_t ts_ns) {
     uint8_t ev[128];
     mem_zero(ev, sizeof(ev));
 
+    /* Snapshot live host hardware sample (lock-free seqlock) if available. */
+    int32_t has_hw = 0;
+    uint8_t acc = 3;
+    float hv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int retry = 0; retry < 8; retry++) {
+        uint32_t s1 = __atomic_load_n(&g_live[idx].seq, __ATOMIC_ACQUIRE);
+        if (s1 & 1u) continue;
+        has_hw = g_live[idx].has_hw;
+        acc = g_live[idx].accuracy;
+        hv[0] = g_live[idx].v[0];
+        hv[1] = g_live[idx].v[1];
+        hv[2] = g_live[idx].v[2];
+        hv[3] = g_live[idx].v[3];
+        uint32_t s2 = __atomic_load_n(&g_live[idx].seq, __ATOMIC_ACQUIRE);
+        if (s1 == s2) break;
+    }
+
     /* AIDL V2 Event layout (verified against android.hardware.sensors-V2-ndk.so):
      *   0: int64_t timestamp
      *   8: int32_t sensorHandle
@@ -469,24 +595,38 @@ static void emit_sensor_sample(int idx, int64_t ts_ns) {
     ev[16] = s->payload_tag;
 
     if (s->payload_tag == PAYLOAD_VEC3) {
-        float x = s->v[0], y = s->v[1], z = s->v[2];
-        if (s->type == 1 /* ACCEL */) {
-            x += micro_noise(0.002f);
-            y += micro_noise(0.002f);
-            z += micro_noise(0.002f);
-        } else if (s->type == 4 /* GYRO */) {
-            x += micro_noise(0.0005f);
-            y += micro_noise(0.0005f);
-            z += micro_noise(0.0005f);
+        float x, y, z;
+        if (has_hw) {
+            x = hv[0];
+            y = hv[1];
+            z = hv[2];
+        } else {
+            x = s->v[0];
+            y = s->v[1];
+            z = s->v[2];
+            if (s->type == 1 /* ACCEL */) {
+                x += micro_noise(0.002f);
+                y += micro_noise(0.002f);
+                z += micro_noise(0.002f);
+            } else if (s->type == 4 /* GYRO */) {
+                x += micro_noise(0.0005f);
+                y += micro_noise(0.0005f);
+                z += micro_noise(0.0005f);
+            }
         }
         mem_copy(ev + 24, &x, 4);
         mem_copy(ev + 28, &y, 4);
         mem_copy(ev + 32, &z, 4);
-        ev[36] = 3; /* SENSOR_STATUS_ACCURACY_HIGH */
+        ev[36] = has_hw ? acc : 3;
     } else if (s->payload_tag == PAYLOAD_VEC4) {
-        mem_copy(ev + 24, &s->v[0], 16);
+        if (has_hw) {
+            mem_copy(ev + 24, hv, 16);
+        } else {
+            mem_copy(ev + 24, &s->v[0], 16);
+        }
     } else if (s->payload_tag == PAYLOAD_SCALAR) {
-        mem_copy(ev + 24, &s->v[0], 4);
+        float val = has_hw ? hv[0] : s->v[0];
+        mem_copy(ev + 24, &val, 4);
     }
     fmq_push_event(ev, sizeof(ev));
 }
@@ -509,20 +649,22 @@ static void* poll_thread(void* arg) {
     (void)arg;
     for (;;) {
         int any_active = 0;
+        int fast_active = 0;
         int64_t now = boottime_ns();
         for (int i = 0; i < NUM_SENSORS; i++) {
             if (!__atomic_load_n(&g_state[i].active, __ATOMIC_ACQUIRE)) continue;
             if (kSensors[i].flags & 2 /* ON_CHANGE */) continue;
             any_active = 1;
             int64_t period = __atomic_load_n(&g_state[i].period_ns, __ATOMIC_RELAXED);
-            if (period < 20000000LL) period = 20000000LL;       /* cap at 50 Hz */
+            if (period < 10000000LL) period = 10000000LL;       /* cap at 100 Hz */
             if (period > 1000000000LL) period = 1000000000LL;   /* floor at 1 Hz */
+            if (period < 20000000LL) fast_active = 1;
             if (now - g_state[i].last_emit_ns >= period) {
                 g_state[i].last_emit_ns = now;
                 emit_sensor_sample(i, now);
             }
         }
-        sleep_ms(any_active ? 20 : 100);
+        sleep_ms(fast_active ? 10 : (any_active ? 20 : 100));
     }
     return NULL;
 }
@@ -532,6 +674,89 @@ static int find_sensor_by_handle(int32_t handle) {
         if (kSensors[i].handle == handle) return i;
     }
     return -1;
+}
+
+static void* host_bridge_thread(void* arg) {
+    (void)arg;
+    for (;;) {
+        long fd = sys6(SYS_socket, AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, 0, 0, 0);
+        if (fd < 0) {
+            sleep_ms(1000);
+            continue;
+        }
+        struct SockAddrUn addr;
+        mem_zero(&addr, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        size_t plen = cstrlen(SVBOX_SENS_SOCK_PATH);
+        mem_copy(addr.sun_path, SVBOX_SENS_SOCK_PATH, plen);
+
+        long rc = sys6(SYS_connect, fd, (long)&addr, (long)(2 + plen + 1), 0, 0, 0);
+        if (rc < 0) {
+            sys6(SYS_close, fd, 0, 0, 0, 0, 0);
+            sleep_ms(500);
+            continue;
+        }
+
+        __atomic_store_n(&g_host_fd, (int32_t)fd, __ATOMIC_RELEASE);
+        log_str("[svbox-sensors] connected to host /ipc/sensors.sock\n");
+
+        /* Replay any sensors already activated by Android before bridge connected. */
+        for (int i = 0; i < NUM_SENSORS; i++) {
+            if (__atomic_load_n(&g_state[i].active, __ATOMIC_ACQUIRE)) {
+                int64_t p = __atomic_load_n(&g_state[i].period_ns, __ATOMIC_RELAXED);
+                host_send_cmd(SVBOX_SENS_CMD_ACTIVATE, kSensors[i].handle, 1, p);
+            }
+        }
+
+        struct SvboxSensorSample sample;
+        while (host_read_full((int)fd, &sample, sizeof(sample))) {
+            if (sample.magic != SVBOX_SENS_MAGIC) break;
+            if (sample.kind == SVBOX_SENS_KIND_STATUS) {
+                uint32_t mask = (uint32_t)sample.handle;
+                __atomic_store_n(&g_host_avail_mask, mask, __ATOMIC_RELEASE);
+                int cnt = 0;
+                for (int b = 0; b < NUM_SENSORS; b++) {
+                    if (mask & (1u << b)) cnt++;
+                }
+                log_str("[svbox-sensors] host hardware sensors available=");
+                log_i64(cnt);
+                log_str("\n");
+            } else if (sample.kind == SVBOX_SENS_KIND_SAMPLE) {
+                int idx = find_sensor_by_handle(sample.handle);
+                if (idx >= 0) {
+                    uint32_t seq = g_live[idx].seq;
+                    __atomic_store_n(&g_live[idx].seq, seq + 1u, __ATOMIC_RELEASE);
+                    g_live[idx].has_hw = 1;
+                    g_live[idx].accuracy = (uint8_t)(sample.accuracy & 3u);
+                    g_live[idx].v[0] = sample.v[0];
+                    g_live[idx].v[1] = sample.v[1];
+                    g_live[idx].v[2] = sample.v[2];
+                    g_live[idx].v[3] = sample.v[3];
+                    __atomic_store_n(&g_live[idx].seq, seq + 2u, __ATOMIC_RELEASE);
+
+                    /* Push ON_CHANGE sensors (Light / Proximity) immediately when value changes. */
+                    if ((kSensors[idx].flags & 2) &&
+                        __atomic_load_n(&g_state[idx].active, __ATOMIC_ACQUIRE)) {
+                        float diff = sample.v[0] - g_live[idx].last_emitted_scalar;
+                        if (diff < 0.0f) diff = -diff;
+                        if (!g_live[idx].emitted_once || diff >= 0.25f) {
+                            g_live[idx].emitted_once = 1;
+                            g_live[idx].last_emitted_scalar = sample.v[0];
+                            emit_sensor_sample(idx, boottime_ns());
+                        }
+                    }
+                }
+            }
+        }
+
+        while (__sync_lock_test_and_set(&g_host_send_lock, 1))
+            __asm__ volatile("yield" ::: "memory");
+        __atomic_store_n(&g_host_fd, -1, __ATOMIC_RELEASE);
+        sys6(SYS_close, fd, 0, 0, 0, 0, 0);
+        __sync_lock_release(&g_host_send_lock);
+        sleep_ms(1000);
+    }
+    return NULL;
 }
 
 /* ---- AIDL V2 Parcel Writers ---- */
@@ -593,10 +818,14 @@ static binder_status_t on_transact(AIBinder* binder, transaction_code_t code,
             return 0;
         }
         __atomic_store_n(&g_state[idx].active, enabled ? 1 : 0, __ATOMIC_RELEASE);
+        int64_t cur_period = __atomic_load_n(&g_state[idx].period_ns, __ATOMIC_RELAXED);
+        host_send_cmd(SVBOX_SENS_CMD_ACTIVATE, handle, enabled ? 1 : 0, cur_period);
         if (enabled) {
             int64_t now = boottime_ns();
             g_state[idx].last_emit_ns = now;
             emit_sensor_sample(idx, now);
+        } else {
+            g_live[idx].emitted_once = 0;
         }
         g_writeInt32(out, 0 /* EX_NONE */);
         return 0;
@@ -616,6 +845,7 @@ static binder_status_t on_transact(AIBinder* binder, transaction_code_t code,
         }
         if (period_ns > 0) {
             __atomic_store_n(&g_state[idx].period_ns, period_ns, __ATOMIC_RELAXED);
+            host_send_cmd(SVBOX_SENS_CMD_BATCH, handle, 0, period_ns);
         }
         g_writeInt32(out, 0 /* EX_NONE */);
         return 0;
@@ -647,7 +877,9 @@ static binder_status_t on_transact(AIBinder* binder, transaction_code_t code,
     case 6: { /* initialize(eventQueueDescriptor, wakeLockDescriptor, callback) */
         for (int i = 0; i < NUM_SENSORS; i++) {
             __atomic_store_n(&g_state[i].active, 0, __ATOMIC_RELEASE);
+            g_live[i].emitted_once = 0;
         }
+        host_send_cmd(SVBOX_SENS_CMD_ACTIVATE, 0, 0, 0);
         int rc = parse_mq_descriptor(in, 1);
         /* Drain wakeLockDescriptor so its transferred FD is closed cleanly. */
         (void)parse_mq_descriptor(in, 0);
@@ -726,6 +958,8 @@ void _start(void) {
 
     unsigned long tid = 0;
     (void)pthread_create(&tid, NULL, poll_thread, NULL);
+    unsigned long htid = 0;
+    (void)pthread_create(&htid, NULL, host_bridge_thread, NULL);
 
     AIBinder_Class* clazz = classDefine("android.hardware.sensors.ISensors",
                                         on_create, on_destroy, on_transact);

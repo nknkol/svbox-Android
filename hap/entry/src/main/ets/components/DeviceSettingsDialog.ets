@@ -37,10 +37,13 @@ import { imageManager } from '../common/ImageManager';
 import {
   ensurePhoneShareDirAuthorized,
   getAppBundleName,
+  isLocationPermissionGranted,
   isPermissionGranted,
   isSandboxShareDir,
   PhoneShareAuthResult,
   requestCameraPermission,
+  requestClipboardPermission,
+  requestLocationPermission,
   requestMicrophonePermission,
   resolveBestBackupDir,
   resolveBestShareDir,
@@ -246,6 +249,8 @@ export struct DeviceSettingsSheet {
   @State private aspectLandscape: boolean = false;
   @State private micPermGranted: boolean = false;
   @State private camPermGranted: boolean = false;
+  @State private locPermGranted: boolean = false;
+  @State private clipPermGranted: boolean = false;
 
   // 32-bit Translator Management State
   @State private translatorInfo: Arm32TranslatorInfo | undefined = undefined;
@@ -747,6 +752,8 @@ export struct DeviceSettingsSheet {
   private refreshLightState(): void {
     this.micPermGranted = isPermissionGranted('ohos.permission.MICROPHONE');
     this.camPermGranted = isPermissionGranted('ohos.permission.CAMERA');
+    this.locPermGranted = isLocationPermissionGranted();
+    this.clipPermGranted = isPermissionGranted('ohos.permission.READ_PASTEBOARD');
     this.refreshGmsInstallStates();
     try {
       const st: RuntimeStatus = this.queryLiveStatus(false);
@@ -2151,12 +2158,12 @@ export struct DeviceSettingsSheet {
 
       Column({ space: Spacing.MD }) {
         Column({ space: 2 }) {
-          Text(tr('麦克风与摄像头直通', 'Microphone & Camera Pass-Through', this.appLang))
+          Text(tr('外设与传感器直通', 'Peripherals & Sensors Pass-Through', this.appLang))
             .fontSize(FontSize.BODY_MD)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('sys.color.font_secondary'))
-          Text(tr('授权后，Android 应用可直接使用本机麦克风（录音/语音通话）与摄像头（拍照/扫码/视频通话）',
-            'Grant host permissions so Android apps can use your live microphone and camera directly', this.appLang))
+          Text(tr('授权后，Android 应用可直接使用本机麦克风、摄像头与 GPS 定位；加速度/陀螺仪/指南针/光线/距离传感器将按需自动直通',
+            'Grant host permissions for live mic, camera, and GPS; hardware accelerometer, gyro, compass, light, and proximity sensors bridge automatically on demand', this.appLang))
             .fontSize(FontSize.MICRO)
             .fontColor($r('sys.color.font_tertiary'))
         }
@@ -2230,6 +2237,81 @@ export struct DeviceSettingsSheet {
                 this.onToast(this.camPermGranted
                   ? tr('摄像头权限已授权', 'Camera permission granted', this.appLang)
                   : tr('请在系统设置中允许摄像头权限', 'Please allow Camera in system settings', this.appLang));
+              });
+            })
+        }
+        .width('100%')
+
+        Divider().color($r('sys.color.comp_divider')).strokeWidth(0.5)
+
+        Row({ space: Spacing.SM }) {
+          Column({ space: 2 }) {
+            Text(tr('定位权限（GPS 直通）', 'Location Permission (GPS)', this.appLang))
+              .fontSize(FontSize.BODY_MD)
+              .fontColor($r('sys.color.font_primary'))
+            Text(this.locPermGranted
+              ? tr('已授权 · 前台使用时自动同步 GPS 定位', 'Granted · Live GPS synced while in foreground', this.appLang)
+              : tr('未授权 · 地图/导航类应用将无法获取本机位置', 'Not granted · Maps & location apps cannot read host GPS', this.appLang))
+              .fontSize(FontSize.MICRO)
+              .fontColor(this.locPermGranted ? $r('sys.color.confirm') : $r('sys.color.warning'))
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Button(this.locPermGranted ? tr('已授权', 'Granted', this.appLang) : tr('授予权限', 'Grant', this.appLang))
+            .height(ControlSize.BTN_SM)
+            .fontSize(FontSize.CAPTION)
+            .type(ButtonType.Capsule)
+            .backgroundColor(this.locPermGranted
+              ? $r('sys.color.comp_background_tertiary')
+              : $r('sys.color.comp_background_emphasize'))
+            .fontColor(this.locPermGranted ? $r('sys.color.font_secondary') : $r('sys.color.font_on_primary'))
+            .onClick(() => {
+              const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+              if (!ctx) return;
+              requestLocationPermission(ctx).then((ok: boolean) => {
+                this.locPermGranted = ok || isLocationPermissionGranted();
+                this.onToast(this.locPermGranted
+                  ? tr('定位权限已授权，打开设备画面时将自动直通 GPS', 'Location granted — GPS bridges while window is active', this.appLang)
+                  : tr('请在系统设置中允许位置信息权限', 'Please allow Location in system settings', this.appLang));
+              });
+            })
+        }
+        .width('100%')
+
+        Divider().color($r('sys.color.comp_divider')).strokeWidth(0.5)
+
+        Row({ space: Spacing.SM }) {
+          Column({ space: 2 }) {
+            Text(tr('剪贴板权限（自动同步）', 'Clipboard Permission (Auto-Sync)', this.appLang))
+              .fontSize(FontSize.BODY_MD)
+              .fontColor($r('sys.color.font_primary'))
+            Text(this.clipPermGranted
+              ? tr('已授权 · 切回 Android 自动同步鸿蒙剪贴板', 'Granted · Auto-syncs HarmonyOS clipboard to Android', this.appLang)
+              : tr('未授权 · 仍可通过悬浮球/顶栏粘贴按钮手动粘贴', 'Not granted · Manual paste button still works', this.appLang))
+              .fontSize(FontSize.MICRO)
+              .fontColor(this.clipPermGranted ? $r('sys.color.confirm') : $r('sys.color.font_tertiary'))
+          }
+          .layoutWeight(1)
+          .alignItems(HorizontalAlign.Start)
+
+          Button(this.clipPermGranted ? tr('已授权', 'Granted', this.appLang) : tr('授予权限', 'Grant', this.appLang))
+            .height(ControlSize.BTN_SM)
+            .fontSize(FontSize.CAPTION)
+            .type(ButtonType.Capsule)
+            .backgroundColor(this.clipPermGranted
+              ? $r('sys.color.comp_background_tertiary')
+              : $r('sys.color.comp_background_emphasize'))
+            .fontColor(this.clipPermGranted ? $r('sys.color.font_secondary') : $r('sys.color.font_on_primary'))
+            .onClick(() => {
+              const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+              if (!ctx) return;
+              requestClipboardPermission(ctx, true).then((ok: boolean) => {
+                this.clipPermGranted = ok || isPermissionGranted('ohos.permission.READ_PASTEBOARD');
+                this.onToast(this.clipPermGranted
+                  ? tr('剪贴板权限已授权，已开启自动同步', 'Clipboard granted — auto-sync enabled', this.appLang)
+                  : tr('未获得剪贴板权限（需签名包含 READ_PASTEBOARD ACL 并在设置中允许）',
+                    'Clipboard permission not granted (requires READ_PASTEBOARD ACL & approval)', this.appLang));
               });
             })
         }

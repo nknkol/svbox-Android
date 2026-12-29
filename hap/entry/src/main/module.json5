@@ -70,6 +70,28 @@
         }
       },
       {
+        "name": "ohos.permission.ACCELEROMETER"
+      },
+      {
+        "name": "ohos.permission.GYROSCOPE"
+      },
+      {
+        "name": "ohos.permission.APPROXIMATELY_LOCATION",
+        "reason": "$string:perm_approx_location",
+        "usedScene": {
+          "abilities": ["EntryAbility", "AppWindowAbility", "EmulatorWindowAbility"],
+          "when": "inuse"
+        }
+      },
+      {
+        "name": "ohos.permission.LOCATION",
+        "reason": "$string:perm_location",
+        "usedScene": {
+          "abilities": ["EntryAbility", "AppWindowAbility", "EmulatorWindowAbility"],
+          "when": "inuse"
+        }
+      },
+      {
         "name": "ohos.permission.kernel.ALLOW_WRITABLE_CODE_MEMORY"
       },
       {

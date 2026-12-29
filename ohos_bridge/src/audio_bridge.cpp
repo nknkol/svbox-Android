@@ -644,42 +644,33 @@ bool AudioBridge::EnsureRenderer(uint32_t sampleRate, uint32_t channels) {
         return true;
     };
 
-    bool requestedFast = true;
-    if (!tryCreate(kAudioLatencyFast)) {
-        requestedFast = false;
-        if (!tryCreate(kAudioLatencyNormal)) {
-            return false;
-        }
+    /* Use NORMAL latency mode for playback rather than FAST (5ms/200Hz RT callbacks)
+     * so HarmonyOS audio RT threads do not preempt 60 FPS game rendering on phone SoCs;
+     * low end-to-end latency (~45ms) is achieved via tight ring watermarks below. */
+    if (!tryCreate(kAudioLatencyNormal)) {
+        return false;
     }
 
-    int32_t fastSt = requestedFast ? kAudioFastStatusFast : 0;
-    if (g_ohAudio.rendererGetFastStatus) {
-        int32_t queried = 0;
-        if (g_ohAudio.rendererGetFastStatus(renderer_, &queried) == kAudioStreamSuccess) {
-            fastSt = queried;
-        }
-    }
     int32_t cbFrames = 0;
     if (g_ohAudio.rendererGetFrameSize) {
         g_ohAudio.rendererGetFrameSize(renderer_, &cbFrames);
     }
-    bool isFast = (fastSt == kAudioFastStatusFast);
-    fastMode_.store(isFast);
+    fastMode_.store(false);
 
-    /* Configure tight latency watermarks based on actual FAST vs NORMAL path */
+    /* Configure tight latency watermarks for NORMAL path (~24ms target, ~52ms ceiling) */
     {
         std::lock_guard<std::mutex> rlk(ringMu_);
         size_t fb = std::max<size_t>(2u, static_cast<size_t>(channels) * 2u);
         size_t bytesPerMs = (static_cast<size_t>(sampleRate) * fb) / 1000u;
         if (bytesPerMs < fb) bytesPerMs = fb;
-        size_t cbBytes = (cbFrames > 0) ? (static_cast<size_t>(cbFrames) * fb) : (bytesPerMs * 10u);
-        size_t targetMs = isFast ? 18u : 28u;
-        size_t highMs = isFast ? 42u : 60u;
+        size_t cbBytes = (cbFrames > 0) ? (static_cast<size_t>(cbFrames) * fb) : (bytesPerMs * 20u);
+        size_t targetMs = 24u;
+        size_t highMs = 52u;
         size_t target = ((bytesPerMs * targetMs) / fb) * fb;
         size_t high = ((bytesPerMs * highMs) / fb) * fb;
-        /* Keep at least 2.5 callback periods in target & 4 periods in high water to prevent underruns */
-        if (target < cbBytes * 2u) target = cbBytes * 2u;
-        if (high < cbBytes * 4u) high = cbBytes * 4u;
+        /* Keep at least 1.5 callback periods in target & 3 periods in high water to prevent underruns */
+        if (target < cbBytes) target = cbBytes;
+        if (high < cbBytes * 3u) high = cbBytes * 3u;
         if (high > kRingCapacity - fb) high = ((kRingCapacity - fb) / fb) * fb;
         if (target > high) target = high;
         ringFrameBytes_ = fb;
@@ -692,28 +683,12 @@ bool AudioBridge::EnsureRenderer(uint32_t sampleRate, uint32_t channels) {
     curRate_ = sampleRate;
     curChannels_ = channels;
     int32_t startRc = g_ohAudio.rendererStart(renderer_);
-    if (startRc != kAudioStreamSuccess && requestedFast) {
-        OB_LOG_WARN("SvboxAudio", "OHAudio FAST rendererStart failed (%d), falling back to NORMAL", startRc);
-        g_ohAudio.rendererStop(renderer_);
-        g_ohAudio.rendererRelease(renderer_);
-        renderer_ = nullptr;
-        if (builder_) {
-            g_ohAudio.builderDestroy(builder_);
-            builder_ = nullptr;
-        }
-        requestedFast = false;
-        if (!tryCreate(kAudioLatencyNormal)) {
-            return false;
-        }
-        fastMode_.store(false);
-        startRc = g_ohAudio.rendererStart(renderer_);
-    }
     if (startRc == kAudioStreamSuccess) {
         rendererStarted_ = true;
         active_.store(true);
         OB_LOG_WARN("SvboxAudio",
-                    "OHAudio renderer started: %{public}u Hz %{public}u ch fast=%{public}d cbFrames=%{public}d ringCap=%{public}zuB target=%{public}zuB",
-                    sampleRate, channels, fastMode_.load() ? 1 : 0, cbFrames, ringHighWater_, ringTargetLevel_);
+                    "OHAudio renderer started: %{public}u Hz %{public}u ch fast=0 cbFrames=%{public}d ringCap=%{public}zuB target=%{public}zuB",
+                    sampleRate, channels, cbFrames, ringHighWater_, ringTargetLevel_);
         return true;
     }
     OB_LOG_WARN("SvboxAudio", "OHAudio rendererStart failed: %d", startRc);
@@ -739,7 +714,7 @@ void AudioBridge::ReleaseRenderer() {
 }
 
 void AudioBridge::ServerLoop() {
-    SchedQos::SetCurrentThreadQoS(SchedQos::Level::UserInitiated, "audio-bridge");
+    SchedQos::SetCurrentThreadQoS(SchedQos::Level::Default, "audio-bridge");
     unlink(sockPath_.c_str());
     int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sfd < 0) return;
@@ -794,11 +769,11 @@ void AudioBridge::HandleClient(int fd) {
 }
 
 void AudioBridge::HandlePlaybackClient(int fd, uint32_t rate, uint32_t ch) {
-    SchedQos::SetCurrentThreadQoS(SchedQos::Level::UserInitiated, "audio-play");
+    SchedQos::SetCurrentThreadQoS(SchedQos::Level::Default, "audio-play");
     const uint64_t myGen = playbackGen_.fetch_add(1) + 1;
 
-    /* Clamp kernel Unix socket receive buffer so kernel never queues >~40ms of stale PCM */
-    int rcvBuf = 16384;
+    /* Clamp kernel Unix socket receive buffer so kernel never queues excessive stale PCM */
+    int rcvBuf = 32768;
     setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcvBuf, sizeof(rcvBuf));
 
     OB_LOG_WARN("SvboxAudio", "Playback stream connected: %{public}u Hz %{public}u ch (gen=%{public}llu)",

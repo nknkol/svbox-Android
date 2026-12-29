@@ -98,7 +98,7 @@ public:
     void MaybeReassertForegroundAffinityAsync();
     std::string SetPaused(bool paused);
     void SetVisible(bool visible);
-    std::string TrimMemory();
+    std::string TrimMemory(bool gentle = false);
     bool RunGuestCmd(const std::string& shCmd, const std::string& outPath);
     std::string InstallApkSync(const std::string& guestApkPath);
     std::string InstallSharedPkgSync(const std::string& hostPkgDir);

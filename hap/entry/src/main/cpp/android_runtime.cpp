@@ -10,6 +10,7 @@
 #include "ohos_bridge/audio_bridge.h"
 #include "ohos_bridge/avcodec_bridge.h"
 #include "ohos_bridge/camera_bridge.h"
+#include "ohos_bridge/sensor_bridge.h"
 #include "ohos_bridge/gpu_bridge.h"
 #include "ohos_bridge/input_bridge.h"
 #include "ohos_bridge/sched_qos.h"
@@ -1916,13 +1917,15 @@ void AndroidRuntime::SetDisplayVisible(int32_t displaySlot, bool visible, bool f
 
     if (scheduleTrim) {
         std::thread([this, trimSeq]() {
-            for (int i = 0; i < 40 && running_.load(); ++i) {
+            // Grace period: keep Android apps (e.g. players, file managers, media) intact
+            // for 120s when returning to the Devices screen; only do a gentle trim afterwards.
+            for (int i = 0; i < 240 && running_.load(); ++i) {
                 if (hideSeq_.load() != trimSeq || visibleDisplayMask_.load() != 0 || paused_.load()) return;
                 if (!SleepCancelableMs(500)) return;
             }
             if (running_.load() && !paused_.load() &&
                 hideSeq_.load() == trimSeq && visibleDisplayMask_.load() == 0) {
-                TrimMemory();
+                TrimMemory(/*gentle=*/true);
             }
         }).detach();
     }
@@ -2112,7 +2115,7 @@ void AndroidRuntime::ReapBootAnimation() {
     }
 }
 
-std::string AndroidRuntime::TrimMemory() {
+std::string AndroidRuntime::TrimMemory(bool gentle) {
     if (!running_.load()) return "Not running";
     if (paused_.load()) return "Paused";
     if (!wmAgentReady_.load()) return "Booting";
@@ -2120,13 +2123,16 @@ std::string AndroidRuntime::TrimMemory() {
     if (!trimBusy_.compare_exchange_strong(expected, true)) {
         return "Trimming";
     }
-    std::thread([this]() {
+    std::thread([this, gentle]() {
         struct Guard {
             std::atomic<bool>& flag;
             ~Guard() { flag.store(false); }
         } guard{ trimBusy_ };
         auto before = SchedQos::SampleTelemetry({}, true);
-        if (running_.load() && !paused_.load()) {
+        const uint32_t memLim = memLimitMb_.load();
+        const uint32_t pressureMb = std::max<uint32_t>(1536u, std::min<uint32_t>(2800u, (memLim * 3u) / 4u));
+        const bool runKillAll = !gentle || (before.containerRssMb >= pressureMb);
+        if (runKillAll && running_.load() && !paused_.load()) {
             std::vector<std::string> argv = BaseSvboxArgs();
             argv.push_back("--");
             argv.push_back("system/bin/sh");
@@ -2145,7 +2151,8 @@ std::string AndroidRuntime::TrimMemory() {
             (void)WmRpc("TRIM_MEMORY", 2000);
         }
         auto after = SchedQos::SampleTelemetry({}, true);
-        OH_LOG_INFO(LOG_APP, "TrimMemory: guestPSS %u->%u MB hostPSS %u->%u MB gfx %u->%u MB",
+        OH_LOG_INFO(LOG_APP, "TrimMemory(gentle=%d,killAll=%d,thr=%u): guestPSS %u->%u MB hostPSS %u->%u MB gfx %u->%u MB",
+                    gentle ? 1 : 0, runKillAll ? 1 : 0, pressureMb,
                     before.containerRssMb, after.containerRssMb,
                     before.hostNativeRssMb, after.hostNativeRssMb,
                     before.graphicsMemMb, after.graphicsMemMb);
@@ -5357,6 +5364,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     unlink((ipcDir + "/wm_agent.sock").c_str());
     unlink((ipcDir + "/audio.sock").c_str());
     unlink((ipcDir + "/camera.sock").c_str());
+    unlink((ipcDir + "/sensors.sock").c_str());
     unlink((sockDir + "/binder.sock").c_str());
     unlink((sockDir + "/hwbinder.sock").c_str());
     unlink((sockDir + "/vndbinder.sock").c_str());
@@ -6201,6 +6209,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     }
     ohos_bridge::AvcodecBridge::Instance().Start(ipcDir + "/avcodec.sock", ipcDir + "/avcodec_status.json");
     CameraBridge::Instance().Start(ipcDir + "/camera.sock");
+    SensorBridge::Instance().Start(ipcDir + "/sensors.sock");
     UsbBridge::Instance().Start(sockDir + "/usb_001_002.sock", sockDir + "/ttyusb0.sock");
     if (useGfx) {
         HwcRenderer::Instance().ClearWindow();
@@ -7105,7 +7114,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 if (!SleepCancelableMs(500)) return;
             }
             if (running_.load() && !paused_.load()) {
-                TrimMemory();
+                TrimMemory(/*gentle=*/true);
                 std::string settleSet;
                 {
                     std::lock_guard<std::mutex> lk(mu_);
@@ -7311,6 +7320,7 @@ std::string AndroidRuntime::Stop() {
     AudioBridge::Instance().Stop();
     ohos_bridge::AvcodecBridge::Instance().Stop();
     CameraBridge::Instance().Stop();
+    SensorBridge::Instance().Stop();
     UsbBridge::Instance().Stop();
     if (dnsListenFd_ >= 0) {
         shutdown(dnsListenFd_, SHUT_RDWR);

@@ -174,7 +174,11 @@ export function isPermissionGranted(perm: Permissions): boolean {
   }
 }
 
-export async function requestSinglePermission(ctx: common.UIAbilityContext, perm: Permissions): Promise<boolean> {
+export async function requestSinglePermission(
+  ctx: common.UIAbilityContext,
+  perm: Permissions,
+  openSettingIfDenied: boolean = true
+): Promise<boolean> {
   try {
     const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
     const res = await atManager.requestPermissionsFromUser(ctx, [perm]);
@@ -182,7 +186,7 @@ export async function requestSinglePermission(ctx: common.UIAbilityContext, perm
       return true;
     }
     // If previously denied (dialogShownResults[0] === false), open system settings sheet so user can re-enable
-    if (res && res.dialogShownResults && res.dialogShownResults.length > 0 && !res.dialogShownResults[0]) {
+    if (openSettingIfDenied && res && res.dialogShownResults && res.dialogShownResults.length > 0 && !res.dialogShownResults[0]) {
       try {
         const settingRes = await atManager.requestPermissionOnSetting(ctx, [perm]);
         return !!(settingRes && settingRes.length > 0 &&
@@ -203,6 +207,46 @@ export async function requestMicrophonePermission(ctx: common.UIAbilityContext):
 
 export async function requestCameraPermission(ctx: common.UIAbilityContext): Promise<boolean> {
   return requestSinglePermission(ctx, 'ohos.permission.CAMERA');
+}
+
+export function isLocationPermissionGranted(): boolean {
+  return isPermissionGranted('ohos.permission.LOCATION') ||
+    isPermissionGranted('ohos.permission.APPROXIMATELY_LOCATION');
+}
+
+export async function requestLocationPermission(ctx: common.UIAbilityContext): Promise<boolean> {
+  const perms: Array<Permissions> = [
+    'ohos.permission.APPROXIMATELY_LOCATION',
+    'ohos.permission.LOCATION',
+  ];
+  try {
+    const atManager: abilityAccessCtrl.AtManager = abilityAccessCtrl.createAtManager();
+    const res = await atManager.requestPermissionsFromUser(ctx, perms);
+    if (res && res.authResults && res.authResults.length > 0) {
+      for (let i: number = 0; i < res.authResults.length; i++) {
+        if (res.authResults[i] === 0) {
+          return true;
+        }
+      }
+    }
+    if (res && res.dialogShownResults && res.dialogShownResults.length > 0 && !res.dialogShownResults[0]) {
+      try {
+        const settingRes = await atManager.requestPermissionOnSetting(ctx, perms);
+        if (settingRes && settingRes.length > 0) {
+          for (let i: number = 0; i < settingRes.length; i++) {
+            if (settingRes[i] === abilityAccessCtrl.GrantStatus.PERMISSION_GRANTED) {
+              return true;
+            }
+          }
+        }
+      } catch (_se) {
+      }
+    }
+    return isLocationPermissionGranted();
+  } catch (e) {
+    hilog.warn(0x0000, TAG, 'requestLocationPermission failed: %{public}s', String(e));
+    return false;
+  }
 }
 
 export async function requestMediaHardwarePermissions(ctx: common.UIAbilityContext): Promise<boolean> {
@@ -233,8 +277,11 @@ export async function requestMediaHardwarePermissions(ctx: common.UIAbilityConte
   return false;
 }
 
-export async function requestClipboardPermission(ctx: common.UIAbilityContext): Promise<boolean> {
-  return requestSinglePermission(ctx, 'ohos.permission.READ_PASTEBOARD');
+export async function requestClipboardPermission(
+  ctx: common.UIAbilityContext,
+  openSettingIfDenied: boolean = true
+): Promise<boolean> {
+  return requestSinglePermission(ctx, 'ohos.permission.READ_PASTEBOARD', openSettingIfDenied);
 }
 
 export async function requestWriteImagePermission(ctx: common.UIAbilityContext): Promise<boolean> {

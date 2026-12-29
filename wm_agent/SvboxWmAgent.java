@@ -99,9 +99,12 @@ public class SvboxWmAgent {
     private volatile Object atm;
     private volatile Object am;
     private volatile Object clipboardMgr;
+    private volatile Object locationMgr;
     private volatile Object artdKeepAlive;
     private volatile boolean taskListenerRegistered = false;
     private final Object serviceInitLock = new Object();
+    private final Object locationLock = new Object();
+    private volatile boolean locationProvidersReady = false;
 
     private final Object slotLock = new Object();
     private final Object resizeLock = new Object();
@@ -867,6 +870,14 @@ public class SvboxWmAgent {
                 return cmdGetTasks(slot);
             } else if ("TRIM_MEMORY".equals(cmd)) {
                 return cmdTrimMemory();
+            } else if ("SET_LOCATION".equals(cmd) && parts.length >= 3) {
+                double lat = Double.parseDouble(parts[1]);
+                double lon = Double.parseDouble(parts[2]);
+                double alt = parts.length >= 4 ? Double.parseDouble(parts[3]) : 0.0;
+                float acc = parts.length >= 5 ? Float.parseFloat(parts[4]) : 5.0f;
+                float speed = parts.length >= 6 ? Float.parseFloat(parts[5]) : 0.0f;
+                float bearing = parts.length >= 7 ? Float.parseFloat(parts[6]) : 0.0f;
+                return cmdSetLocation(lat, lon, alt, acc, speed, bearing);
             }
             return "{\"ok\":false,\"error\":\"unknown command\"}";
         } catch (Throwable t) {
@@ -3109,6 +3120,152 @@ public class SvboxWmAgent {
         System.runFinalization();
         long afterKb = (rt.totalMemory() - rt.freeMemory()) / 1024L;
         return "{\"ok\":true,\"beforeKb\":" + beforeKb + ",\"afterKb\":" + afterKb + "}";
+    }
+
+    private Object getLocationServiceLocked() {
+        if (isProxyAlive(locationMgr)) return locationMgr;
+        try {
+            Class<?> smCls = Class.forName("android.os.ServiceManager");
+            Object binder = smCls.getMethod("getService", String.class).invoke(null, "location");
+            locationMgr = asInterface("android.location.ILocationManager$Stub", binder);
+        } catch (Throwable t) {
+            log("ILocationManager lookup warning: " + t);
+            locationMgr = null;
+        }
+        return locationMgr;
+    }
+
+    private boolean ensureLocationProvidersLocked() {
+        if (locationProvidersReady && isProxyAlive(locationMgr)) {
+            return true;
+        }
+        if (!isSystemFullyBooted()) {
+            return false;
+        }
+        // Enable location_mode=3 (HIGH_ACCURACY) and allow com.android.shell (UID 2000) mock_location
+        try {
+            Process p = new ProcessBuilder(
+                    "/system/bin/sh", "-c",
+                    "settings put secure location_mode 3 >/dev/null 2>&1; "
+                            + "appops set com.android.shell android:mock_location allow >/dev/null 2>&1"
+            ).redirectErrorStream(true).start();
+            p.waitFor();
+        } catch (Throwable t) {
+            log("Location pre-setup warning: " + t);
+        }
+
+        Object lm = getLocationServiceLocked();
+        if (lm == null) return false;
+
+        try {
+            Class<?> propsBuilderCls = Class.forName("android.location.provider.ProviderProperties$Builder");
+            Class<?> propsCls = Class.forName("android.location.provider.ProviderProperties");
+            Method addTestProv = null;
+            Method setEnabled = null;
+            for (Method m : lm.getClass().getMethods()) {
+                if ("addTestProvider".equals(m.getName()) && m.getParameterTypes().length == 5) {
+                    addTestProv = m;
+                } else if ("setTestProviderEnabled".equals(m.getName()) && m.getParameterTypes().length == 4) {
+                    setEnabled = m;
+                }
+            }
+            if (addTestProv == null || setEnabled == null) {
+                log("ILocationManager test provider methods not found");
+                return false;
+            }
+            String[] providers = new String[] { "gps", "network" };
+            for (int i = 0; i < providers.length; i++) {
+                String prov = providers[i];
+                Object b = propsBuilderCls.getConstructor().newInstance();
+                propsBuilderCls.getMethod("setHasAltitudeSupport", boolean.class).invoke(b, true);
+                propsBuilderCls.getMethod("setHasSpeedSupport", boolean.class).invoke(b, true);
+                propsBuilderCls.getMethod("setHasBearingSupport", boolean.class).invoke(b, true);
+                propsBuilderCls.getMethod("setPowerUsage", int.class).invoke(b, 1);
+                propsBuilderCls.getMethod("setAccuracy", int.class).invoke(b, i == 0 ? 1 : 2);
+                Object props = propsBuilderCls.getMethod("build").invoke(b);
+                try {
+                    addTestProv.invoke(lm, prov, propsCls.cast(props), Collections.emptyList(), "com.android.shell", null);
+                } catch (Throwable ignored) {
+                    // Provider may already be registered
+                }
+                setEnabled.invoke(lm, prov, Boolean.TRUE, "com.android.shell", null);
+            }
+            locationProvidersReady = true;
+            log("Location test providers ready (gps + network)");
+            return true;
+        } catch (Throwable t) {
+            log("ensureLocationProvidersLocked failed: " + t);
+            locationProvidersReady = false;
+            return false;
+        }
+    }
+
+    private String cmdSetLocation(double lat, double lon, double alt, float acc, float speed, float bearing) {
+        if (Double.isNaN(lat) || Double.isNaN(lon) || lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
+            return "{\"ok\":false,\"error\":\"invalid_coords\"}";
+        }
+        if (!isSystemFullyBooted()) {
+            return "{\"ok\":false,\"error\":\"not_booted\"}";
+        }
+        float safeAcc = (Float.isNaN(acc) || acc <= 0.0f) ? 5.0f : acc;
+        float safeSpeed = (Float.isNaN(speed) || speed < 0.0f) ? 0.0f : speed;
+        float safeBearing = (Float.isNaN(bearing) || bearing < 0.0f) ? 0.0f : (bearing % 360.0f);
+        double safeAlt = Double.isNaN(alt) ? 0.0 : alt;
+
+        synchronized (locationLock) {
+            boolean ready = ensureLocationProvidersLocked();
+            if (ready && locationMgr != null) {
+                try {
+                    Class<?> locCls = Class.forName("android.location.Location");
+                    Class<?> scCls = Class.forName("android.os.SystemClock");
+                    long nowMs = System.currentTimeMillis();
+                    long elapsedNs = ((Long) scCls.getMethod("elapsedRealtimeNanos").invoke(null)).longValue();
+
+                    Method setLoc = null;
+                    for (Method m : locationMgr.getClass().getMethods()) {
+                        if ("setTestProviderLocation".equals(m.getName()) && m.getParameterTypes().length == 4) {
+                            setLoc = m;
+                            break;
+                        }
+                    }
+                    if (setLoc != null) {
+                        String[] providers = new String[] { "gps", "network" };
+                        for (String prov : providers) {
+                            Object loc = locCls.getConstructor(String.class).newInstance(prov);
+                            locCls.getMethod("setLatitude", double.class).invoke(loc, lat);
+                            locCls.getMethod("setLongitude", double.class).invoke(loc, lon);
+                            locCls.getMethod("setAltitude", double.class).invoke(loc, safeAlt);
+                            locCls.getMethod("setAccuracy", float.class).invoke(loc, safeAcc);
+                            locCls.getMethod("setSpeed", float.class).invoke(loc, safeSpeed);
+                            locCls.getMethod("setBearing", float.class).invoke(loc, safeBearing);
+                            locCls.getMethod("setTime", long.class).invoke(loc, nowMs);
+                            locCls.getMethod("setElapsedRealtimeNanos", long.class).invoke(loc, elapsedNs);
+                            setLoc.invoke(locationMgr, prov, loc, "com.android.shell", null);
+                        }
+                        return "{\"ok\":true,\"method\":\"binder\"}";
+                    }
+                } catch (Throwable t) {
+                    log("Binder setTestProviderLocation failed, falling back to cmd location: " + t);
+                    locationProvidersReady = false;
+                }
+            }
+        }
+
+        // Fallback via Android 14 `cmd location` shell command
+        try {
+            String coords = String.format(java.util.Locale.US, "%.7f,%.7f", lat, lon);
+            String accStr = String.format(java.util.Locale.US, "%.1f", safeAcc);
+            String altStr = String.format(java.util.Locale.US, "%.1f", safeAlt);
+            String sh = "cmd location providers add-test-provider gps --supportsAltitude --supportsSpeed --supportsBearing --accuracy 1 --powerRequirement 1 >/dev/null 2>&1 || true; "
+                    + "cmd location providers set-test-provider-enabled gps true >/dev/null 2>&1 || true; "
+                    + "cmd location providers set-test-provider-location gps --location " + coords
+                    + " --accuracy " + accStr + " --altitude " + altStr + " >/dev/null 2>&1";
+            Process p = new ProcessBuilder("/system/bin/sh", "-c", sh).redirectErrorStream(true).start();
+            int rc = p.waitFor();
+            return rc == 0 ? "{\"ok\":true,\"method\":\"cmd\"}" : "{\"ok\":false,\"error\":\"cmd_rc_" + rc + "\"}";
+        } catch (Throwable t) {
+            return "{\"ok\":false,\"error\":" + jsonStr(String.valueOf(t)) + "}";
+        }
     }
 
     private boolean exportAppIconPng(Object resolveInfo, Object pm, File outFile) {

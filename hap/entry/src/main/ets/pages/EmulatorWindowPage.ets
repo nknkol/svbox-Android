@@ -1,6 +1,6 @@
 import { common, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { window } from '@kit.ArkUI';
+import { promptAction, window } from '@kit.ArkUI';
 import native, { RuntimeStatus } from 'libentry.so';
 import {
   AndroidAppItem,
@@ -22,6 +22,7 @@ import {
   pollSharedWmEvents
 } from '../common/InputBridgeHelper';
 import { hostImeManager } from '../common/HostImeController';
+import { hostLocationBridge } from '../common/LocationBridgeHelper';
 import {
   getDeviceFormFactor,
   isPcDevice,
@@ -288,6 +289,24 @@ struct EmulatorWindowPage {
           .width(38).height(38).backgroundColor('#33FFFFFF')
           .onClick(() => { native.daemonSendNavKey(this.targetId(), 'recents', 0); this.floatBallExpanded = false; })
 
+          PasteButton({
+            icon: PasteIconStyle.LINES,
+            buttonType: ButtonType.Circle
+          })
+            .width(38)
+            .height(38)
+            .iconSize(IconSize.SM)
+            .iconColor('#FFFFFF')
+            .backgroundColor('#33FFFFFF')
+            .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
+              this.floatBallExpanded = false;
+              if (result === PasteButtonOnClickResult.SUCCESS) {
+                this.handlePasteClipboard();
+              } else {
+                this.showToast(tr('剪贴板粘贴授权失败', 'Clipboard paste authorization failed', this.appLang));
+              }
+            })
+
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.xmark')).fontSize(IconSize.XS).fontColor(['#FFFFFF'])
           }
@@ -319,12 +338,36 @@ struct EmulatorWindowPage {
           }
           .width(38).height(38).backgroundColor('#33FFFFFF')
           .onClick(() => { this.floatBallExpanded = false; this.showBenchmarkSheet = true; })
+        }
 
-          Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.power')).fontSize(IconSize.SM).fontColor(['#FF857A'])
+        Row({ space: Spacing.SM }) {
+          Button({ type: ButtonType.Capsule }) {
+            Text(tr('返回设备页', 'Devices', this.appLang))
+              .fontSize(FontSize.BADGE)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FFFFFF')
           }
-          .width(38).height(38).backgroundColor('#33FFFFFF')
-          .onClick(() => { this.floatBallExpanded = false; this.closeWindowKeepDaemon(); })
+          .height(32)
+          .padding({ left: Spacing.MD, right: Spacing.MD })
+          .backgroundColor('#33FFFFFF')
+          .onClick(() => {
+            this.floatBallExpanded = false;
+            this.closeWindowKeepDaemon();
+          })
+
+          Button({ type: ButtonType.Capsule }) {
+            Text(tr('停止设备', 'Stop', this.appLang))
+              .fontSize(FontSize.BADGE)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#FF9B90')
+          }
+          .height(32)
+          .padding({ left: Spacing.MD, right: Spacing.MD })
+          .backgroundColor('#4DE84026')
+          .onClick(() => {
+            this.floatBallExpanded = false;
+            this.confirmStopInstanceFromPhone();
+          })
         }
 
         if (ENABLE_PHONE_FORT_UI && isPhoneStandaloneOnlyMode()) {
@@ -356,8 +399,8 @@ struct EmulatorWindowPage {
       .border({ width: 0.8, color: '#40FFFFFF' })
       .shadow(ShadowStyle.OUTER_DEFAULT_MD)
       .position({
-        x: this.floatBallRight ? Math.max(10, this.stageW - 208) : 10,
-        y: Math.max(this.safeTopVp + 16, Math.min(this.stageH - 130, this.floatBallTopPx() - 28))
+        x: this.floatBallRight ? Math.max(10, this.stageW - 256) : 10,
+        y: Math.max(this.safeTopVp + 16, Math.min(this.stageH - this.safeBottomVp - 204, this.floatBallTopPx() - 28))
       })
       .transition(Motion.pillPopTransition())
     } else {
@@ -676,6 +719,7 @@ struct EmulatorWindowPage {
           if (cur.wmAgentReady) {
             this.syncDisplayRotationFromGuest();
             this.onHostOrientationChanged();
+            hostLocationBridge.refreshIfActive(id);
           }
         }
         if (this.fps !== cur.fps) this.fps = cur.fps;
@@ -810,6 +854,27 @@ struct EmulatorWindowPage {
       native.daemonSetDisplayVisible(this.targetId(), 0, false);
       const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
       ctx.terminateSelf().catch(() => {});
+    } catch (_e) {
+    }
+  }
+
+  private async confirmStopInstanceFromPhone(): Promise<void> {
+    try {
+      const resp: promptAction.ShowDialogSuccessResponse = await this.getUIContext().getPromptAction().showDialog({
+        title: tr('停止 Android 设备？', 'Stop Android Device?', this.appLang),
+        message: tr('将彻底关闭当前 Android 容器并释放全部内存；如果只是暂时离开，请选择「返回设备页」。',
+          'This will shut down the Android container and free all memory. Use "Devices" to keep it running in the background.', this.appLang),
+        buttons: [
+          { text: tr('取消', 'Cancel', this.appLang), color: '#666666' },
+          { text: tr('停止设备', 'Stop Device', this.appLang), color: '#E84026' },
+        ],
+      });
+      if (resp.index === 1) {
+        hostLocationBridge.releaseInstance(this.targetId());
+        await daemonClient.stopInstance(this.targetId());
+        const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        ctx.terminateSelf().catch(() => {});
+      }
     } catch (_e) {
     }
   }

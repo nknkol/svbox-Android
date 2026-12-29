@@ -9,6 +9,7 @@ import { initAppLang } from '../common/I18n';
 import { StatusBarTray } from '../common/StatusBarTray';
 import {
   activatePersistedFolders,
+  isPermissionGranted,
   requestClipboardPermission,
   requestMediaHardwarePermissions,
   requestPublicDirPermissions
@@ -394,8 +395,8 @@ export default class EntryAbility extends UIAbility {
           const reqMedia = (): void => {
             requestMediaHardwarePermissions(this.context).catch(() => false);
           };
-          if (isPcDevice()) {
-            requestClipboardPermission(this.context).catch(() => false).finally(reqMedia);
+          if (!isPermissionGranted('ohos.permission.READ_PASTEBOARD')) {
+            requestClipboardPermission(this.context, false).catch(() => false).finally(reqMedia);
           } else {
             reqMedia();
           }

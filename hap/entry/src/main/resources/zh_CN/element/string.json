@@ -12,6 +12,8 @@
     { "name": "perm_desktop_dir", "value": "按需与 Android 应用共享桌面文件" },
     { "name": "perm_write_imagevideo", "value": "将 Android 应用保存的图片与截图同步写入鸿蒙相册" },
     { "name": "perm_microphone", "value": "为 Android 语音、通话和录音应用提供麦克风输入" },
-    { "name": "perm_camera", "value": "为 Android 拍照、扫码与视频通话应用提供摄像头画面" }
+    { "name": "perm_camera", "value": "为 Android 拍照、扫码与视频通话应用提供摄像头画面" },
+    { "name": "perm_approx_location", "value": "为 Android 地图、出行和本地生活应用提供大致位置信息" },
+    { "name": "perm_location", "value": "为 Android 地图、导航和定位应用提供实时 GPS 位置信息" }
   ]
 }

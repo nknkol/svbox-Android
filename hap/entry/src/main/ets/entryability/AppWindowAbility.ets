@@ -8,6 +8,7 @@ import { getDeviceFormFactor, getHostCapability, isPcDevice, isPhoneStandaloneOn
 import { getAppBundleName } from '../common/UserDirHelper';
 import { hostImeManager } from '../common/HostImeController';
 import { setHostClipboardForeground } from '../common/InputBridgeHelper';
+import { hostLocationBridge } from '../common/LocationBridgeHelper';
 import { registerActiveBridgeContext } from '../common/ShareAndSafBridge';
 import { initAppLang } from '../common/I18n';
 import { DeviceInstance, GlobalSettings, instanceManager } from '../model/InstanceModel';
@@ -180,6 +181,7 @@ export default class AppWindowAbility extends UIAbility {
         hostImeManager.setWindowActive(slot, true, this.instanceId);
         native.daemonWmRpcAsync(this.instanceId, `FOCUS_DISPLAY ${slot}`).catch(() => {});
         setHostClipboardForeground(true, this.instanceId);
+        hostLocationBridge.acquire(this.winToken, this.instanceId);
       } catch (_e) {
       }
     }
@@ -187,6 +189,7 @@ export default class AppWindowAbility extends UIAbility {
 
   onBackground(): void {
     setHostClipboardForeground(false);
+    hostLocationBridge.release(this.winToken);
     const slot: number = this.getCurrentSlot();
     if (slot >= 1 && daemonClient.isRunning(this.instanceId)) {
       try {
@@ -374,6 +377,7 @@ export default class AppWindowAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    hostLocationBridge.release(this.winToken);
     const slot: number = this.getCurrentSlot();
     hilog.info(0x0000, TAG, 'AppWindowAbility onDestroy inst=%{public}s slot=%{public}d pkg=%{public}s (keeping Fusion daemon alive)',
       this.instanceId, slot, this.androidPkg);

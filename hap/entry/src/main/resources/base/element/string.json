@@ -12,6 +12,8 @@
     { "name": "perm_desktop_dir", "value": "Optionally share Desktop files with Android apps" },
     { "name": "perm_write_imagevideo", "value": "Save Android screenshots and downloaded photos to HarmonyOS Gallery" },
     { "name": "perm_microphone", "value": "Provide microphone input for Android voice, call, and recording apps" },
-    { "name": "perm_camera", "value": "Provide live camera access for Android camera, QR scan, and video call apps" }
+    { "name": "perm_camera", "value": "Provide live camera access for Android camera, QR scan, and video call apps" },
+    { "name": "perm_approx_location", "value": "Provide approximate location to Android map and local-service apps" },
+    { "name": "perm_location", "value": "Provide live GPS location to Android map and navigation apps" }
   ]
 }

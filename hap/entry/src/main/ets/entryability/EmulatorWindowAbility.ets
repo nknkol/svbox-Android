@@ -14,17 +14,20 @@ import {
 } from '../common/WindowHelper';
 import { hostImeManager } from '../common/HostImeController';
 import { setHostClipboardForeground } from '../common/InputBridgeHelper';
+import { hostLocationBridge } from '../common/LocationBridgeHelper';
 import { registerActiveBridgeContext } from '../common/ShareAndSafBridge';
 import { initAppLang, tr } from '../common/I18n';
 import { DeviceInstance, GlobalSettings, instanceManager, normalizeCloseAction } from '../model/InstanceModel';
 
 const TAG: string = 'SvboxEmuWin';
 const EMU_TOP_BAR_VP: number = 40;
+let nextEmuLocSeq: number = 1;
 
 export default class EmulatorWindowAbility extends UIAbility {
   private localStorage: LocalStorage = new LocalStorage();
   private mainWindow: window.Window | undefined = undefined;
   private instanceId: string = 'inst_0';
+  private locToken: string = `emuwin_${nextEmuLocSeq++}`;
   private initialPresetW: number = 720;
   private initialPresetH: number = 1280;
   private closePromptBusy: boolean = false;
@@ -228,6 +231,7 @@ export default class EmulatorWindowAbility extends UIAbility {
         native.daemonNotifyWindowActive(this.instanceId, 0, true);
         hostImeManager.setWindowActive(0, true, this.instanceId);
         native.daemonWmRpcAsync(this.instanceId, 'FOCUS_DISPLAY 0').catch(() => {});
+        hostLocationBridge.acquire(this.locToken, this.instanceId);
       }
     } catch (_e) {
     }
@@ -247,6 +251,7 @@ export default class EmulatorWindowAbility extends UIAbility {
         hostImeManager.setWindowActive(0, true, this.instanceId);
         native.daemonWmRpcAsync(this.instanceId, 'FOCUS_DISPLAY 0').catch(() => {});
         setHostClipboardForeground(true, this.instanceId);
+        hostLocationBridge.acquire(this.locToken, this.instanceId);
       }
     } catch (_e) {
     }
@@ -254,6 +259,7 @@ export default class EmulatorWindowAbility extends UIAbility {
 
   onBackground(): void {
     setHostClipboardForeground(false);
+    hostLocationBridge.release(this.locToken);
     try {
       hostImeManager.setWindowActive(0, false, this.instanceId);
       if (daemonClient.isRunning(this.instanceId)) {
@@ -365,6 +371,7 @@ export default class EmulatorWindowAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    hostLocationBridge.release(this.locToken);
     hilog.info(0x0000, TAG, 'EmulatorWindowAbility onDestroy inst=%{public}s (daemon lifecycle decoupled)', this.instanceId);
     if (this.displayChangeListener) {
       try {
