@@ -1058,6 +1058,229 @@ int SetOwnerDbTreeUidGid(const std::string& ownerDbPath,
     return updated;
 }
 
+// Restore critical Android APEX runtime symlinks (e.g. /system/lib64/libc.so ->
+// /apex/com.android.runtime/lib64/bionic/libc.so) in rootUpper_ when host SELinux
+// denied symlink(2) during rootfs extraction and materialized them as regular copies.
+// Apps such as WeChat (libwechatnormsg.so) call dlopen("/system/lib64/libc.so", RTLD_NOW);
+// Android 14 linker64 rejects an unlinked copy whose canonical path/inode differs from
+// the already-loaded /apex/com.android.runtime/lib64/bionic/libc.so.
+// Placing virtual symlink backing files in rootUpper_ (writable upper layer, bypassing
+// svbox's RO-lower readlink negative cache) and tagging their (dev, ino) with
+// kOwnerSymlink in owner.db restores exact POSIX symlink & inode identity.
+int RestoreBionicVirtualSymlinks(const std::string& ownerDbPath,
+                                 const std::string& rootfs,
+                                 const std::string& rootUpper,
+                                 bool include32Bit) {
+    struct LinkSpec {
+        const char* rel;
+        const char* target;
+        const char* rootfsTargetRel;
+    };
+    static const LinkSpec kLinks64[] = {
+        { "system/lib64/libc.so",
+          "/apex/com.android.runtime/lib64/bionic/libc.so",
+          "system/apex/com.android.runtime/lib64/bionic/libc.so" },
+        { "system/lib64/libdl.so",
+          "/apex/com.android.runtime/lib64/bionic/libdl.so",
+          "system/apex/com.android.runtime/lib64/bionic/libdl.so" },
+        { "system/lib64/libm.so",
+          "/apex/com.android.runtime/lib64/bionic/libm.so",
+          "system/apex/com.android.runtime/lib64/bionic/libm.so" },
+        { "system/lib64/libdl_android.so",
+          "/apex/com.android.runtime/lib64/bionic/libdl_android.so",
+          "system/apex/com.android.runtime/lib64/bionic/libdl_android.so" },
+        { "system/lib64/libclang_rt.hwasan-aarch64-android.so",
+          "/apex/com.android.runtime/lib64/bionic/libclang_rt.hwasan-aarch64-android.so",
+          "system/apex/com.android.runtime/lib64/bionic/libclang_rt.hwasan-aarch64-android.so" },
+    };
+    static const LinkSpec kLinks32[] = {
+        { "system/lib/libc.so",
+          "/apex/com.android.runtime/lib/bionic/libc.so",
+          "system/apex/com.android.runtime/lib/bionic/libc.so" },
+        { "system/lib/libdl.so",
+          "/apex/com.android.runtime/lib/bionic/libdl.so",
+          "system/apex/com.android.runtime/lib/bionic/libdl.so" },
+        { "system/lib/libm.so",
+          "/apex/com.android.runtime/lib/bionic/libm.so",
+          "system/apex/com.android.runtime/lib/bionic/libm.so" },
+        { "system/lib/libdl_android.so",
+          "/apex/com.android.runtime/lib/bionic/libdl_android.so",
+          "system/apex/com.android.runtime/lib/bionic/libdl_android.so" },
+    };
+
+    std::vector<LinkSpec> candidates(std::begin(kLinks64), std::end(kLinks64));
+    if (include32Bit) {
+        candidates.insert(candidates.end(), std::begin(kLinks32), std::end(kLinks32));
+    }
+
+    std::vector<std::pair<uint64_t, uint64_t>> dirDevInos;
+    std::vector<std::pair<uint64_t, uint64_t>> symDevInos;
+    int realSymlinks = 0;
+
+    auto recordDirChain = [&](const std::string& dirPath) {
+        std::string cur = rootUpper;
+        size_t pos = rootUpper.size();
+        while (pos < dirPath.size()) {
+            size_t next = dirPath.find('/', pos + 1);
+            std::string part = (next == std::string::npos) ? dirPath : dirPath.substr(0, next);
+            MkdirP(part);
+            chmod(part.c_str(), 0755);
+            struct stat dst = {};
+            if (lstat(part.c_str(), &dst) == 0 && S_ISDIR(dst.st_mode)) {
+                dirDevInos.emplace_back(static_cast<uint64_t>(dst.st_dev), static_cast<uint64_t>(dst.st_ino));
+            }
+            if (next == std::string::npos) break;
+            pos = next;
+        }
+    };
+
+    for (const auto& spec : candidates) {
+        // Verify the APEX target exists in rootfs (either /system/apex/... or /apex/...).
+        if (!FileExists(rootfs + "/" + spec.rootfsTargetRel) &&
+            !FileExists(rootfs + spec.target)) {
+            continue;
+        }
+        // Skip if rootfs already holds a real POSIX symlink for this library.
+        struct stat rfSt = {};
+        if (lstat((rootfs + "/" + spec.rel).c_str(), &rfSt) == 0 && S_ISLNK(rfSt.st_mode)) {
+            continue;
+        }
+
+        const std::string dst = rootUpper + "/" + spec.rel;
+        size_t slash = dst.rfind('/');
+        if (slash != std::string::npos) {
+            recordDirChain(dst.substr(0, slash));
+        }
+
+        unlink(dst.c_str());
+        if (symlink(spec.target, dst.c_str()) == 0) {
+            ++realSymlinks;
+            continue;
+        }
+
+        int sfd = open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (sfd < 0) continue;
+        const size_t tlen = std::strlen(spec.target);
+        size_t wdone = 0;
+        bool writeOk = true;
+        while (wdone < tlen) {
+            ssize_t w = write(sfd, spec.target + wdone, tlen - wdone);
+            if (w <= 0) {
+                writeOk = false;
+                break;
+            }
+            wdone += static_cast<size_t>(w);
+        }
+        struct stat sst = {};
+        bool statOk = writeOk && (fstat(sfd, &sst) == 0);
+        fchmod(sfd, 0644);
+        close(sfd);
+        if (!statOk) {
+            unlink(dst.c_str());
+            continue;
+        }
+        symDevInos.emplace_back(static_cast<uint64_t>(sst.st_dev), static_cast<uint64_t>(sst.st_ino));
+    }
+
+    if (symDevInos.empty()) {
+        return realSymlinks;
+    }
+
+    EnsureOwnerDb(ownerDbPath);
+    int fd = open(ownerDbPath.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) return realSymlinks;
+    struct stat dbSt = {};
+    if (fstat(fd, &dbSt) != 0 || dbSt.st_size < static_cast<off_t>(sizeof(OwnerHdr))) {
+        close(fd);
+        return realSymlinks;
+    }
+    void* mem = mmap(nullptr, static_cast<size_t>(dbSt.st_size), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mem == MAP_FAILED) return realSymlinks;
+
+    auto* h = static_cast<OwnerHdr*>(mem);
+    int virtualSymlinks = 0;
+    if (std::memcmp(h->magic, "ELFOWN1\0", 8) == 0 && h->capacity > 0 &&
+        (h->capacity & (h->capacity - 1u)) == 0 &&
+        static_cast<uint64_t>(dbSt.st_size) >= sizeof(OwnerHdr) + static_cast<uint64_t>(h->capacity) * sizeof(OwnerRec)) {
+        for (unsigned long spins = 0;; ++spins) {
+            uint32_t expected = 0;
+            if (__atomic_compare_exchange_n(&h->lock, &expected, 1u, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+                break;
+            if (spins > 200000) {
+                __atomic_store_n(&h->lock, 1u, __ATOMIC_SEQ_CST);
+                break;
+            }
+            sched_yield();
+        }
+        uint32_t curVer = __atomic_load_n(&h->version, __ATOMIC_RELAXED);
+        __atomic_store_n(&h->version, curVer | 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+        auto* recs = reinterpret_cast<OwnerRec*>(h + 1);
+        const uint32_t mask = h->capacity - 1u;
+        const uint32_t maxCount = (h->capacity / 8u) * 7u;
+
+        // Clear any stale recycled-inode ownership on newly created rootUpper_/system* dirs.
+        for (const auto& di : dirDevInos) {
+            uint32_t at = static_cast<uint32_t>(OwnerHash(di.first, di.second)) & mask;
+            for (uint32_t n = 0; n <= mask; ++n, at = (at + 1u) & mask) {
+                uint32_t fl = recs[at].flags;
+                if (fl == 0) break;
+                if (fl & kOwnerDead) continue;
+                if (recs[at].dev == di.first && recs[at].ino == di.second) {
+                    if ((fl & kOwnerSymlink) && h->symlinks > 0) --h->symlinks;
+                    recs[at].flags = kOwnerDead;
+                    break;
+                }
+            }
+        }
+
+        // Tag each virtual symlink backing file with kOwnerUsed | kOwnerSymlink (root:root).
+        for (const auto& di : symDevInos) {
+            uint32_t at = static_cast<uint32_t>(OwnerHash(di.first, di.second)) & mask;
+            uint32_t firstDead = UINT32_MAX;
+            for (uint32_t n = 0; n <= mask; ++n, at = (at + 1u) & mask) {
+                uint32_t fl = recs[at].flags;
+                if (fl == 0) {
+                    uint32_t slot = (firstDead != UINT32_MAX) ? firstDead : at;
+                    if (slot == at && h->count >= maxCount) break;
+                    recs[slot].dev = di.first;
+                    recs[slot].ino = di.second;
+                    recs[slot].uid = 0;
+                    recs[slot].gid = 0;
+                    recs[slot].mode = 0;
+                    recs[slot].flags = kOwnerUsed | kOwnerSymlink;
+                    if (slot == at) ++h->count;
+                    ++h->symlinks;
+                    ++virtualSymlinks;
+                    break;
+                }
+                if (fl & kOwnerDead) {
+                    if (firstDead == UINT32_MAX) firstDead = at;
+                    continue;
+                }
+                if (recs[at].dev == di.first && recs[at].ino == di.second) {
+                    const bool wasSym = (fl & kOwnerSymlink) != 0;
+                    recs[at].uid = 0;
+                    recs[at].gid = 0;
+                    recs[at].mode = 0;
+                    recs[at].flags = kOwnerUsed | kOwnerSymlink;
+                    if (!wasSym) ++h->symlinks;
+                    ++virtualSymlinks;
+                    break;
+                }
+            }
+        }
+
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&h->version, (curVer | 1u) + 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&h->lock, 0u, __ATOMIC_RELEASE);
+    }
+    munmap(mem, static_cast<size_t>(dbSt.st_size));
+    return realSymlinks + virtualSymlinks;
+}
+
 void ChmodTreeOpen(const std::string& root, mode_t dirMode, mode_t fileMode) {
     struct stat st = {};
     if (lstat(root.c_str(), &st) != 0) return;
@@ -6321,6 +6544,17 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                                         { runBase_, dataBase_ + "/cache/linkerconfig_a14" });
         if (cleared > 0) {
             logLine("OwnerDb sanitized: cleared " + std::to_string(cleared) + " stale ephemeral inode records");
+        }
+    }
+
+    // Restore /system/lib{64,}/{libc,libdl,libm,libdl_android}.so as virtual symlinks in
+    // rootUpper_ -> /apex/com.android.runtime/lib{64,}/bionic/* when host SELinux denied
+    // symlink(2) during extraction. Fixes dlopen("/system/lib64/libc.so", RTLD_NOW) returning
+    // NULL (e.g. WeChat libwechatnormsg.so SIGABRT crash loop).
+    {
+        int restored = RestoreBionicVirtualSymlinks(dataBase_ + "/owner.db", rootfs_, rootUpper_, has32Bit_);
+        if (restored > 0) {
+            logLine("Restored " + std::to_string(restored) + " Bionic APEX virtual symlinks in rootUpper");
         }
     }
 

@@ -4,6 +4,23 @@
 
 ---
 
+## `0.2.6`（2026-12-30）
+
+### 📋 应用市场「新版特性」简版（可直接粘贴）
+
+```text
+【兼容性修复】
+1. 修复微信等应用在启动阶段无限闪退的问题：在容器启动时自动恢复 `/system/lib64/{libc,libdl,libm,libdl_android}.so`（及 32 位对应库）指向 `/apex/com.android.runtime/*/bionic/*` 的虚拟软链，修复 `dlopen("/system/lib64/libc.so")` 返回空指针导致应用主动中止的兼容性缺陷。
+```
+
+### 🛠️ 重要修复
+
+- **修复微信（及同类按绝对路径加载 Bionic 系统库的应用）启动无限闪退**
+  - 在鸿蒙沙箱禁止 `symlink(2)` 的环境下，此前解压固件会将 `/system/lib{64,}/{libc,libdl,libm,libdl_android}.so` 物化为独立普通副本，与已加载的 `/apex/com.android.runtime/lib{64,}/bionic/*` 路径及 inode 不一致，导致应用调用 `dlopen("/system/lib64/libc.so", RTLD_NOW)` 时被 Android 14 动态链接器拒绝并触发 `SIGABRT`。
+  - 现于每次容器启动时自动在可写上层 `rootUpper_` 恢复 Bionic APEX 虚拟软链并同步登记 `owner.db`，完整还原 POSIX 软链与 inode 一致性，微信等应用可正常冷启动进入界面且不再反复崩溃。
+
+---
+
 ## `0.2.5`（2026-12-30）
 
 ### 📋 应用市场「新版特性」简版（可直接粘贴）

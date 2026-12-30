@@ -1385,7 +1385,7 @@ export struct BenchmarkSheet {
     const devName: string = this.instance ? this.instance.name : 'Android 14';
     const tsIso: string = new Date().toISOString();
     const lines: string[] = [];
-    lines.push('=== SVBox Performance & Environment Report (v0.2.5) ===');
+    lines.push('=== SVBox Performance & Environment Report (v0.2.6) ===');
     lines.push(`Timestamp: ${tsIso}`);
     lines.push(`Host Device: ${deviceInfo.brand} ${deviceInfo.marketName} (${deviceInfo.productModel}) · HarmonyOS API ${deviceInfo.sdkApiVersion}`);
     lines.push(`Instance: ${devName} · Active Runtime: ${this.engineSummary}`);
@@ -1444,7 +1444,7 @@ export struct BenchmarkSheet {
     }
     const jsonObj: ExportReportRoot = {
       schemaVersion: 'svbox-bench-v2',
-      appVersion: '0.2.5',
+      appVersion: '0.2.6',
       timestamp: tsIso,
       hostDevice: {
         brand: deviceInfo.brand,
