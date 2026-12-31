@@ -12,9 +12,12 @@ import {
 import {
   DeviceFormFactor,
   formatMbToGb,
+  formatPerfTierLabel,
   getDeviceFormFactor,
+  getHardMaxConcurrentSlots,
   getHostCapability,
   getMaxConcurrentSlots,
+  getRecommendedConcurrentSlots,
   isFoldableExpanded,
   isSystemFreeformWindow,
   supportsFreeformAppWindow,
@@ -78,6 +81,7 @@ export struct GlobalSettingsSheet {
   @State private autoSyncGallery: boolean = false;
   @State private enableSafBridge: boolean = true;
   @State private customMounts: PersistedMountEntry[] = [];
+  @State private maxConcurrentOverride: number = 0;
   @State private sysAutoStartupState: string = 'unknown';
   @State private dirStatusHint: string = '';
   @State private dirStatusIsError: boolean = false;
@@ -100,6 +104,7 @@ export struct GlobalSettingsSheet {
   @State private savedAutoSyncGallery: boolean = false;
   @State private savedEnableSafBridge: boolean = true;
   @State private savedCustomMountsSig: string = '';
+  @State private savedMaxConcurrentOverride: number = 0;
 
   private computeMountsSig(list: PersistedMountEntry[]): string {
     return list.map((m: PersistedMountEntry): string => `${m.id}:${m.hostPath}:${m.enabled ? 1 : 0}`).join('|');
@@ -127,6 +132,9 @@ export struct GlobalSettingsSheet {
     this.autoSyncGallery = src.autoSyncGallery === true;
     this.enableSafBridge = src.enableSafBridge !== false;
     this.customMounts = Array.isArray(src.customMounts) ? src.customMounts.slice() : [];
+    this.maxConcurrentOverride = typeof src.maxConcurrentOverride === 'number'
+      ? Math.max(0, Math.floor(src.maxConcurrentOverride))
+      : 0;
 
     this.savedLanguage = this.draftLanguage;
     this.savedAutoBootDefault = src.autoBootDefault;
@@ -145,6 +153,7 @@ export struct GlobalSettingsSheet {
     this.savedAutoSyncGallery = this.autoSyncGallery;
     this.savedEnableSafBridge = this.enableSafBridge;
     this.savedCustomMountsSig = this.computeMountsSig(this.customMounts);
+    this.savedMaxConcurrentOverride = this.maxConcurrentOverride;
     this.hostCap = getHostCapability(this.filesDir);
     try {
       autoStartupManager.getAutoStartupStatusForSelf().then((enabled: boolean) => {
@@ -227,7 +236,8 @@ export struct GlobalSettingsSheet {
       this.passthroughDesktop !== this.savedPassthroughDesktop ||
       this.autoSyncGallery !== this.savedAutoSyncGallery ||
       this.enableSafBridge !== this.savedEnableSafBridge ||
-      this.computeMountsSig(this.customMounts) !== this.savedCustomMountsSig;
+      this.computeMountsSig(this.customMounts) !== this.savedCustomMountsSig ||
+      this.maxConcurrentOverride !== this.savedMaxConcurrentOverride;
   }
 
   private isModifiedFromDefault(): boolean {
@@ -248,7 +258,17 @@ export struct GlobalSettingsSheet {
       this.passthroughDesktop !== (def.passthroughDesktop === true) ||
       this.autoSyncGallery !== (def.autoSyncGallery === true) ||
       this.enableSafBridge !== (def.enableSafBridge !== false) ||
-      this.customMounts.length > 0;
+      this.customMounts.length > 0 ||
+      this.maxConcurrentOverride !== 0;
+  }
+
+  private getConcurrentSlotOptions(): number[] {
+    const hardMax: number = this.hostCap ? getHardMaxConcurrentSlots(this.hostCap) : 4;
+    const opts: number[] = [0];
+    for (let i: number = 1; i <= hardMax; i++) {
+      opts.push(i);
+    }
+    return opts;
   }
 
   private animateSelect(fn: () => void): void {
@@ -291,6 +311,7 @@ export struct GlobalSettingsSheet {
       this.autoSyncGallery = false;
       this.enableSafBridge = true;
       this.customMounts = [];
+      this.maxConcurrentOverride = 0;
       if (!this.isCurrentFusionRunning()) {
         this.fusionDeviceId = def.fusionDeviceId;
       }
@@ -327,6 +348,7 @@ export struct GlobalSettingsSheet {
       autoSyncGallery: this.autoSyncGallery,
       enableSafBridge: this.enableSafBridge,
       customMounts: this.customMounts.slice(),
+      maxConcurrentOverride: this.maxConcurrentOverride,
     };
     initAppLang(nextLang);
     this.animateSelect(() => {
@@ -348,6 +370,7 @@ export struct GlobalSettingsSheet {
       this.savedAutoSyncGallery = this.autoSyncGallery;
       this.savedEnableSafBridge = this.enableSafBridge;
       this.savedCustomMountsSig = this.computeMountsSig(this.customMounts);
+      this.savedMaxConcurrentOverride = this.maxConcurrentOverride;
     });
     this.onSave(next);
   }
@@ -784,7 +807,7 @@ export struct GlobalSettingsSheet {
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('sys.color.font_secondary'))
                   .layoutWeight(1)
-                Text(tr('本机预估性能', 'Estimated Tier', this.appLang))
+                Text(formatPerfTierLabel(this.hostCap.perfTier, this.appLang))
                   .fontSize(FontSize.BADGE)
                   .fontWeight(FontWeight.Medium)
                   .fontColor($r('sys.color.confirm'))
@@ -794,13 +817,31 @@ export struct GlobalSettingsSheet {
               }
               .width('100%')
 
+              Text(tr(
+                `${this.hostCap.totalCores} 核（${this.hostCap.bigCores} 大核） · ${formatMbToGb(this.hostCap.memTotalMb)} 物理内存 · ${this.hostCap.vulkanSupported ? 'Vulkan 就绪' : 'OpenGL ES'}`,
+                `${this.hostCap.totalCores} cores (${this.hostCap.bigCores} big) · ${formatMbToGb(this.hostCap.memTotalMb)} RAM · ${this.hostCap.vulkanSupported ? 'Vulkan Ready' : 'OpenGL ES'}`,
+                this.appLang
+              ))
+                .fontSize(FontSize.MICRO)
+                .fontColor($r('sys.color.font_tertiary'))
+
               Flex({
                 wrap: FlexWrap.Wrap,
                 space: { main: { value: Spacing.SM, unit: LengthUnit.VP }, cross: { value: Spacing.SM, unit: LengthUnit.VP } }
               }) {
                 this.capMetricPill(
                   tr('同时运行上限', 'Max Concurrent', this.appLang),
-                  tr(`${getMaxConcurrentSlots(this.hostCap)} 台`, `${getMaxConcurrentSlots(this.hostCap)} devices`, this.appLang)
+                  this.maxConcurrentOverride > 0
+                    ? tr(
+                        `${getMaxConcurrentSlots(this.hostCap, this.maxConcurrentOverride)} 台（手动）`,
+                        `${getMaxConcurrentSlots(this.hostCap, this.maxConcurrentOverride)} (Custom)`,
+                        this.appLang
+                      )
+                    : tr(
+                        `${getMaxConcurrentSlots(this.hostCap, 0)} 台（自动）`,
+                        `${getMaxConcurrentSlots(this.hostCap, 0)} (Auto)`,
+                        this.appLang
+                      )
                 )
                 this.capMetricPill(
                   tr('安全内存配额', 'Safe RAM Budget', this.appLang),
@@ -819,9 +860,60 @@ export struct GlobalSettingsSheet {
               }
               .width('100%')
 
+              if (getHardMaxConcurrentSlots(this.hostCap) > 1) {
+                Divider().color($r('sys.color.comp_divider')).opacity(0.35).margin({ top: Spacing.XS })
+
+                Column({ space: Spacing.XS }) {
+                  Text(tr('自定义同时运行上限', 'Adjust Max Concurrent Devices', this.appLang))
+                    .fontSize(FontSize.CAPTION)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor($r('sys.color.font_primary'))
+
+                  Flex({
+                    wrap: FlexWrap.Wrap,
+                    space: { main: { value: Spacing.XS, unit: LengthUnit.VP }, cross: { value: Spacing.XS, unit: LengthUnit.VP } }
+                  }) {
+                    ForEach(this.getConcurrentSlotOptions(), (slotVal: number) => {
+                      Button(
+                        slotVal === 0
+                          ? tr(
+                              `自动（${getRecommendedConcurrentSlots(this.hostCap!)} 台）`,
+                              `Auto (${getRecommendedConcurrentSlots(this.hostCap!)})`,
+                              this.appLang
+                            )
+                          : tr(`${slotVal} 台`, `${slotVal}`, this.appLang),
+                        { type: ButtonType.Capsule }
+                      )
+                        .height(ControlSize.BTN_SM)
+                        .padding({ left: Spacing.MD, right: Spacing.MD })
+                        .fontSize(FontSize.CAPTION)
+                        .fontWeight(this.maxConcurrentOverride === slotVal ? FontWeight.Medium : FontWeight.Regular)
+                        .fontColor(
+                          this.maxConcurrentOverride === slotVal
+                            ? $r('sys.color.font_emphasize')
+                            : $r('sys.color.font_secondary')
+                        )
+                        .backgroundColor(
+                          this.maxConcurrentOverride === slotVal
+                            ? $r('sys.color.comp_emphasize_tertiary')
+                            : $r('sys.color.comp_background_tertiary')
+                        )
+                        .hoverEffect(HoverEffect.Highlight)
+                        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.96 })
+                        .onClick(() => {
+                          this.animateSelect(() => { this.maxConcurrentOverride = slotVal; });
+                        })
+                    }, (slotVal: number): string => `max_conc_${slotVal}_${this.maxConcurrentOverride === slotVal ? 1 : 0}_${this.appLang}`)
+                  }
+                  .width('100%')
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+              }
+
               Text(tr(
-                '系统会根据当前已运行设备的内存分配动态校验剩余空间，防止同时运行多台设备时超出硬件承载上限。',
-                'Memory headroom is checked dynamically against running devices to prevent exceeding host hardware limits.',
+                '支持手动调整同时运行上限；实际启动时仍会动态校验安全内存配额与 1 GB 实时可用内存底线，防止同时运行多台设备时超出硬件承载上限。',
+                'You can adjust the concurrent device limit manually; launches still enforce the safe RAM budget and 1 GB live free-memory floor to keep the system stable.',
                 this.appLang
               ))
                 .fontSize(FontSize.MICRO)

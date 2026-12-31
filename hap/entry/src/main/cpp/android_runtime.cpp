@@ -1281,6 +1281,56 @@ int RestoreBionicVirtualSymlinks(const std::string& ownerDbPath,
     return realSymlinks + virtualSymlinks;
 }
 
+bool SetGuestProperty(const std::string& propSockPath,
+                      const std::string& name,
+                      const std::string& value) {
+    if (propSockPath.empty() || name.empty() || name.size() >= 256 || value.size() >= 1024) {
+        return false;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    struct timeval tv = { 1, 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_un addr = {};
+    addr.sun_family = AF_UNIX;
+    if (propSockPath.size() >= sizeof(addr.sun_path)) {
+        close(fd);
+        return false;
+    }
+    std::memcpy(addr.sun_path, propSockPath.c_str(), propSockPath.size() + 1);
+    if (connect(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) != 0) {
+        close(fd);
+        return false;
+    }
+    auto writeExact = [&](const void* buf, size_t n) -> bool {
+        const auto* p = static_cast<const uint8_t*>(buf);
+        size_t done = 0;
+        while (done < n) {
+            ssize_t w = write(fd, p + done, n - done);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) return false;
+            done += static_cast<size_t>(w);
+        }
+        return true;
+    };
+    const uint32_t cmd = 0x00020001u; // PROP_MSG_SETPROP2
+    const uint32_t nlen = static_cast<uint32_t>(name.size());
+    const uint32_t vlen = static_cast<uint32_t>(value.size());
+    bool ok = writeExact(&cmd, 4) &&
+              writeExact(&nlen, 4) &&
+              writeExact(name.data(), nlen) &&
+              writeExact(&vlen, 4) &&
+              (vlen == 0 || writeExact(value.data(), vlen));
+    uint32_t resp = 1u;
+    if (ok) {
+        ssize_t r = read(fd, &resp, 4);
+        ok = (r == 4 && resp == 0u);
+    }
+    close(fd);
+    return ok;
+}
+
 void ChmodTreeOpen(const std::string& root, mode_t dirMode, mode_t fileMode) {
     struct stat st = {};
     if (lstat(root.c_str(), &st) != 0) return;
@@ -5358,14 +5408,23 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     deviceProps += "media.settings.xml=/vendor/etc/svbox_media_profiles.xml\n";
     deviceProps += "vendor.bt.rootcanal_mac_address=" + btMac + "\n";
     const std::string overrideProp = runBase_ + "/override.prop";
+    const bool useAngleEs32 =
+        useGfx && useVk && !svbox_phone::ShouldUseSignedHspNative() &&
+        FileExists(rootfs_ + "/vendor/lib64/egl/libEGL_angle.so") &&
+        FileExists(rootfs_ + "/vendor/lib64/egl/libGLESv2_angle.so");
     std::string gpuProps;
     if (useGfx) {
         gpuProps =
             "ro.hardware.egl=emulation\n"
+            // Always reset persist.graphics.egl before SurfaceFlinger boots so
+            // SurfaceFlinger keeps libEGL_emulation.so (no /dev/goldfish_sync
+            // native-fence stall), then switch apps to ANGLE-on-Vulkan ES 3.2
+            // right before Zygote spawns.
+            "persist.graphics.egl=\n"
             "ro.hardware.gralloc=ranchu\n"
             "ro.hardware.hwcomposer=ranchu\n"
             "ro.hardware.vulkan=" + std::string(useVk ? "ranchu" : "pastel") + "\n"
-            "ro.opengles.version=196609\n"
+            "ro.opengles.version=" + std::string(useAngleEs32 ? "196610" : "196609") + "\n"
             // Keep Android 2D HWUI on skiagl (matching SurfaceFlinger renderengine=gles)
             // even in Vulkan GPU mode: 3D apps/games still use ro.hardware.vulkan=ranchu,
             // while WebViewFunctor::drawGl avoids the GLES<->Vulkan AHardwareBuffer
@@ -7049,6 +7108,19 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             if (u32fd >= 0) ownedFds_.push_back(u32fd);
         }
         ForgetOwnerDbTree(dataBase_ + "/owner.db", { sockDir, propDir });
+
+        // Enable ANGLE-on-Vulkan OpenGL ES 3.2 for Zygote and all Android apps
+        // once SurfaceFlinger has completed RenderEngine init on libEGL_emulation.so
+        // (avoids SurfaceFlinger eglDupNativeFenceFDANDROID timeout without /dev/goldfish_sync).
+        if (useAngleEs32) {
+            WaitForConditionMs(2000, []() { return GfxstreamBridge::Instance().FrameCount() > 0; });
+            if (SetGuestProperty(sockDir + "/property_service", "persist.graphics.egl", "angle")) {
+                logLine("Enabled ANGLE-on-Vulkan OpenGL ES 3.2 for Android apps (frames=" +
+                        std::to_string(GfxstreamBridge::Instance().FrameCount()) + ")");
+            } else {
+                logLine("WARN: failed to set persist.graphics.egl=angle; apps will stay on emulation ES 3.1");
+            }
+        }
 
         // Keep adaptive contract (EXPERIENCE_LOG §11.10): system daemons keep inline-patch speed
         // while zygote64 and all forked Android apps run with --no-inline-patch (pure seccomp,

@@ -1301,6 +1301,33 @@ extern "C" int ReserveSvboxExecVaWindows(char* conflictOut, size_t conflictCap) 
         long mr = RawSyscall(kNrMmap, static_cast<long>(base), static_cast<long>(len),
                              PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | kMapFixedNoreplace,
                              -1, 0);
+        // HarmonyOS 6.1.0 (API 23) and older HongMeng kernels reject MAP_FIXED_NOREPLACE
+        // (0x100000) with -ENOSYS (-38) / -EINVAL / -EOPNOTSUPP. Fall back safely:
+        // verify /proc/self/maps has zero overlap first, try hint-only mmap, and only
+        // escalate to MAP_FIXED after re-confirming the range is still completely free.
+        if (mr == -ENOSYS || mr == -EINVAL || mr == -EOPNOTSUPP) {
+            if (!FindAnyOverlap(base, base + len, conflictOut, conflictCap)) {
+                long hintMr = RawSyscall(kNrMmap, static_cast<long>(base), static_cast<long>(len),
+                                         PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS,
+                                         -1, 0);
+                if (static_cast<uint64_t>(hintMr) == base) {
+                    mr = hintMr;
+                } else {
+                    if (!(hintMr < 0 && hintMr > -4096)) {
+                        RawSyscall(kNrMunmap, hintMr, static_cast<long>(len));
+                    }
+                    if (!FindAnyOverlap(base, base + len, conflictOut, conflictCap)) {
+                        mr = RawSyscall(kNrMmap, static_cast<long>(base), static_cast<long>(len),
+                                        PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                                        -1, 0);
+                    } else {
+                        mr = -EEXIST;
+                    }
+                }
+            } else {
+                mr = -EEXIST;
+            }
+        }
         g_svboxVaWinLastMr[w] = mr;
         if (static_cast<uint64_t>(mr) == base) {
             __atomic_store_n(&g_svboxVaWinReserved[w], 1, __ATOMIC_RELEASE);

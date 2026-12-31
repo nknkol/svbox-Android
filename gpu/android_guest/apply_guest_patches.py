@@ -2350,5 +2350,272 @@ QemuPipeStream::QemuPipeStream(QEMU_PIPE_HANDLE sock, size_t bufSize) :
 \tif (useChecksum) checksumCalculator->addBuffer(buf, ptr-buf);""",
     )
 
+    # Support Android 14 deferred swapchain gralloc buffer bind in vkBindImageMemory2/KHR
+    # (VK_ANDROID_native_buffer v7): libvulkan passes memory == VK_NULL_HANDLE with
+    # VkNativeBufferANDROID in pBindInfos[i].pNext (used by ANGLE-on-Vulkan swapchains).
+    # Unwrap buffer_handle_t -> host ColorBuffer uint32_t handle and forward to host
+    # VkDecoderGlobalState::performBindImageMemoryDeferredAhb().
+    patch_file(
+        "system/vulkan_enc/ResourceTracker.cpp",
+        """    VkResult on_vkBindImageMemory2(
+        void* context, VkResult,
+        VkDevice device, uint32_t bindingCount, const VkBindImageMemoryInfo* pBindInfos) {
+        VkEncoder* enc = (VkEncoder*)context;
+        // Do not forward calls with invalid handles to host.
+        if (!pBindInfos ||
+            info_VkDeviceMemory.find(pBindInfos->memory) ==
+                info_VkDeviceMemory.end() ||
+            info_VkImage.find(pBindInfos->image) == info_VkImage.end()) {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        VkResult res = enc->vkBindImageMemory2(device, bindingCount, pBindInfos, true /* do lock */);
+        if (res == VK_SUCCESS) {
+            AutoLock<RecursiveLock> lock(mLock);
+            for (uint32_t i = 0; i < bindingCount; ++i) {
+                trackBindImageMemoryLocked(
+                    pBindInfos[i].image, pBindInfos[i].memory, pBindInfos[i].memoryOffset);
+            }
+        }
+        return res;
+    }
+
+    VkResult on_vkBindImageMemory2KHR(
+        void* context, VkResult,
+        VkDevice device, uint32_t bindingCount, const VkBindImageMemoryInfo* pBindInfos) {
+        VkEncoder* enc = (VkEncoder*)context;
+        // Do not forward calls with invalid handles to host.
+        if (!pBindInfos ||
+            info_VkDeviceMemory.find(pBindInfos->memory) ==
+                info_VkDeviceMemory.end() ||
+            info_VkImage.find(pBindInfos->image) == info_VkImage.end()) {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        VkResult res = enc->vkBindImageMemory2KHR(device, bindingCount, pBindInfos, true /* do lock */);
+        if (res == VK_SUCCESS) {
+            AutoLock<RecursiveLock> lock(mLock);
+            for (uint32_t i = 0; i < bindingCount; ++i) {
+                trackBindImageMemoryLocked(
+                    pBindInfos[i].image, pBindInfos[i].memory, pBindInfos[i].memoryOffset);
+            }
+        }
+        return res;
+    }""",
+        """    VkResult on_vkBindImageMemory2Common(
+        VkEncoder* enc, bool isKhr,
+        VkDevice device, uint32_t bindingCount, const VkBindImageMemoryInfo* pBindInfos) {
+        if (!pBindInfos || bindingCount == 0) {
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        bool hasDeferredAnb = false;
+        std::vector<VkBindImageMemoryInfo> localBindInfos(pBindInfos, pBindInfos + bindingCount);
+        std::vector<VkNativeBufferANDROID> localAnbs(bindingCount);
+        std::vector<uint32_t> hostHandles(bindingCount, 0);
+        for (uint32_t i = 0; i < bindingCount; ++i) {
+            if (info_VkImage.find(pBindInfos[i].image) == info_VkImage.end()) {
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+            const VkNativeBufferANDROID* anb = nullptr;
+            for (const auto* pn = reinterpret_cast<const vk_struct_common*>(pBindInfos[i].pNext);
+                 pn != nullptr;
+                 pn = reinterpret_cast<const vk_struct_common*>(pn->pNext)) {
+                if (pn->sType == VK_STRUCTURE_TYPE_NATIVE_BUFFER_ANDROID) {
+                    anb = reinterpret_cast<const VkNativeBufferANDROID*>(pn);
+                    break;
+                }
+            }
+            if (anb && pBindInfos[i].memory == VK_NULL_HANDLE) {
+                hasDeferredAnb = true;
+                localAnbs[i] = *anb;
+                localAnbs[i].pNext = nullptr;
+                if (anb->handle) {
+                    hostHandles[i] =
+                        ResourceTracker::threadingCallbacks.hostConnectionGetFunc()->
+                            grallocHelper()->getHostHandle(
+                                (const native_handle_t*)anb->handle);
+                    localAnbs[i].handle =
+                        reinterpret_cast<decltype(localAnbs[i].handle)>(&hostHandles[i]);
+                }
+                localBindInfos[i].pNext = &localAnbs[i];
+                continue;
+            }
+#endif
+            if (info_VkDeviceMemory.find(pBindInfos[i].memory) == info_VkDeviceMemory.end()) {
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+        }
+        const VkBindImageMemoryInfo* sendInfos =
+            hasDeferredAnb ? localBindInfos.data() : pBindInfos;
+        VkResult res = isKhr
+            ? enc->vkBindImageMemory2KHR(device, bindingCount, sendInfos, true /* do lock */)
+            : enc->vkBindImageMemory2(device, bindingCount, sendInfos, true /* do lock */);
+        if (res == VK_SUCCESS) {
+            AutoLock<RecursiveLock> lock(mLock);
+            for (uint32_t i = 0; i < bindingCount; ++i) {
+                if (pBindInfos[i].memory != VK_NULL_HANDLE) {
+                    trackBindImageMemoryLocked(
+                        pBindInfos[i].image, pBindInfos[i].memory, pBindInfos[i].memoryOffset);
+                }
+            }
+        }
+        return res;
+    }
+
+    VkResult on_vkBindImageMemory2(
+        void* context, VkResult,
+        VkDevice device, uint32_t bindingCount, const VkBindImageMemoryInfo* pBindInfos) {
+        return on_vkBindImageMemory2Common((VkEncoder*)context, false, device, bindingCount, pBindInfos);
+    }
+
+    VkResult on_vkBindImageMemory2KHR(
+        void* context, VkResult,
+        VkDevice device, uint32_t bindingCount, const VkBindImageMemoryInfo* pBindInfos) {
+        return on_vkBindImageMemory2Common((VkEncoder*)context, true, device, bindingCount, pBindInfos);
+    }""",
+    )
+
+    # Restore zero-copy SHM fast-path (kSvboxShmFlag = 1ULL << 63) in VkEncoder::vkFlushMappedMemoryRanges
+    # paired with host VkDecoder.cpp svbox_shm_copy_from().
+    patch_file(
+        "system/vulkan_enc/VkEncoder.cpp",
+        """            if (!hostPtr) { stream->write(&streamSize, sizeof(uint64_t)); continue; };
+            streamSize = actualSize;
+            stream->write(&streamSize, sizeof(uint64_t));
+            uint8_t* targetRange = hostPtr + offset;
+            stream->write(targetRange, actualSize);""",
+        """            if (!hostPtr) { stream->write(&streamSize, sizeof(uint64_t)); continue; };
+            constexpr uint64_t kSvboxShmFlag = (1ULL << 63);
+            uint64_t shmId = 0, shmBaseOff = 0;
+            if (actualSize >= 4096 && sResourceTracker->getShmInfo(memory, &shmId, &shmBaseOff)) {
+                streamSize = kSvboxShmFlag | static_cast<uint64_t>(actualSize);
+                uint64_t shmOff = shmBaseOff + static_cast<uint64_t>(offset);
+                stream->write(&streamSize, sizeof(uint64_t));
+                stream->write(&shmId, sizeof(uint64_t));
+                stream->write(&shmOff, sizeof(uint64_t));
+            } else {
+                streamSize = actualSize;
+                stream->write(&streamSize, sizeof(uint64_t));
+                uint8_t* targetRange = hostPtr + offset;
+                stream->write(targetRange, actualSize);
+            }""",
+    )
+
+    # Retire pending present submit (wsem>0 && ssem>0) before ANGLE's checkCompletedCommands()
+    # polls vkGetFenceStatus() right before QSRI, preventing ANGLE from ghosting GPU-written
+    # compute/cloth SSBOs over non-unified RPC memory (cleared on QSRI/reset/destroy so Native
+    # Vulkan apps never stall).
+    patch_file(
+        "system/vulkan_enc/ResourceTracker.cpp",
+        """    std::unordered_map<VkDevice, uint64_t> mDeviceLastFencePollNs;
+    uint32_t mMappedCoherentCount = 0;""",
+        """    std::unordered_map<VkDevice, uint64_t> mDeviceLastFencePollNs;
+    std::unordered_map<VkDevice, VkFence> mPendingPresentFence;
+    uint32_t mMappedCoherentCount = 0;""",
+    )
+    patch_file(
+        "system/vulkan_enc/ResourceTracker.cpp",
+        """    void on_vkDestroyDevice_pre(
+        void* context,
+        VkDevice device,
+        const VkAllocationCallbacks*) {
+
+        AutoLock<RecursiveLock> lock(mLock);
+
+        auto it = info_VkDevice.find(device);""",
+        """    void on_vkDestroyDevice_pre(
+        void* context,
+        VkDevice device,
+        const VkAllocationCallbacks*) {
+
+        AutoLock<RecursiveLock> lock(mLock);
+        mPendingPresentFence.erase(device);
+
+        auto it = info_VkDevice.find(device);""",
+    )
+    patch_file(
+        "system/vulkan_enc/ResourceTracker.cpp",
+        """        for (uint32_t i = 0; i < fenceCount; ++i) {
+            VkFence fence = pFences[i];
+            auto it = info_VkFence.find(fence);""",
+        """        for (uint32_t i = 0; i < fenceCount; ++i) {
+            VkFence fence = pFences[i];
+            for (auto& pkv : mPendingPresentFence) {
+                if (pkv.second == fence) pkv.second = VK_NULL_HANDLE;
+            }
+            auto it = info_VkFence.find(fence);""",
+    )
+    patch_file(
+        "system/vulkan_enc/ResourceTracker.cpp",
+        """    VkResult on_vkGetFenceStatus(
+        void* context, VkResult,
+        VkDevice device, VkFence fence) {
+        struct timespec nowTs{};""",
+        """    VkResult on_vkGetFenceStatus(
+        void* context, VkResult,
+        VkDevice device, VkFence fence) {
+        if (!usingDirectMapping() && context) {
+            VkFence pf = VK_NULL_HANDLE;
+            {
+                AutoLock<RecursiveLock> wLock(mLock);
+                auto pIt = mPendingPresentFence.find(device);
+                if (pIt != mPendingPresentFence.end() && pIt->second != VK_NULL_HANDLE) {
+                    pf = pIt->second;
+                    pIt->second = VK_NULL_HANDLE;
+                }
+            }
+            if (pf != VK_NULL_HANDLE) {
+                VkEncoder* wEnc = (VkEncoder*)context;
+                VkResult wr = wEnc->vkWaitForFences(
+                    device, 1, &pf, VK_TRUE, 5000000000ULL, true /* do lock */);
+                if (wr == VK_SUCCESS) {
+                    AutoLock<RecursiveLock> cLock(mLock);
+                    auto fit = info_VkFence.find(pf);
+                    if (fit != info_VkFence.end()) {
+                        fit->second.signaledCached = true;
+                        fit->second.lastNotReadyNs = 0;
+                    }
+                }
+            }
+        }
+        struct timespec nowTs{};""",
+    )
+    patch_file(
+        "system/vulkan_enc/ResourceTracker.cpp",
+        """        lock.lock();
+        int externalFenceFdToSignal = -1;""",
+        """        lock.lock();
+        if (!usingDirectMapping() && fence != VK_NULL_HANDLE) {
+            uint32_t totalWsem = 0, totalSsem = 0;
+            for (uint32_t si = 0; si < submitCount; ++si) {
+                totalWsem += pSubmits[si].waitSemaphoreCount;
+                totalSsem += pSubmits[si].signalSemaphoreCount;
+            }
+            if (totalWsem > 0 && totalSsem > 0) {
+                auto qItP = info_VkQueue.find(queue);
+                if (qItP != info_VkQueue.end()) {
+                    mPendingPresentFence[qItP->second.device] = fence;
+                }
+            }
+        }
+        int externalFenceFdToSignal = -1;""",
+    )
+    patch_file(
+        "system/vulkan_enc/ResourceTracker.cpp",
+        """        if (!mFeatureInfo->hasVulkanAsyncQsri) {
+            return enc->vkQueueSignalReleaseImageANDROID(queue, waitSemaphoreCount, pWaitSemaphores, image, pNativeFenceFd, true /* lock */);
+        }""",
+        """        {
+            AutoLock<RecursiveLock> pLock(mLock);
+            auto qItQ = info_VkQueue.find(queue);
+            if (qItQ != info_VkQueue.end()) {
+                mPendingPresentFence.erase(qItQ->second.device);
+            }
+        }
+
+        if (!mFeatureInfo->hasVulkanAsyncQsri) {
+            return enc->vkQueueSignalReleaseImageANDROID(queue, waitSemaphoreCount, pWaitSemaphores, image, pNativeFenceFd, true /* lock */);
+        }""",
+    )
+
 if __name__ == "__main__":
     main()

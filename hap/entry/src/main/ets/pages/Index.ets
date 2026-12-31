@@ -40,6 +40,7 @@ import {
   DeviceFormFactor,
   formatExecutionTierBadge,
   formatMbToGb,
+  formatPerfTierLabel,
   getDeviceFormFactor,
   getHostCapability,
   getMaxConcurrentSlots,
@@ -468,11 +469,11 @@ struct Index {
   }
 
   private checkBudgetBeforeStart(inst: DeviceInstance): boolean {
-    if (supportsConcurrentRunning()) {
-      this.refreshRunningInstances();
-    }
     const cap: HostCapabilityInfo = getHostCapability(this.getSandboxFilesDir());
     this.hostCap = cap;
+    if (supportsConcurrentRunning(cap)) {
+      this.refreshRunningInstances();
+    }
     const runningList: RunningMemSummary[] = this.buildRunningMemSummaries();
     const res: MemoryBudgetCheckResult = checkLaunchMemoryBudget(runningList, inst.memLimitMb, cap);
     if (!res.allowed) {
@@ -821,7 +822,7 @@ struct Index {
       notificationBridge.setEnabled(this.globalSettings.bridgeNotifications !== false);
 
       // On mobile phone (not tablet), land on devices list unless offline apps exist and fusion mode is bound
-      if (!supportsConcurrentRunning() && !AppStorage.get<string>('autoStart') && this.appList.length > 0 && this.globalSettings.fusionDeviceId.length > 0) {
+      if (isPhoneStandaloneOnlyMode(this.hostCap) && !AppStorage.get<string>('autoStart') && this.appList.length > 0 && this.globalSettings.fusionDeviceId.length > 0) {
         this.activeNav = 'apps';
       }
 
@@ -1765,8 +1766,10 @@ struct Index {
       return;
     }
 
-    // 2. Single-container mobile platforms (Phone / Foldable) require stopping existing container first
-    if (!supportsConcurrentRunning() && this.daemonStatuses.length > 0) {
+    // 2. Single-container configurations (effective max concurrent slots <= 1) prompt to switch
+    const curCap: HostCapabilityInfo = this.hostCap ?? getHostCapability(this.getSandboxFilesDir());
+    this.hostCap = curCap;
+    if (getMaxConcurrentSlots(curCap, this.globalSettings.maxConcurrentOverride) <= 1 && this.daemonStatuses.length > 0) {
       const runningId: string = this.daemonStatuses[0].instanceId;
       const runningInst: DeviceInstance | undefined = this.getInstanceById(runningId);
       const curName: string = runningInst ? runningInst.name : tr('当前设备', 'Current device', this.appLang);
@@ -1899,7 +1902,7 @@ struct Index {
   private batchStartSelected(): void {
     const ids: string[] = this.selectedIds.slice();
     if (ids.length === 0) return;
-    if (!supportsConcurrentRunning()) {
+    if (!supportsConcurrentRunning(this.hostCap)) {
       const first: DeviceInstance | undefined = this.getInstanceById(ids[0]);
       if (first) this.startDeviceInstance(first, 'full');
       return;
@@ -5475,8 +5478,8 @@ struct Index {
 
             if (this.bp === 'lg' && this.hostCap) {
               Text(tr(
-                `本机预估性能 · 可同时运行 ${getMaxConcurrentSlots(this.hostCap)} 台 · 安全配额 ${formatMbToGb(this.hostCap.safeMemBudgetMb)}`,
-                `Host Capacity · Up to ${getMaxConcurrentSlots(this.hostCap)} devices · Safe RAM ${formatMbToGb(this.hostCap.safeMemBudgetMb)}`,
+                `${formatPerfTierLabel(this.hostCap.perfTier, this.appLang)} · 可同时运行 ${getMaxConcurrentSlots(this.hostCap, this.globalSettings.maxConcurrentOverride)} 台 · 安全配额 ${formatMbToGb(this.hostCap.safeMemBudgetMb)}`,
+                `${formatPerfTierLabel(this.hostCap.perfTier, this.appLang)} · Up to ${getMaxConcurrentSlots(this.hostCap, this.globalSettings.maxConcurrentOverride)} devices · Safe RAM ${formatMbToGb(this.hostCap.safeMemBudgetMb)}`,
                 this.appLang
               ))
                 .fontSize(FontSize.MICRO)

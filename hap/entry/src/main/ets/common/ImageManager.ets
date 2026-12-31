@@ -527,7 +527,7 @@ class ImageManagerService {
     const req: http.HttpRequest = http.createHttp();
     this.activeReq = req;
     const reqHeaders: Record<string, string> = {};
-    reqHeaders['User-Agent'] = 'svbox-android/0.2.6 (HarmonyOS)';
+    reqHeaders['User-Agent'] = 'svbox-android/0.2.7 (HarmonyOS)';
     const keys: string[] = Object.keys(headers);
     for (let i: number = 0; i < keys.length; i++) {
       const k: string = keys[i];
@@ -621,7 +621,7 @@ class ImageManagerService {
     let httpCode: number = 0;
     try {
       const reqHeaders: Record<string, string> = {};
-      reqHeaders['User-Agent'] = 'svbox-android/0.2.6 (HarmonyOS)';
+      reqHeaders['User-Agent'] = 'svbox-android/0.2.7 (HarmonyOS)';
       if (headers) {
         const hKeys: string[] = Object.keys(headers);
         for (let i: number = 0; i < hKeys.length; i++) {

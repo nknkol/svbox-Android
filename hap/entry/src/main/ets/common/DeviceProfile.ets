@@ -33,6 +33,7 @@ export interface MemoryBudgetCheckResult {
 let cachedFoldable: boolean | undefined = undefined;
 let cachedPhoneTargetBuild: boolean | undefined = undefined;
 let cachedWcmAvailable: boolean | undefined = undefined;
+let cachedHostCap: HostCapabilityInfo | undefined = undefined;
 
 /**
  * Returns true when the current build has WCM (ALLOW_WRITABLE_CODE_MEMORY) active
@@ -95,7 +96,7 @@ export function supportsFreeformAppWindow(cap?: HostCapabilityInfo | null): bool
  * Disabled in Phone Mode so devices always open in Traditional Emulator Standalone Window.
  */
 export function supportsMultiOpenWall(cap?: HostCapabilityInfo | null): boolean {
-  return supportsConcurrentRunning() && !isPhoneStandaloneOnlyMode(cap);
+  return supportsConcurrentRunning(cap) && !isPhoneStandaloneOnlyMode(cap);
 }
 
 function detectIsFoldable(): boolean {
@@ -195,10 +196,15 @@ export function supportsMultiInstance(): boolean {
 }
 
 /**
- * Only PC and Tablet allow running multiple containers concurrently.
- * Phone and Foldable run at most 1 container simultaneously (thermal/memory guard).
+ * Whether the current host configuration allows running multiple containers concurrently.
+ * Evaluated dynamically from host RAM/tier and optional user override (`maxConcurrentOverride`),
+ * so high-RAM phones/foldables (e.g. 12 GB / 16 GB) are no longer hard-locked to 1 container.
  */
-export function supportsConcurrentRunning(): boolean {
+export function supportsConcurrentRunning(cap?: HostCapabilityInfo | null): boolean {
+  const effectiveCap: HostCapabilityInfo | undefined = (cap ?? cachedHostCap) ?? undefined;
+  if (effectiveCap) {
+    return getMaxConcurrentSlots(effectiveCap) > 1;
+  }
   const form: DeviceFormFactor = getDeviceFormFactor();
   return form === 'pc' || form === 'tablet';
 }
@@ -271,6 +277,7 @@ export function getHostCapability(filesDir: string): HostCapabilityInfo {
       cachedWcmAvailable = cap.wcmAvailable === true;
       AppStorage.setOrCreate<boolean>('wcmAvailable', cachedWcmAvailable);
     }
+    cachedHostCap = cap;
     return cap;
   } catch (_e) {
     return {
@@ -291,7 +298,19 @@ export function getHostCapability(filesDir: string): HostCapabilityInfo {
   }
 }
 
-export function formatPerfTierLabel(_tier: string, lang?: string): string {
+export function formatPerfTierLabel(tier: string, lang?: string): string {
+  if (tier === 'flagship') {
+    return tr('旗舰级', 'Flagship', lang);
+  }
+  if (tier === 'high') {
+    return tr('高性能', 'High', lang);
+  }
+  if (tier === 'standard') {
+    return tr('标准级', 'Standard', lang);
+  }
+  if (tier === 'basic') {
+    return tr('基础级', 'Basic', lang);
+  }
   return tr('本机预估性能', 'Estimated Host Performance', lang);
 }
 
@@ -316,14 +335,30 @@ export function formatExecutionTierBadge(cap: HostCapabilityInfo | null | undefi
 }
 
 /**
- * Maximum concurrent running containers allowed for the current form factor
- * and probed host RAM.
- * - Entry 8 GB HarmonyOS Tablet baseline: 3 concurrent slots (gated by dynamic RAM budget).
- * - Phone / Foldable: strictly 1 running container at a time.
+ * Recommended concurrent running containers derived from form factor, host RAM,
+ * and hardware performance tier:
+ * - Phone / Foldable: 16 GB+ -> 3 (flagship/high) or 2; 12 GB -> 2; <12 GB -> 1.
+ * - Tablet: 16 GB+ -> 5; 12 GB -> 4; baseline -> 3.
+ * - PC (2in1): 24 GB+ -> 8; 16 GB+ -> 5; baseline -> 3.
  */
-export function getMaxConcurrentSlots(cap: HostCapabilityInfo): number {
+export function getRecommendedConcurrentSlots(cap: HostCapabilityInfo): number {
   const form: DeviceFormFactor = getDeviceFormFactor();
-  if (form === 'phone' || form === 'foldable') {
+  if (form === 'phone') {
+    if (cap.memTotalMb >= 15360) {
+      return (cap.perfTier === 'flagship' || cap.perfTier === 'high') ? 3 : 2;
+    }
+    if (cap.memTotalMb >= 11264) {
+      return 2;
+    }
+    return 1;
+  }
+  if (form === 'foldable') {
+    if (cap.memTotalMb >= 15360) {
+      return 3;
+    }
+    if (cap.memTotalMb >= 11264) {
+      return 2;
+    }
     return 1;
   }
   if (form === 'tablet') {
@@ -335,6 +370,42 @@ export function getMaxConcurrentSlots(cap: HostCapabilityInfo): number {
   if (cap.memTotalMb >= 23552) return 8;
   if (cap.memTotalMb >= 15360) return 5;
   return 3;
+}
+
+/**
+ * Upper safety ceiling for user-adjustable concurrent slots.
+ * Even when raised manually, launches remain guarded by `safeMemBudgetMb`
+ * and the 1 GB live available-RAM floor in `checkLaunchMemoryBudget()`.
+ */
+export function getHardMaxConcurrentSlots(cap: HostCapabilityInfo): number {
+  const form: DeviceFormFactor = getDeviceFormFactor();
+  if (form === 'phone' || form === 'foldable') {
+    if (cap.memTotalMb >= 11264) return 4;
+    if (cap.memTotalMb >= 7168) return 2;
+    return 1;
+  }
+  if (form === 'tablet') {
+    return 6;
+  }
+  return 8;
+}
+
+/**
+ * Effective maximum concurrent running containers allowed for the current host,
+ * honoring user override (`maxConcurrentOverride > 0`, clamped to 1..hardMax).
+ */
+export function getMaxConcurrentSlots(cap: HostCapabilityInfo, overrideSlots?: number): number {
+  const rec: number = getRecommendedConcurrentSlots(cap);
+  const hardMax: number = getHardMaxConcurrentSlots(cap);
+  const rawOverride: number = overrideSlots !== undefined
+    ? overrideSlots
+    : (AppStorage.get<number>('maxConcurrentOverride') ?? 0);
+  if (rawOverride > 0) {
+    const floored: number = Math.floor(rawOverride);
+    if (floored < 1) return 1;
+    return floored > hardMax ? hardMax : floored;
+  }
+  return rec;
 }
 
 export function formatMbToGb(mb: number): string {

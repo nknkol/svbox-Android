@@ -150,6 +150,7 @@ export interface GlobalSettings {
   autoSyncGallery?: boolean;        // 自动将 Android 截图/相册新图写入鸿蒙相册 (WRITE_IMAGEVIDEO)
   enableSafBridge?: boolean;        // 劫持 Android 系统文件/图库选择器桥接到鸿蒙原生 Picker
   customMounts?: PersistedMountEntry[]; // PC/平板任意目录持久化挂载
+  maxConcurrentOverride?: number;   // 0=自动（按本机性能评估推荐），>=1 为用户手动同时运行上限
 }
 
 interface PersistedStateV2 {
@@ -180,6 +181,7 @@ export function defaultGlobalSettings(): GlobalSettings {
     autoSyncGallery: false,
     enableSafBridge: true,
     customMounts: [],
+    maxConcurrentOverride: 0,
   };
 }
 
@@ -462,8 +464,12 @@ class InstanceManagerStore {
                 autoSyncGallery: parsed.globalSettings.autoSyncGallery === true,
                 enableSafBridge: parsed.globalSettings.enableSafBridge !== false,
                 customMounts: Array.isArray(parsed.globalSettings.customMounts) ? parsed.globalSettings.customMounts : [],
+                maxConcurrentOverride: typeof parsed.globalSettings.maxConcurrentOverride === 'number'
+                  ? Math.max(0, Math.floor(parsed.globalSettings.maxConcurrentOverride))
+                  : 0,
               };
             }
+            AppStorage.setOrCreate<number>('maxConcurrentOverride', this.settings.maxConcurrentOverride ?? 0);
             initAppLang(this.settings.language);
             this.syncFusionRunModes();
             return;
@@ -476,6 +482,7 @@ class InstanceManagerStore {
     this.instances = [primary];
     this.nextIndex = 1;
     this.settings = defaultGlobalSettings();
+    AppStorage.setOrCreate<number>('maxConcurrentOverride', 0);
     this.settings.fusionDeviceId = primary.runMode === 'multiwindow' ? primary.id : '';
     this.syncFusionRunModes();
     this.persist();
@@ -774,12 +781,16 @@ class InstanceManagerStore {
       autoSyncGallery: this.settings.autoSyncGallery === true,
       enableSafBridge: this.settings.enableSafBridge !== false,
       customMounts: Array.isArray(this.settings.customMounts) ? this.settings.customMounts.slice() : [],
+      maxConcurrentOverride: this.settings.maxConcurrentOverride ?? 0,
     };
   }
 
   public saveGlobalSettings(filesDir: string, next: GlobalSettings): void {
     this.ensureLoaded(filesDir);
     const nextLang: string = normalizeLangPref(next.language);
+    const nextMaxConcurrent: number = typeof next.maxConcurrentOverride === 'number'
+      ? Math.max(0, Math.floor(next.maxConcurrentOverride))
+      : 0;
     this.settings = {
       autoBootDefault: next.autoBootDefault,
       batchStartIntervalSec: next.batchStartIntervalSec,
@@ -800,7 +811,9 @@ class InstanceManagerStore {
       autoSyncGallery: next.autoSyncGallery === true,
       enableSafBridge: next.enableSafBridge !== false,
       customMounts: Array.isArray(next.customMounts) ? next.customMounts.slice() : [],
+      maxConcurrentOverride: nextMaxConcurrent,
     };
+    AppStorage.setOrCreate<number>('maxConcurrentOverride', nextMaxConcurrent);
     initAppLang(nextLang);
     syncExtraMountsConfig(filesDir, this.settings);
     this.syncFusionRunModes();
