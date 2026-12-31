@@ -66,6 +66,11 @@ def main() -> None:
     if not os.path.exists(llvm_readelf):
         llvm_readelf = shutil.which("llvm-readelf") or shutil.which("readelf") or ""
 
+    # Rebuild built-in no-ptrace Zygisk (libsvbox_zygisk.so + svbox-zygiskd)
+    zygisk_build = os.path.join(repo, "zygisk", "build.py")
+    if os.path.exists(zygisk_build):
+        subprocess.run([sys.executable, zygisk_build], check=True)
+
     qemu_arm_bin = os.path.join(repo, "third_party_build", "qemu-arm-static")
     guest_bins = [
         (os.path.join(repo, "audio_hal", "audio.primary.svbox.so"), "bin/audio.primary.svbox.so", 0o644),
@@ -75,6 +80,9 @@ def main() -> None:
         (os.path.join(repo, "sensors_hal", "svbox-sensors-service"), "bin/svbox-sensors-service", 0o755),
         (os.path.join(repo, "wm_agent", "libsvbox_wm_jni.so"), "bin/libsvbox_wm_jni.so", 0o755),
         (os.path.join(repo, "wm_agent", "svbox-wm-agent.jar"), "bin/svbox-wm-agent.jar", 0o644),
+        (os.path.join(repo, "wifi_service", "svbox-wifi-service.jar"), "bin/svbox-wifi-service.jar", 0o644),
+        (os.path.join(repo, "zygisk", "libsvbox_zygisk.so"), "bin/libsvbox_zygisk.so", 0o644),
+        (os.path.join(repo, "zygisk", "svbox-zygiskd"), "bin/svbox-zygiskd", 0o755),
         (os.path.join(repo, "ime_bridge", "SvboxHostIme.apk"), "bin/SvboxHostIme.apk", 0o644),
         (os.path.join(repo, "browser", "SvboxBrowser.apk"), "bin/SvboxBrowser.apk", 0o644),
     ]
@@ -141,8 +149,15 @@ def main() -> None:
             "-o", propd_static
         ], env=cc_env, check=True)
 
+        ksu_static = os.path.join(td, "svbox-ksu")
+        subprocess.run([
+            clang, "-O2", "-static",
+            os.path.join(repo, "ksu", "svbox_ksu.c"),
+            "-o", ksu_static
+        ], env=cc_env, check=True)
+
         if llvm_strip:
-            subprocess.run([llvm_strip, binderd_static, net_static, netd_static, propd_static], check=True)
+            subprocess.run([llvm_strip, binderd_static, net_static, netd_static, propd_static, ksu_static], check=True)
 
         static_host_bins = [
             (svbox_bin, "bin/svbox"),
@@ -150,6 +165,7 @@ def main() -> None:
             (netd_static, "bin/svbox-netd"),
             (binderd_static, "bin/svbox-binderd"),
             (propd_static, "bin/svbox-propd"),
+            (ksu_static, "bin/svbox-ksu"),
         ]
         for path, arc in static_host_bins:
             verify_static_et_exec(path, llvm_readelf)

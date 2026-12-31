@@ -1233,10 +1233,10 @@ static void handle_transaction(const struct sv_binder_transaction_data *tr)
             } else {
                 p_i32(&reply, 2);
                 p_str16(&reply, "lo");
-                p_str16(&reply, "eth0");
+                p_str16(&reply, "wlan0");
             }
         } else if (code == TX_INTERFACE_GET_CFG) {
-            char ifname[32] = "eth0";
+            char ifname[32] = "wlan0";
             if (pr.buf && pr_skip_iface_token(&pr) == 0)
                 pr_str16(&pr, ifname, sizeof(ifname));
             const struct sv_net_iface *found = NULL;
@@ -1331,9 +1331,9 @@ static void handle_transaction(const struct sv_binder_transaction_data *tr)
             if (pr.buf && pr_skip_iface_token(&pr) == 0) {
                 char ifname[32] = {0};
                 if (pr_str16(&pr, ifname, sizeof(ifname)) == 0 && ifname[0]) {
-                    /* Preserve eth0's configured static address if NetworkStack resets before re-adding;
+                    /* Preserve primary physical interface (wlan0/eth0) configured address;
                      * only clear dynamically managed interfaces like tun0. */
-                    if (strcmp(ifname, "eth0") != 0) {
+                    if (strcmp(ifname, "eth0") != 0 && strcmp(ifname, "wlan0") != 0) {
                         struct sv_net_ifcfg_req rq;
                         memset(&rq, 0, sizeof(rq));
                         rq.action = SV_IFCFG_CLEAR_ADDRS;

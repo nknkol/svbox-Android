@@ -63,6 +63,7 @@ camera_hal/svbox-camera-service: camera_hal/svbox_camera_service.cpp ohos_bridge
 	RC=$$?; rm -rf "$$TD"; exit $$RC
 
 stage-assets: all
+	@python3 wifi_service/build.py
 	@if [ ! -f ime_bridge/SvboxHostIme.apk ]; then \
 		python3 ime_bridge/build.py; \
 	fi

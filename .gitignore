@@ -13,6 +13,9 @@ gms_layer14/
 binderd/svbox-binderd
 propd/svbox-propd
 netd/svbox-netd
+ksu/svbox-ksu
+zygisk/libsvbox_zygisk.so
+zygisk/svbox-zygiskd
 audio_hal/audio.primary.svbox.so
 audio_hal/audio.primary.svbox.32.so
 audio_hal/svbox-audio-service

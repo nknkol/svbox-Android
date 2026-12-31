@@ -3188,8 +3188,8 @@ export struct DeviceSettingsSheet {
 
         Divider().color($r('sys.color.comp_divider')).opacity(0.35)
         SettingsToggleRow({
-          title: tr('开启 ADB Root 权限', 'Enable ADB Root Access', this.appLang),
-          desc: tr('允许通过 ADB 调试工具获取高级调试权限', 'Allow root-level debugging privileges over ADB', this.appLang),
+          title: tr('开启 Root 权限（KernelSU + 内置 Zygisk）', 'Enable Root Access (KernelSU + Built-in Zygisk)', this.appLang),
+          desc: tr('启用 KernelSU 兼容 Root（支持 KernelSU Manager、模块挂载、未授权隐身）与内置无 ptrace Zygisk（API v4，可直接安装 LSPosed 等模块，请勿再安装 ZygiskNext/ReZygisk）及 ADB Root 调试', 'Enable KernelSU-compatible root (KernelSU Manager, module overlays, stealth) and built-in no-ptrace Zygisk (API v4, e.g. LSPosed; do not install ZygiskNext/ReZygisk) plus ADB root debugging', this.appLang),
           checked: this.draftEnableRoot,
           onToggle: (v: boolean) => { this.draftEnableRoot = v; }
         })

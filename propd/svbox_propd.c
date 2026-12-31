@@ -10,6 +10,8 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <linux/futex.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -19,6 +21,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -245,7 +248,8 @@ static int set_property(const char *name, const char *value)
         cur->prop = pi_off;
     }
 
-    uint32_t old_serial = pi->serial;
+    uint32_t old_serial = __atomic_load_n(&pi->serial, __ATOMIC_RELAXED);
+    uint32_t new_serial = 0;
     if (valuelen >= PROP_VALUE_MAX) {
         /* Long property (Android 8+): store string separately and record offset from pi. */
         uint32_t str_off = 0;
@@ -257,15 +261,27 @@ static int set_property(const char *name, const char *value)
         snprintf(pi->long_property.error_message, sizeof(pi->long_property.error_message),
                  "Must use __system_property_read_callback() to read");
         pi->long_property.offset = str_off - pi_off;
-        pi->serial = PROP_LONG_FLAG | (((old_serial & 0xffffu) + 2u) & 0xffffu);
+        new_serial = PROP_LONG_FLAG | (((old_serial & 0xffffu) + 2u) & 0xffffu);
     } else {
         memcpy(pi->value, value, valuelen + 1);
         uint32_t cnt = ((old_serial & 0xffffu) + 2u) & 0xffffu;
-        pi->serial = (valuelen << 24) | cnt;
+        new_serial = (valuelen << 24) | cnt;
     }
 
-    ((struct prop_area_hdr *)g_default_area)->serial += 2u;
-    ((struct prop_area_hdr *)g_serial_area)->serial += 2u;
+    __atomic_store_n(&pi->serial, new_serial, __ATOMIC_RELEASE);
+    /* Wake cross-process Bionic __system_property_wait() / android::base::WaitForProperty()
+     * listeners (e.g., adbd waiting on persist.adb.tls_server.enable). Must use shared
+     * FUTEX_WAKE (not FUTEX_WAKE_PRIVATE) because property areas are MAP_SHARED across procs. */
+    (void)syscall(SYS_futex, &pi->serial, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+
+    uint32_t *def_serial = &((struct prop_area_hdr *)g_default_area)->serial;
+    __atomic_add_fetch(def_serial, 2u, __ATOMIC_RELEASE);
+    (void)syscall(SYS_futex, def_serial, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+
+    uint32_t *glob_serial = &((struct prop_area_hdr *)g_serial_area)->serial;
+    __atomic_add_fetch(glob_serial, 2u, __ATOMIC_RELEASE);
+    (void)syscall(SYS_futex, glob_serial, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
+
     if (g_verbose)
         fprintf(stderr, "[propd] set %s=%s\n", name, value);
     return 0;
@@ -521,6 +537,7 @@ int main(int argc, char **argv)
     set_property("ro.product.cpu.abilist", "arm64-v8a");
     set_property("ro.product.cpu.abilist64", "arm64-v8a");
     set_property("ro.product.cpu.abilist32", "");
+    set_property("ro.dalvik.vm.native.bridge", "0");
 
     /* Load partition build.prop files first, then saved user persist.* props,
      * then the final override.prop so container invariants remain enforced. */
@@ -534,7 +551,6 @@ int main(int argc, char **argv)
 
     /* Essential container overrides for Android on svbox */
     set_property("ro.property_service.version", "2");
-    set_property("ro.dalvik.vm.native.bridge", "0");
     set_property("ro.crypto.state", "unsupported");
     set_property("sys.boot_completed", "0");
 

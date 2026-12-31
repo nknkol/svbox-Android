@@ -28,11 +28,14 @@
 #include <fstream>
 #include <functional>
 #include <hilog/log.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <netdb.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <sstream>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -306,38 +309,6 @@ void WriteFile(const std::string& path, const std::string& content) {
     }
 }
 
-void WriteEthernetStaticIpConfig(const std::string& path) {
-    // Standard AOSP IpConfigStore v3 binary format (DataOutputStream big-endian)
-    // configuring private LAN static eth0 (192.168.100.15/24, gw 192.168.100.1, dns 223.5.5.5 & 8.8.8.8).
-    std::vector<uint8_t> out;
-    auto putBe32 = [&](uint32_t v) {
-        out.push_back(static_cast<uint8_t>((v >> 24) & 0xffu));
-        out.push_back(static_cast<uint8_t>((v >> 16) & 0xffu));
-        out.push_back(static_cast<uint8_t>((v >> 8) & 0xffu));
-        out.push_back(static_cast<uint8_t>(v & 0xffu));
-    };
-    auto putUtf = [&](const char* s) {
-        uint16_t n = static_cast<uint16_t>(std::strlen(s));
-        out.push_back(static_cast<uint8_t>((n >> 8) & 0xffu));
-        out.push_back(static_cast<uint8_t>(n & 0xffu));
-        out.insert(out.end(), s, s + n);
-    };
-    putBe32(3); // IPCONFIG_FILE_VERSION = 3
-    putUtf("ipAssignment"); putUtf("STATIC");
-    putUtf("linkAddress");  putUtf("192.168.100.15"); putBe32(24);
-    putUtf("gateway");      putBe32(0); putBe32(1); putUtf("192.168.100.1");
-    putUtf("dns");          putUtf("223.5.5.5");
-    putUtf("dns");          putUtf("8.8.8.8");
-    putUtf("proxySettings"); putUtf("NONE");
-    putUtf("id");           putUtf("eth0");
-    putUtf("eos");
-    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-    if (fd >= 0) {
-        (void)write(fd, out.data(), out.size());
-        close(fd);
-    }
-}
-
 void RemoveDirRecursive(const std::string& path) {
     struct stat st = {};
     if (lstat(path.c_str(), &st) != 0) return;
@@ -561,13 +532,17 @@ static void StageSyntheticThermal(const std::string& thDir) {
     WriteFile(z1 + "/mode", "enabled\n");
 }
 
-static void StageSyntheticSysNet(const std::string& netDir, const std::string& ethMac) {
+static void StageSyntheticSysNet(const std::string& netDir, const std::string& wlanMac) {
     RemoveDirRecursive(netDir);
     auto stageIface = [&](const std::string& name, int ifindex, int mtu, const char* flags,
-                          const char* operstate, const std::string& mac, int type) {
+                          const char* operstate, const std::string& mac, int type, bool isWifi) {
         const std::string d = netDir + "/" + name;
         const std::string st = d + "/statistics";
         MkdirP(st);
+        if (isWifi) {
+            MkdirP(d + "/wireless");
+            MkdirP(d + "/phy80211");
+        }
         WriteFile(d + "/ifindex", std::to_string(ifindex) + "\n");
         WriteFile(d + "/mtu", std::to_string(mtu) + "\n");
         WriteFile(d + "/flags", std::string(flags) + "\n");
@@ -581,8 +556,112 @@ static void StageSyntheticSysNet(const std::string& netDir, const std::string& e
             WriteFile(st + "/" + k, "0\n");
         }
     };
-    stageIface("lo", 1, 65536, "0x0049", "unknown", "00:00:00:00:00:00", 772);
-    stageIface("eth0", 2, 1500, "0x1043", "up", ethMac, 1);
+    stageIface("lo", 1, 65536, "0x0049", "unknown", "00:00:00:00:00:00", 772, false);
+    stageIface("wlan0", 2, 1500, "0x1043", "up", wlanMac, 1, true);
+}
+
+struct HostNetIpv4 {
+    std::string ip = "192.168.100.15";
+    int prefix = 24;
+    std::string gw = "192.168.100.1";
+    std::string srcIface = "fallback";
+};
+
+static int NetmaskToPrefix(uint32_t maskHostOrder) {
+    int pfx = 0;
+    while (maskHostOrder & 0x80000000u) {
+        ++pfx;
+        maskHostOrder <<= 1;
+    }
+    return (pfx >= 1 && pfx <= 30) ? pfx : 24;
+}
+
+static std::string DeriveGateway(uint32_t ipHostOrder, int prefix) {
+    uint32_t mask = (prefix == 0) ? 0u : (~0u << (32 - prefix));
+    uint32_t net = ipHostOrder & mask;
+    uint32_t gw = net | 1u;
+    if (gw == ipHostOrder) gw = net | 254u;
+    struct in_addr a = {};
+    a.s_addr = htonl(gw);
+    char buf[INET_ADDRSTRLEN] = {};
+    if (inet_ntop(AF_INET, &a, buf, sizeof(buf))) return std::string(buf);
+    return "192.168.100.1";
+}
+
+static HostNetIpv4 DetectHostPrimaryIpv4() {
+    HostNetIpv4 best;
+    int bestRank = -1;
+
+    struct ifaddrs* ifaList = nullptr;
+    if (getifaddrs(&ifaList) == 0 && ifaList) {
+        for (struct ifaddrs* ifa = ifaList; ifa != nullptr; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            unsigned int fl = ifa->ifa_flags;
+            if ((fl & IFF_LOOPBACK) || !(fl & IFF_UP)) continue;
+            const char* name = ifa->ifa_name ? ifa->ifa_name : "";
+            if (strncmp(name, "vpn", 3) == 0 || strncmp(name, "tun", 3) == 0 ||
+                strncmp(name, "tap", 3) == 0 || strncmp(name, "docker", 6) == 0 ||
+                strncmp(name, "virbr", 5) == 0 || strncmp(name, "lo", 2) == 0) {
+                continue;
+            }
+            const auto* sin = reinterpret_cast<const struct sockaddr_in*>(ifa->ifa_addr);
+            uint32_t ipH = ntohl(sin->sin_addr.s_addr);
+            if ((ipH >> 24) == 127 || (ipH >> 16) == 0xa9fe /* 169.254/16 */ || ipH == 0) continue;
+
+            int rank = 10;
+            if (strncmp(name, "wlan", 4) == 0 || strncmp(name, "wl", 2) == 0) rank = 100;
+            else if (strncmp(name, "eth", 3) == 0 || strncmp(name, "en", 2) == 0) rank = 80;
+            else if (!(fl & IFF_POINTOPOINT)) rank = 50;
+            if (fl & IFF_RUNNING) rank += 5;
+
+            if (rank > bestRank) {
+                char ipBuf[INET_ADDRSTRLEN] = {};
+                if (inet_ntop(AF_INET, &sin->sin_addr, ipBuf, sizeof(ipBuf))) {
+                    int pfx = 24;
+                    if (ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+                        const auto* msin = reinterpret_cast<const struct sockaddr_in*>(ifa->ifa_netmask);
+                        pfx = NetmaskToPrefix(ntohl(msin->sin_addr.s_addr));
+                    }
+                    best.ip = ipBuf;
+                    best.prefix = pfx;
+                    best.gw = DeriveGateway(ipH, pfx);
+                    best.srcIface = name;
+                    bestRank = rank;
+                }
+            }
+        }
+        freeifaddrs(ifaList);
+    }
+
+    if (bestRank < 0) {
+        // Fallback for strict SELinux sandboxes where getifaddrs/NETLINK_ROUTE is blocked:
+        // UDP connect() does a pure kernel route lookup without transmitting any packet.
+        int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+        if (s >= 0) {
+            struct sockaddr_in dst = {};
+            dst.sin_family = AF_INET;
+            dst.sin_port = htons(53);
+            inet_pton(AF_INET, "223.5.5.5", &dst.sin_addr);
+            if (connect(s, reinterpret_cast<struct sockaddr*>(&dst), sizeof(dst)) == 0) {
+                struct sockaddr_in local = {};
+                socklen_t slen = sizeof(local);
+                if (getsockname(s, reinterpret_cast<struct sockaddr*>(&local), &slen) == 0) {
+                    uint32_t ipH = ntohl(local.sin_addr.s_addr);
+                    if (ipH != 0 && (ipH >> 24) != 127 && (ipH >> 16) != 0xa9fe) {
+                        char ipBuf[INET_ADDRSTRLEN] = {};
+                        if (inet_ntop(AF_INET, &local.sin_addr, ipBuf, sizeof(ipBuf))) {
+                            best.ip = ipBuf;
+                            best.prefix = 24;
+                            best.gw = DeriveGateway(ipH, 24);
+                            best.srcIface = "udp-route";
+                        }
+                    }
+                }
+            }
+            close(s);
+        }
+    }
+    return best;
 }
 
 static std::string LoadOrCreatePersistentMac(const std::string& path, bool lowercase) {
@@ -2910,13 +2989,24 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         "--kernel-sysname", "Linux",
         "--kernel-release", "5.15.0-android14",
         "--hostname", "localhost",
-        "--emulate-mounts",
+        "--mount-table", runBase_ + "/global_mounts.bin",
         "--emulate-bpf",
         "--mount-scratch", runBase_ + "/tmpfs",
         "--glue-dir", runBase_ + "/tmp",
         "--owner-db", dataBase_ + "/owner.db",
+        "--enforce-dac-min-uid", "10000",
+        "--selinux-default-context", "u:object_r:system_data_file:s0",
         "--proctab", runBase_ + "/proctab.bin",
     });
+    if (enableRoot_.load()) {
+        args.push_back("--ksu");
+        args.push_back(runBase_ + "/ksu_state.bin");
+        args.push_back("--ksu-persist");
+        args.push_back(dataBase_ + "/data/adb/ksu/.allowlist");
+        args.push_back("--ksu-su-bin");
+        args.push_back("/data/adb/ksu/bin/svbox-ksu");
+        args.push_back("--ksu-allow-shell");
+    }
     if (!instanceTag_.empty()) {
         args.push_back("--abstract-ns");
         args.push_back(instanceTag_);
@@ -2995,13 +3085,17 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         "-v", runBase_ + "/dev_bus_usb:/dev/bus/usb",
         "-v", runBase_ + "/ipc:/ipc:rw,nomnt",
         "-v", dataBase_ + "/icons:/ipc/icons:rw,nomnt",
-        "-v", dataBase_ + "/data:/data",
-        "-v", dataBase_ + "/data/data:/data/user/0",
+        "-v", runBase_ + "/data_mirror:/data_mirror",
         "-v", dataBase_ + "/data/user:/data_mirror/data_ce/null",
         "-v", dataBase_ + "/data/data:/data_mirror/data_ce/null/0",
         "-v", dataBase_ + "/data/user_de:/data_mirror/data_de/null",
         "-v", dataBase_ + "/data/misc/profiles/cur:/data_mirror/cur_profiles",
         "-v", dataBase_ + "/data/misc/profiles/ref:/data_mirror/ref_profiles",
+        "-v", dataBase_ + "/data/misc_ce:/data_mirror/misc_ce/null",
+        "-v", dataBase_ + "/data/misc_de:/data_mirror/misc_de/null",
+        "-v", dataBase_ + "/data:/data",
+        "-v", dataBase_ + "/data/data:/data/user/0",
+        "-v", dataBase_ + "/data/data:/data/data",
         "-v", runBase_ + "/cache:/cache",
         "-v", runBase_ + "/acct:/acct",
         "-v", runBase_ + "/cgroup:/sys/fs/cgroup",
@@ -3016,6 +3110,10 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         "-v", runBase_ + "/mnt:/mnt",
         "-v", runBase_ + "/storage:/storage",
     };
+    if (FileExists(injectLayer_ + "/apex/com.android.wifi/javalib/service-wifi.jar")) {
+        mounts.push_back("-v");
+        mounts.push_back(injectLayer_ + "/apex/com.android.wifi/javalib/service-wifi.jar:/apex/com.android.wifi/javalib/service-wifi.jar");
+    }
     if (FileExists(injectLayer_ + "/system/product/etc/build.prop")) {
         mounts.push_back("-v");
         mounts.push_back(injectLayer_ + "/system/product/etc/build.prop:/product/etc/build.prop");
@@ -3028,6 +3126,16 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         mounts.push_back("-v");
         mounts.push_back(injectLayer_ + "/system/etc/prop.default:/etc/prop.default");
     }
+    if (hostPtyAvailable_) {
+        mounts.push_back("-v");
+        mounts.push_back("/dev/ptmx:/dev/ptmx:rw,nodac");
+        mounts.push_back("-v");
+        mounts.push_back("/dev/pts:/dev/pts:rw,nodac");
+    }
+    if (hostTtyAvailable_) {
+        mounts.push_back("-v");
+        mounts.push_back("/dev/tty:/dev/tty:rw,nodac");
+    }
     if (includeStorageSubmounts) {
         // Mount order: svbox's vfs_preferred_guest_path() picks the longest host-prefix match
         // and breaks ties in favor of the LAST (most recently stacked) mount.
@@ -3037,48 +3145,52 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         // + extra_mounts) submounts AND putting static /storage/emulated/0 LAST guarantees
         // File.getCanonicalPath() / realpath() ALWAYS returns /storage/emulated/0/... in
         // MediaProvider, ExternalStorageProvider, Gallery, DocumentsUI, and every app!
+        // Tag shared external storage binds with ",nodac" to mirror Android FUSE/sdcardfs
+        // semantics across apps while keeping strict POSIX DAC on /data, /data_mirror, /system.
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media:/mnt/installer/0/emulated");
+        mounts.push_back(dataBase_ + "/data/media:/mnt/installer/0/emulated:rw,nodac");
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media:/mnt/androidwritable/0/emulated");
+        mounts.push_back(dataBase_ + "/data/media:/mnt/androidwritable/0/emulated:rw,nodac");
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media:/mnt/pass_through/0/emulated");
+        mounts.push_back(dataBase_ + "/data/media:/mnt/pass_through/0/emulated:rw,nodac");
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media:/mnt/user/0/emulated");
+        mounts.push_back(dataBase_ + "/data/media:/mnt/user/0/emulated:rw,nodac");
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media/0:/sdcard");
+        mounts.push_back(dataBase_ + "/data/media/0:/data/media/0:rw,nomnt,nodac");
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media/0:/storage/self/primary");
+        mounts.push_back(dataBase_ + "/data/media/0:/sdcard:rw,nodac");
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media/0:/mnt/installer/0/emulated/0");
+        mounts.push_back(dataBase_ + "/data/media/0:/storage/self/primary:rw,nodac");
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media/0:/mnt/androidwritable/0/emulated/0");
+        mounts.push_back(dataBase_ + "/data/media/0:/mnt/installer/0/emulated/0:rw,nodac");
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media/0:/mnt/pass_through/0/emulated/0");
+        mounts.push_back(dataBase_ + "/data/media/0:/mnt/androidwritable/0/emulated/0:rw,nodac");
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media/0:/mnt/user/0/emulated/0");
+        mounts.push_back(dataBase_ + "/data/media/0:/mnt/pass_through/0/emulated/0:rw,nodac");
         mounts.push_back("-v");
-        mounts.push_back(dataBase_ + "/data/media/0:/storage/emulated/0");
+        mounts.push_back(dataBase_ + "/data/media/0:/mnt/user/0/emulated/0:rw,nodac");
+        mounts.push_back("-v");
+        mounts.push_back(dataBase_ + "/data/media/0:/storage/emulated/0:rw,nodac");
     }
     if (!shareHostDir_.empty() && FileExists(shareHostDir_)) {
         mounts.push_back("-v");
-        mounts.push_back(shareHostDir_ + ":/data/media/0/Download/HarmonyShare:rw,nomnt");
+        mounts.push_back(shareHostDir_ + ":/data/media/0/Download/HarmonyShare:rw,nomnt,nodac");
         if (includeStorageSubmounts) {
             mounts.push_back("-v");
-            mounts.push_back(shareHostDir_ + ":/sdcard/Download/HarmonyShare:rw,nomnt");
+            mounts.push_back(shareHostDir_ + ":/sdcard/Download/HarmonyShare:rw,nomnt,nodac");
             mounts.push_back("-v");
-            mounts.push_back(shareHostDir_ + ":/storage/self/primary/Download/HarmonyShare:rw,nomnt");
+            mounts.push_back(shareHostDir_ + ":/storage/self/primary/Download/HarmonyShare:rw,nomnt,nodac");
             mounts.push_back("-v");
-            mounts.push_back(shareHostDir_ + ":/mnt/installer/0/emulated/0/Download/HarmonyShare:rw,nomnt");
+            mounts.push_back(shareHostDir_ + ":/mnt/installer/0/emulated/0/Download/HarmonyShare:rw,nomnt,nodac");
             mounts.push_back("-v");
-            mounts.push_back(shareHostDir_ + ":/mnt/androidwritable/0/emulated/0/Download/HarmonyShare:rw,nomnt");
+            mounts.push_back(shareHostDir_ + ":/mnt/androidwritable/0/emulated/0/Download/HarmonyShare:rw,nomnt,nodac");
             mounts.push_back("-v");
-            mounts.push_back(shareHostDir_ + ":/mnt/pass_through/0/emulated/0/Download/HarmonyShare:rw,nomnt");
+            mounts.push_back(shareHostDir_ + ":/mnt/pass_through/0/emulated/0/Download/HarmonyShare:rw,nomnt,nodac");
             mounts.push_back("-v");
-            mounts.push_back(shareHostDir_ + ":/mnt/user/0/emulated/0/Download/HarmonyShare:rw,nomnt");
+            mounts.push_back(shareHostDir_ + ":/mnt/user/0/emulated/0/Download/HarmonyShare:rw,nomnt,nodac");
             // Canonical /storage/emulated/0 path MUST come LAST!
             mounts.push_back("-v");
-            mounts.push_back(shareHostDir_ + ":/storage/emulated/0/Download/HarmonyShare:rw,nomnt");
+            mounts.push_back(shareHostDir_ + ":/storage/emulated/0/Download/HarmonyShare:rw,nomnt,nodac");
         }
     }
     // Optional HarmonyOS subdirectory passthroughs (Download/Documents/Desktop) &
@@ -3099,7 +3211,7 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
             const std::string mntStub = dataBase_ + "/data/media/0/" + guestRel;
             MkdirP(mntStub);
             chmod(mntStub.c_str(), 0777);
-            const char* modeFlag = (access(hostDir.c_str(), W_OK) == 0) ? ":rw,nomnt" : ":ro,nomnt";
+            const char* modeFlag = (access(hostDir.c_str(), W_OK) == 0) ? ":rw,nomnt,nodac" : ":ro,nomnt,nodac";
             mounts.push_back("-v");
             mounts.push_back(hostDir + ":/data/media/0/" + guestRel + modeFlag);
             if (includeStorageSubmounts) {
@@ -3606,6 +3718,7 @@ int32_t AndroidRuntime::ReapOrphans(const std::string& sandboxFilesDir) {
             "netd",
             "logd",
             "adbd",
+            "mdnsd",
         };
         while (struct dirent* de = readdir(procDir)) {
             if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
@@ -5082,22 +5195,74 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "/mnt/pass_through/0/emulated/0", "/mnt/installer/0/emulated/0",
         "/mnt/androidwritable/0/emulated/0",
         "/storage/emulated/0", "/storage/self/primary",
+        "/data_mirror", "/data_mirror/data_ce/null/0", "/data_mirror/data_de/null",
+        "/data_mirror/cur_profiles", "/data_mirror/ref_profiles",
+        "/data_mirror/misc_ce/null", "/data_mirror/misc_de/null",
         "/tmpfs", "/tmp"
     };
     for (const char* sub : runDirs) {
         MkdirP(runBase_ + sub);
     }
 
-    // Rebuild ephemeral overlay upper + injection layer + linkerconfig cleanly on every boot
-    // so GPU mode switches never leave stale HALs and rootfs stays strictly read-only.
+    // Rebuild ephemeral overlay upper + injection layer + linkerconfig + tmpfs scratch cleanly
+    // on every boot so GPU switches never leave stale HALs and dead per-app tmpfs dirs never linger.
     // Forget any owner.db entries for ephemeral trees before deleting them on the host.
-    ForgetOwnerDbTree(dataBase_ + "/owner.db", { rootUpper_, injectLayer_, runBase_ + "/linkerconfig", runBase_ + "/sys_cpu", runBase_ + "/sys_power_supply", runBase_ + "/sys_thermal", runBase_ + "/sys_net" });
+    ForgetOwnerDbTree(dataBase_ + "/owner.db", { rootUpper_, injectLayer_, runBase_ + "/linkerconfig", runBase_ + "/tmpfs", runBase_ + "/data_mirror", runBase_ + "/sys_cpu", runBase_ + "/sys_power_supply", runBase_ + "/sys_thermal", runBase_ + "/sys_net" });
     RemoveDirRecursive(rootUpper_);
     MkdirP(rootUpper_);
     RemoveDirRecursive(injectLayer_);
     MkdirP(injectLayer_);
     RemoveDirRecursive(runBase_ + "/linkerconfig");
     MkdirP(runBase_ + "/linkerconfig");
+    RemoveDirRecursive(runBase_ + "/tmpfs");
+    MkdirP(runBase_ + "/tmpfs");
+    // Restrict /data_mirror to root-only (0700) so unprivileged apps (uid >= 10000) cannot
+    // bypass Zygote's per-app tmpfs mount namespace via /data_mirror.
+    chmod((runBase_ + "/data_mirror").c_str(), 0700);
+
+    // Probe HarmonyOS host PTY & controlling-terminal availability once per boot
+    // (same direct kernel PTY passthrough as svbox-Linux OpenCode/ChatGPT profiles)
+    // and seed mountpoint stubs in rootUpper_/dev so `ls /dev` enumerates them.
+    {
+        bool ptmxOk = false;
+        bool ptsOk = false;
+        int probeErr = 0;
+        int mfd = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
+        if (mfd >= 0) {
+            ptmxOk = true;
+            int unlock = 0;
+            int ptn = -1;
+            if (ioctl(mfd, TIOCSPTLCK, &unlock) == 0 && ioctl(mfd, TIOCGPTN, &ptn) == 0 && ptn >= 0) {
+                std::string spath = "/dev/pts/" + std::to_string(ptn);
+                int sfd = open(spath.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
+                if (sfd >= 0) {
+                    ptsOk = true;
+                    close(sfd);
+                } else {
+                    probeErr = errno;
+                }
+            } else {
+                probeErr = errno;
+            }
+            close(mfd);
+        } else {
+            probeErr = errno;
+        }
+        hostPtyAvailable_ = (ptmxOk && ptsOk);
+        hostTtyAvailable_ = (access("/dev/tty", F_OK) == 0);
+        MkdirP(rootUpper_ + "/dev");
+        chmod((rootUpper_ + "/dev").c_str(), 0755);
+        if (hostPtyAvailable_) {
+            MkdirP(rootUpper_ + "/dev/pts");
+            chmod((rootUpper_ + "/dev/pts").c_str(), 0755);
+            WriteFile(rootUpper_ + "/dev/ptmx", "");
+        }
+        if (hostTtyAvailable_) {
+            WriteFile(rootUpper_ + "/dev/tty", "");
+        }
+        OH_LOG_WARN(LOG_APP, "Host PTY probe: ptmx=%d pts=%d tty=%d err=%d",
+                    ptmxOk ? 1 : 0, ptsOk ? 1 : 0, hostTtyAvailable_ ? 1 : 0, probeErr);
+    }
 
     // Persistent Android 14 /data partition (under sandboxFilesDir/userdata14)
     const char* dataDirs[] = {
@@ -5111,10 +5276,12 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "/data/misc/odrefresh",
         "/data/misc/keystore",
         "/data/misc/gatekeeper", "/data/misc/installd", "/data/misc/user/0",
-        "/data/misc/media", "/data/misc/credstore", "/data/misc/ethernet",
+        "/data/misc/media", "/data/misc/credstore", "/data/misc/ethernet", "/data/misc/adb",
         "/data/misc/shared_relro",
         "/data/misc/bluetooth", "/data/misc/bluetooth/logs", "/data/misc/bluedroid",
-        "/data/misc_ce/0", "/data/misc_de/0", "/data/vendor_ce/0", "/data/vendor_de/0",
+        "/data/misc_ce/0", "/data/misc_ce/0/sdksandbox",
+        "/data/misc_de/0", "/data/misc_de/0/sdksandbox",
+        "/data/vendor_ce/0", "/data/vendor_de/0",
         "/data/media/0", "/data/media/0/Download", "/data/media/0/Download/HarmonyShare",
         "/data/media/0/Pictures", "/data/media/0/DCIM", "/data/media/0/DCIM/Camera",
         "/data/media/0/Documents", "/data/media/0/Movies", "/data/media/0/Music",
@@ -5131,6 +5298,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         MkdirP(dataBase_ + sub);
     }
     chmod((dataBase_ + "/data/misc/shared_relro").c_str(), 01777);
+    chmod((dataBase_ + "/data/misc/adb").c_str(), 0750);
     if (!shareHostDir_.empty()) {
         MkdirP(shareHostDir_);
         chmod(shareHostDir_.c_str(), 0777);
@@ -5208,9 +5376,9 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     }
 
     EnsureOwnerDb(dataBase_ + "/owner.db");
-    WriteEthernetStaticIpConfig(dataBase_ + "/data/misc/ethernet/ipconfig.txt");
-    WriteEthernetStaticIpConfig(
-        dataBase_ + "/data/misc/apexdata/com.android.tethering/misc/ethernet/ipconfig.txt");
+    // Remove legacy Ethernet ipconfig.txt so ConnectivityService uses virtual Wi-Fi (wlan0) as primary.
+    unlink((dataBase_ + "/data/misc/ethernet/ipconfig.txt").c_str());
+    unlink((dataBase_ + "/data/misc/apexdata/com.android.tethering/misc/ethernet/ipconfig.txt").c_str());
 
     WriteFile(runBase_ + "/sys_power/wake_lock", "");
     WriteFile(runBase_ + "/sys_power/wake_unlock", "");
@@ -5275,11 +5443,16 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     }
     const int stagedCpuCount = CountCpusetCores(activeCpusetSnap);
     const std::string stagedCpuRange = (stagedCpuCount <= 1) ? "0" : ("0-" + std::to_string(stagedCpuCount - 1));
-    const std::string ethMac = LoadOrCreatePersistentMac(dataBase_ + "/eth_mac.txt", true);
+    const std::string wlanMac = LoadOrCreatePersistentMac(dataBase_ + "/eth_mac.txt", true);
+    const std::string wifiBssid = LoadOrCreatePersistentMac(dataBase_ + "/wifi_bssid.txt", true);
+    const HostNetIpv4 hostNet = DetectHostPrimaryIpv4();
+    OH_LOG_INFO(LOG_APP, "Virtual Wi-Fi wlan0: ip=%{public}s/%{public}d gw=%{public}s (src=%{public}s) mac=%{public}s bssid=%{public}s",
+                hostNet.ip.c_str(), hostNet.prefix, hostNet.gw.c_str(), hostNet.srcIface.c_str(),
+                wlanMac.c_str(), wifiBssid.c_str());
     StageSyntheticSysCpu(runBase_ + "/sys_cpu", stagedCpuCount, profileSnap);
     StageSyntheticPowerSupply(runBase_ + "/sys_power_supply");
     StageSyntheticThermal(runBase_ + "/sys_thermal");
-    StageSyntheticSysNet(runBase_ + "/sys_net", ethMac);
+    StageSyntheticSysNet(runBase_ + "/sys_net", wlanMac);
 
     for (const char* sub : { "", "/foreground", "/background", "/system-background", "/top-app" }) {
         const std::string base = runBase_ + "/cpuset" + sub;
@@ -5602,12 +5775,166 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             "ro.product.cpu.abilist32=\n";
     }
 
+    // KernelSU-compatible workspace, modules_update promotion, built-in metamodule &
+    // no-ptrace Zygisk setup, and module system.prop collection (before svbox-propd starts)
+    std::string ksuModuleProps;
+    bool zygiskEnabled = false;
+    const std::string zygiskSoSrc =
+        pickFirst3(guestBin + "/libsvbox_zygisk.so", hnpBin + "/libsvbox_zygisk.so",
+                   androidDir_ + "/zygisk/libsvbox_zygisk.so");
+    const std::string zygiskdSrc =
+        pickFirst3(guestBin + "/svbox-zygiskd", hnpBin + "/svbox-zygiskd",
+                   androidDir_ + "/zygisk/svbox-zygiskd");
+    if (allowRoot) {
+        const std::string adbDir = dataBase_ + "/data/adb";
+        const std::string ksuBinDir = adbDir + "/ksu/bin";
+        const std::string ksuModDir = adbDir + "/modules";
+        const std::string ksuModUpdDir = adbDir + "/modules_update";
+        MkdirP(ksuBinDir);
+        MkdirP(ksuModDir);
+        MkdirP(ksuModUpdDir);
+        MkdirP(adbDir + "/post-fs-data.d");
+        MkdirP(adbDir + "/service.d");
+        chmod(adbDir.c_str(), 0700);
+        const std::string ksuBinSrc =
+            pickFirst3(guestBin + "/svbox-ksu", hnpBin + "/svbox-ksu", androidDir_ + "/ksu/svbox-ksu");
+        if (FileExists(ksuBinSrc)) {
+            const std::string ksuBinDst = ksuBinDir + "/svbox-ksu";
+            if (CopyRegularFile(ksuBinSrc, ksuBinDst)) {
+                chmod(ksuBinDst.c_str(), 0755);
+            }
+        }
+
+        // 1. Promote pending module installs/updates from /data/adb/modules_update/<id>
+        //    into /data/adb/modules/<id> (matching ksud handle_updated_modules()).
+        if (DIR* ud = opendir(ksuModUpdDir.c_str())) {
+            struct dirent* ude = nullptr;
+            while ((ude = readdir(ud)) != nullptr) {
+                if (ude->d_name[0] == '.') continue;
+                const std::string mid = ude->d_name;
+                const std::string src = ksuModUpdDir + "/" + mid;
+                struct stat ust{};
+                if (stat(src.c_str(), &ust) != 0 || !S_ISDIR(ust.st_mode)) continue;
+                const std::string dst = ksuModDir + "/" + mid;
+                const bool wasDisabled = FileExists(dst + "/disable");
+                RemoveDirRecursive(dst);
+                if (rename(src.c_str(), dst.c_str()) == 0) {
+                    unlink((dst + "/update").c_str());
+                    if (wasDisabled) {
+                        WriteFile(dst + "/disable", "");
+                    }
+                    OH_LOG_INFO(LOG_APP, "Promoted KernelSU module update: %{public}s", mid.c_str());
+                }
+            }
+            closedir(ud);
+        }
+
+        // 2. Auto-stage built-in SVBox Metamodule (svbox_meta) so official KernelSU Manager
+        //    v3.3.2 flashes standard Magisk/KSU .zip modules cleanly with zero metamodule warning.
+        {
+            const std::string metaLink = adbDir + "/metamodule";
+            char linkBuf[256] = {};
+            ssize_t ln = readlink(metaLink.c_str(), linkBuf, sizeof(linkBuf) - 1);
+            bool customMeta = false;
+            if (ln > 0) {
+                linkBuf[ln] = '\0';
+                std::string tgt(linkBuf);
+                if (tgt.find("svbox_meta") == std::string::npos) {
+                    // Check if target module still exists
+                    const std::string base = tgt.substr(tgt.find_last_of('/') + 1);
+                    if (!base.empty() && FileExists(ksuModDir + "/" + base + "/module.prop")) {
+                        customMeta = true;
+                    }
+                }
+            }
+            if (!customMeta) {
+                const std::string metaDir = ksuModDir + "/svbox_meta";
+                MkdirP(metaDir);
+                WriteFile(metaDir + "/module.prop",
+                          "id=svbox_meta\n"
+                          "name=SVBox Metamodule\n"
+                          "version=v1.0\n"
+                          "versionCode=1\n"
+                          "author=SVBox\n"
+                          "description=Built-in SVBox OverlayFS module mounter (no external metamodule required).\n"
+                          "metamodule=1\n");
+                WriteFile(metaDir + "/metamount.sh",
+                          "#!/system/bin/sh\n"
+                          "/data/adb/ksu/bin/svbox-ksu mount-modules\n");
+                chmod((metaDir + "/metamount.sh").c_str(), 0755);
+                unlink(metaLink.c_str());
+                (void)symlink("/data/adb/modules/svbox_meta", metaLink.c_str());
+            }
+        }
+
+        // 3. Auto-stage built-in no-ptrace SVBox Zygisk module entry (can be toggled in Manager).
+        if (FileExists(zygiskSoSrc) && FileExists(zygiskdSrc)) {
+            const std::string zygDir = ksuModDir + "/svbox_zygisk";
+            MkdirP(zygDir);
+            WriteFile(zygDir + "/module.prop",
+                      "id=svbox_zygisk\n"
+                      "name=SVBox Zygisk (Built-in)\n"
+                      "version=v1.0\n"
+                      "versionCode=1\n"
+                      "author=SVBox\n"
+                      "description=Built-in no-ptrace Zygisk API v4 runtime for SVBox. Do not install ZygiskNext/ReZygisk.\n");
+            zygiskEnabled = !FileExists(zygDir + "/disable") && !FileExists(zygDir + "/remove");
+        }
+
+        DIR* md = opendir(ksuModDir.c_str());
+        if (md) {
+            std::vector<std::string> modIds;
+            struct dirent* de = nullptr;
+            while ((de = readdir(md)) != nullptr) {
+                if (de->d_name[0] == '.') continue;
+                modIds.emplace_back(de->d_name);
+            }
+            closedir(md);
+            std::sort(modIds.begin(), modIds.end());
+            for (const auto& mid : modIds) {
+                const std::string mp = ksuModDir + "/" + mid;
+                struct stat mst{};
+                if (stat(mp.c_str(), &mst) != 0 || !S_ISDIR(mst.st_mode)) continue;
+                if (FileExists(mp + "/remove")) {
+                    // Defer uninstall.sh execution to post-fs-data if present; otherwise prune now.
+                    if (!FileExists(mp + "/uninstall.sh")) {
+                        RemoveDirRecursive(mp);
+                    }
+                    continue;
+                }
+                if (FileExists(mp + "/disable")) continue;
+                if (mid == "zygisksu" || mid == "rezygisk" || mid == "neozygisk") {
+                    OH_LOG_WARN(LOG_APP, "Skipping conflicting ptrace-based Zygisk loader '%{public}s'", mid.c_str());
+                    continue;
+                }
+                const std::string sp = mp + "/system.prop";
+                if (FileExists(sp)) {
+                    std::ifstream sf(sp);
+                    std::string line;
+                    while (std::getline(sf, line)) {
+                        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
+                            line.pop_back();
+                        size_t s0 = line.find_first_not_of(" \t");
+                        if (s0 == std::string::npos || line[s0] == '#') continue;
+                        std::string clean = line.substr(s0);
+                        size_t eq = clean.find('=');
+                        if (eq == std::string::npos || eq == 0) continue;
+                        if (zygiskEnabled && clean.rfind("ro.dalvik.vm.native.bridge=", 0) == 0) continue;
+                        ksuModuleProps += clean + "\n";
+                    }
+                }
+            }
+        }
+    }
+
     WriteFile(overrideProp,
         gpuProps +
         deviceProps +
         gmsProps +
         abiProps +
         memProps +
+        ksuModuleProps +
+        std::string(zygiskEnabled ? "ro.dalvik.vm.native.bridge=libsvbox_zygisk.so\n" : "") +
         "ro.sf.lcd_density=" + std::to_string(targetDpi) + "\n"
         "debug.sf.nobootanimation=0\n"
         "debug.stagefright.ccodec=4\n"
@@ -5620,11 +5947,21 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "log.tag.Scheduler=F\n"
         "net.dns1=223.5.5.5\n"
         "net.dns2=8.8.8.8\n"
+        "svbox.wifi.ssid=SVBox-WiFi\n"
+        "svbox.wifi.ip=" + hostNet.ip + "\n"
+        "svbox.wifi.prefix=" + std::to_string(hostNet.prefix) + "\n"
+        "svbox.wifi.gw=" + hostNet.gw + "\n"
+        "svbox.wifi.mac=" + wlanMac + "\n"
+        "svbox.wifi.bssid=" + wifiBssid + "\n"
+        "svbox.wifi.dns1=223.5.5.5\n"
+        "svbox.wifi.dns2=8.8.8.8\n" +
+        std::string(FileExists(rootfs_ + "/system/bin/mdnsd") ? "init.svc.mdnsd=running\n" : "") +
         "bpf.progs_loaded=1\n"
         "log.tag.libprocessgroup=F\n"
         "sys.use_memfd=false\n"
-        "persist.zygote.app_data_isolation=0\n"
+        "persist.zygote.app_data_isolation=1\n"
         "persist.sys.vold_app_data_isolation_enabled=false\n"
+        "persist.sys.fflag.override.settings_enable_monitor_phantom_procs=false\n"
         "persist.sys.fuse=false\n"
         "persist.sys.fuse.transcode_enabled=false\n"
         "sys.fuse.transcode_enabled=false\n"
@@ -5636,9 +5973,12 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "ro.adb.secure=" + std::string(allowRoot ? "0" : "1") + "\n"
         "persist.sys.usb.config=" + std::string(allowRoot ? "adb" : "none") + "\n"
         "ro.debuggable=" + std::string(allowRoot ? "1" : "0") + "\n"
-        "service.adb.root=" + std::string(allowRoot ? "1" : "0") + "\n"
-        "service.adb.tcp.port=" + std::to_string(targetAdbPort) + "\n"
-        "persist.adb.tcp.port=" + std::to_string(targetAdbPort) + "\n");
+        "service.adb.root=" + std::string(allowRoot ? "1" : "0") + "\n" +
+        (allowRoot
+            ? ("service.adb.tcp.port=" + std::to_string(targetAdbPort) + "\n"
+               "persist.adb.tcp.port=" + std::to_string(targetAdbPort) + "\n")
+            : std::string("service.adb.tcp.port=-1\n"
+                          "persist.adb.tcp.port=-1\n")));
 
     unlink((ipcDir + "/hwcomposer.sock").c_str());
     unlink((ipcDir + "/gfxstream.sock").c_str());
@@ -5655,12 +5995,16 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     unlink((sockDir + "/fwmarkd").c_str());
     unlink((sockDir + "/net.sock").c_str());
     unlink((sockDir + "/mdns").c_str());
+    unlink((sockDir + "/mdnsd").c_str());
+    unlink((sockDir + "/svbox_zygiskd").c_str());
     unlink((sockDir + "/input_touch.sock").c_str());
     unlink((sockDir + "/input_kbd.sock").c_str());
     for (int i = 1; i <= InputBridge::kMaxSecondaryDisplays; ++i) {
         unlink((sockDir + "/input_touch_" + std::to_string(i) + ".sock").c_str());
     }
     unlink((runBase_ + "/proctab.bin").c_str());
+    unlink((runBase_ + "/global_mounts.bin").c_str());
+    unlink((runBase_ + "/ksu_state.bin").c_str());
     MkdirP(ipcDir + "/icons");
     MkdirP(dataBase_ + "/icons");
     chmod(ipcDir.c_str(), 0777);
@@ -6067,7 +6411,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         std::string netCmd = (useSignedHsp && !FileExists(svboxNet)) ? "svbox-net" : svboxNet;
         Spawn({ netCmd,
                 "--sock", sockDir + "/net.sock",
-                "--iface", "eth0:192.168.100.15/24:192.168.100.1:" + ethMac,
+                "--iface", "wlan0:" + hostNet.ip + "/" + std::to_string(hostNet.prefix) + ":" + hostNet.gw + ":" + wlanMac,
                 "--dns", "223.5.5.5",
                 "--log-level", "2" },
               false, logDir + "/svbox_net.log");
@@ -6102,6 +6446,31 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     // Stage all Android-compat injected HALs/services/configs into ephemeral injectLayer_
     // (mounted as svbox --lower #1 above strictly read-only rootfs_ as --lower #2).
     {
+        // Stage lightweight virtual WifiService (replaces HAL-less stock service-wifi.jar via -v mount)
+        {
+            const std::string wifiJarSrc =
+                pickFirst3(guestBin + "/svbox-wifi-service.jar", hnpBin + "/svbox-wifi-service.jar",
+                           androidDir_ + "/wifi_service/svbox-wifi-service.jar");
+            if (FileExists(wifiJarSrc)) {
+                MkdirP(injectLayer_ + "/apex/com.android.wifi/javalib");
+                const std::string dst = injectLayer_ + "/apex/com.android.wifi/javalib/service-wifi.jar";
+                if (CopyRegularFile(wifiJarSrc, dst)) {
+                    chmod(dst.c_str(), 0644);
+                }
+            }
+        }
+        // Stage built-in no-ptrace SVBox Zygisk into ephemeral injectLayer_ when enabled
+        if (zygiskEnabled) {
+            MkdirP(injectLayer_ + "/system/lib64");
+            MkdirP(injectLayer_ + "/system/bin");
+            const std::string soDst = injectLayer_ + "/system/lib64/libsvbox_zygisk.so";
+            const std::string dDst = injectLayer_ + "/system/bin/svbox-zygiskd";
+            if (CopyRegularFile(zygiskSoSrc, soDst) && CopyRegularFile(zygiskdSrc, dDst)) {
+                chmod(soDst.c_str(), 0644);
+                chmod(dDst.c_str(), 0755);
+                logLine("Staged built-in SVBox Zygisk (libsvbox_zygisk.so + svbox-zygiskd)");
+            }
+        }
         // Populate sysfs mountpoint skeleton so `ls /sys` and `ls /sys/class` enumerate cleanly.
         for (const char* sysSub : {
                  "/sys/class/power_supply", "/sys/class/thermal", "/sys/class/net",
@@ -6424,10 +6793,12 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 logLine("Staged 32-bit guest GPU libs: " + std::to_string(gpu32Copied) + "/14");
             }
         }
-        if (!allowRoot) {
-            MkdirP(injectLayer_ + "/system/xbin");
-            WriteFile(injectLayer_ + "/system/xbin/.wh.su", "");
-        }
+        // Always whiteout stock /system/xbin/su from the static rootfs view:
+        // when allowRoot=true, svbox sucompat dynamically exposes /system/bin/su
+        // and /system/xbin/su ONLY to allowlisted UIDs, keeping su invisible
+        // (-ENOENT) to all unauthorized apps; when allowRoot=false, su is absent.
+        MkdirP(injectLayer_ + "/system/xbin");
+        WriteFile(injectLayer_ + "/system/xbin/.wh.su", "");
         // Stage headless WSA-style Host IME APK into /system/app/SvboxHostIme (zero edits to rootfs14)
         bool hasHostIme = false;
         {
@@ -6733,6 +7104,27 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                     }
                 }
             }
+            // Ensure app-private native executables under /data/data and /data/user
+            // (e.g. Termux $PREFIX/bin/*) run in the [unrestricted] linker namespace
+            // so DT_RUNPATH and LD_PRELOAD work as on stock AOSP Android 14 instead of
+            // falling into [system] (isolated=true) via `dir.system = /data`.
+            {
+                std::ifstream lin(lcFile);
+                std::string lcontent((std::istreambuf_iterator<char>(lin)), std::istreambuf_iterator<char>());
+                lin.close();
+                const std::string dataSys = "dir.system = /data\n";
+                if (lcontent.find("dir.unrestricted = /data/data\n") == std::string::npos) {
+                    size_t pos = lcontent.find(dataSys);
+                    if (pos != std::string::npos) {
+                        lcontent.insert(pos,
+                                        "dir.unrestricted = /data/data\n"
+                                        "dir.unrestricted = /data/user\n");
+                        WriteFile(lcFile, lcontent);
+                        chmod(lcFile.c_str(), 0644);
+                        logLine("Patched ld.config.txt: routed /data/data & /data/user to [unrestricted]");
+                    }
+                }
+            }
         }
         struct stat lcSt = {};
         int r = stat(lcFile.c_str(), &lcSt);
@@ -6801,6 +7193,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         lmkdThread_ = std::thread(&AndroidRuntime::LmkdLoop, this, sockDir + "/lmkd");
         int dnsFd = MakeListenUnix(sockDir + "/dnsproxyd");
         int mdnsFd = MakeListenUnix(sockDir + "/mdns");
+        int mdnsdFd = MakeListenUnix(sockDir + "/mdnsd", SOCK_STREAM, 0666);
         {
             std::lock_guard<std::mutex> lk(procMu_);
             if (dnsFd >= 0) {
@@ -6808,9 +7201,16 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 dnsListenFd_ = dnsFd;
             }
             if (mdnsFd >= 0) ownedFds_.push_back(mdnsFd);
+            if (mdnsdFd >= 0) ownedFds_.push_back(mdnsdFd);
         }
         if (dnsFd >= 0) {
             dnsThread_ = std::thread(&AndroidRuntime::DnsProxyLoop, this, dnsFd);
+        }
+        if (mdnsdFd >= 0 && FileExists(rootfs_ + "/system/bin/mdnsd")) {
+            ForgetOwnerDbTree(dataBase_ + "/owner.db", { sockDir });
+            runSvbox("mdnsd",
+                     { "-e", "ANDROID_SOCKET_mdnsd=" + std::to_string(mdnsdFd), "--", "system/bin/mdnsd" },
+                     false, std::vector<int>{ mdnsdFd });
         }
         const bool useRealAudio = !audioHalPath_.empty() && FileExists(audioHalPath_) &&
                                   FileExists(rootfs_ + "/vendor/bin/hw/android.hardware.audio.service");
@@ -6903,8 +7303,10 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 unlink(wvFlags.c_str());
             }
         }
-        // Native Android 14 64-bit adbd on TCP 127.0.0.1:5555 (only when root/debug is enabled)
-        if (allowRoot && FileExists(rootfs_ + "/system/apex/com.android.adbd/bin/adbd")) {
+        // Native Android 14 64-bit adbd:
+        //  - allowRoot=true: listens on TCP targetAdbPort + /dev/socket/adbd + TLS wireless debugging
+        //  - allowRoot=false: secure TLS-only mode (service.adb.tcp.port=-1), wakes on Wireless Debugging
+        if (FileExists(rootfs_ + "/system/apex/com.android.adbd/bin/adbd")) {
             int adbdFd = MakeListenUnix(sockDir + "/adbd", SOCK_SEQPACKET, 0666);
             if (adbdFd >= 0) {
                 std::lock_guard<std::mutex> lk(procMu_);
@@ -6919,7 +7321,9 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             adbdCmd.push_back("--");
             adbdCmd.push_back("system/bin/sh");
             adbdCmd.push_back("-c");
-            adbdCmd.push_back("exec /apex/com.android.adbd/bin/adbd --root_seclabel=u:r:su:s0");
+            adbdCmd.push_back(allowRoot
+                ? "exec /apex/com.android.adbd/bin/adbd --root_seclabel=u:r:su:s0"
+                : "exec /apex/com.android.adbd/bin/adbd");
             runSvbox("adbd", adbdCmd, false,
                      adbdFd >= 0 ? std::vector<int>{ adbdFd } : std::vector<int>{});
             SleepCancelableMs(30);
@@ -7122,6 +7526,59 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             }
         }
 
+        // KernelSU post-fs-data stage: prune removed modules (running uninstall.sh),
+        // run post-fs-data scripts, mount enabled /data/adb/modules overlays into the
+        // shared global mount table, run post-mount scripts, and start svbox-zygiskd
+        // BEFORE Zygote spawns.
+        if (allowRoot && FileExists(dataBase_ + "/data/adb/ksu/bin/svbox-ksu")) {
+            std::vector<std::string> ksuPostArgs = BaseSvboxArgs();
+            ksuPostArgs.push_back("--");
+            ksuPostArgs.push_back("system/bin/sh");
+            ksuPostArgs.push_back("-c");
+            ksuPostArgs.push_back(
+                "export KSU=true KSU_VER=v3.3.2 KSU_VER_CODE=32600 KSU_KERNEL_VER_CODE=32600 "
+                "PATH=\"/data/adb/ksu/bin:$PATH\"; "
+                "[ -L /data/adb/metamodule ] || [ ! -d /data/adb/modules/svbox_meta ] || ln -sf /data/adb/modules/svbox_meta /data/adb/metamodule; "
+                "for d in /data/adb/modules/*; do "
+                "  [ -d \"$d\" ] && [ -f \"$d/remove\" ] && { "
+                "    [ -f \"$d/uninstall.sh\" ] && (cd \"$d\" && sh \"$d/uninstall.sh\"); "
+                "    rm -rf \"$d\"; "
+                "  }; "
+                "done; "
+                "/data/adb/ksu/bin/svbox-ksu report-event post-fs-data; "
+                "for f in /data/adb/post-fs-data.d/*.sh; do [ -f \"$f\" ] && sh \"$f\"; done; "
+                "for d in /data/adb/modules/*; do "
+                "  id=${d##*/}; "
+                "  case \"$id\" in svbox_meta|svbox_zygisk|zygisksu|rezygisk|neozygisk) continue ;; esac; "
+                "  [ -d \"$d\" ] && [ ! -f \"$d/disable\" ] && [ ! -f \"$d/remove\" ] && [ -f \"$d/post-fs-data.sh\" ] && (cd \"$d\" && sh \"$d/post-fs-data.sh\"); "
+                "done; "
+                "/data/adb/ksu/bin/svbox-ksu mount-modules; "
+                "for d in /data/adb/modules/*; do "
+                "  id=${d##*/}; "
+                "  case \"$id\" in svbox_meta|svbox_zygisk|zygisksu|rezygisk|neozygisk) continue ;; esac; "
+                "  [ -d \"$d\" ] && [ ! -f \"$d/disable\" ] && [ ! -f \"$d/remove\" ] && [ -f \"$d/post-mount.sh\" ] && (cd \"$d\" && sh \"$d/post-mount.sh\"); "
+                "done; true");
+            pid_t kp = Spawn(ksuPostArgs, true, logDir + "/ksu_post_fs_data.log");
+            if (kp > 0) {
+                int st = 0;
+                for (int waited = 0; waited < 10000 && running_.load(); waited += 25) {
+                    if (waitpid(kp, &st, WNOHANG) != 0) break;
+                    usleep(25000);
+                }
+            }
+            logLine("KernelSU post-fs-data & module mount stage completed");
+
+            if (zygiskEnabled && FileExists(injectLayer_ + "/system/bin/svbox-zygiskd")) {
+                ForgetOwnerDbTree(dataBase_ + "/owner.db", { sockDir });
+                runSvbox("svbox_zygiskd", { "system/bin/svbox-zygiskd" });
+                if (WaitForFile(sockDir + "/svbox_zygiskd", 2500)) {
+                    logLine("Started svbox-zygiskd (built-in no-ptrace Zygisk API v4 daemon)");
+                } else {
+                    logLine("WARN: svbox-zygiskd socket did not appear within 2.5s");
+                }
+            }
+        }
+
         // Keep adaptive contract (EXPERIENCE_LOG §11.10): system daemons keep inline-patch speed
         // while zygote64 and all forked Android apps run with --no-inline-patch (pure seccomp,
         // zero code-segment patching of libc/libhwui/libskia/app .so) so apps like Bilibili
@@ -7139,6 +7596,28 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         });
         pid_t zygPid = runSvbox("zygote64", zygCmd, true, { zfd, ufd });
         zygotePid_.store(zygPid);
+
+        // KernelSU late_start service stage (parallel with system_server boot so module
+        // daemons like LSPosed's lspd are ready before system_server finishes booting).
+        if (allowRoot && FileExists(dataBase_ + "/data/adb/ksu/bin/svbox-ksu")) {
+            std::vector<std::string> ksuSvcArgs = BaseSvboxArgs();
+            ksuSvcArgs.push_back("--");
+            ksuSvcArgs.push_back("system/bin/sh");
+            ksuSvcArgs.push_back("-c");
+            ksuSvcArgs.push_back(
+                "export KSU=true KSU_VER=v3.3.2 KSU_VER_CODE=32600 KSU_KERNEL_VER_CODE=32600 "
+                "PATH=\"/data/adb/ksu/bin:$PATH\"; "
+                "/data/adb/ksu/bin/svbox-ksu report-event services >/dev/null 2>&1 || true; "
+                "for f in /data/adb/service.d/*.sh; do [ -f \"$f\" ] && (sh \"$f\" >/dev/null 2>&1 &); done; "
+                "for d in /data/adb/modules/*; do "
+                "  id=${d##*/}; "
+                "  case \"$id\" in svbox_meta|svbox_zygisk|zygisksu|rezygisk|neozygisk) continue ;; esac; "
+                "  if [ -d \"$d\" ] && [ ! -f \"$d/disable\" ] && [ ! -f \"$d/remove\" ] && [ -f \"$d/service.sh\" ]; then "
+                "    (cd \"$d\" && sh \"$d/service.sh\" >/dev/null 2>&1 &); "
+                "  fi; "
+                "done; wait");
+            Spawn(ksuSvcArgs, true, logDir + "/ksu_service.log");
+        }
         if (has32Bit_ && z32fd >= 0 && u32fd >= 0) {
             std::vector<std::string> zyg32Cmd;
             // Let svbox choose inline-patching automatically: qemu-arm stays
@@ -7322,6 +7801,9 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                     "if [ \"$(getprop sys.boot_completed)\" != \"1\" ]; then exit 0; fi; "
                     "settings put global activity_manager_constants max_cached_processes=" +
                     std::to_string(maxCachedProcs) + "; "
+                    "settings put global settings_enable_monitor_phantom_procs false; "
+                    "device_config set_sync_disabled_for_tests persistent >/dev/null 2>&1 || true; "
+                    "device_config put activity_manager max_phantom_processes 2147483647 >/dev/null 2>&1 || true; "
                     "settings put global bluetooth_on 0; "
                     "settings put global ble_scan_always_enabled 0; "
                     "pm disable-user --user 0 com.android.bluetooth >/dev/null 2>&1 || true; "
@@ -7342,7 +7824,21 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                     "  sed -i '/pref_allowRotation/d; s|</map>|    <boolean name=\"pref_allowRotation\" value=\"true\" />\\n</map>|' \"$LP\" && "
                     "  am force-stop com.android.launcher3 >/dev/null 2>&1 || true; "
                     "fi; ";
-                if (!allowRoot) {
+                if (allowRoot) {
+                    initCmd +=
+                        "export KSU=true KSU_VER=v3.3.2 KSU_VER_CODE=32600 KSU_KERNEL_VER_CODE=32600 "
+                        "PATH=\"/data/adb/ksu/bin:$PATH\"; "
+                        "if [ -x /data/adb/ksu/bin/svbox-ksu ]; then "
+                        "  /data/adb/ksu/bin/svbox-ksu report-event boot-completed >/dev/null 2>&1 || true; "
+                        "fi; "
+                        "for d in /data/adb/modules/*; do "
+                        "  id=${d##*/}; "
+                        "  case \"$id\" in svbox_meta|svbox_zygisk|zygisksu|rezygisk|neozygisk) continue ;; esac; "
+                        "  if [ -d \"$d\" ] && [ ! -f \"$d/disable\" ] && [ ! -f \"$d/remove\" ] && [ -f \"$d/boot-completed.sh\" ]; then "
+                        "    (cd \"$d\" && sh \"$d/boot-completed.sh\" >/dev/null 2>&1 &); "
+                        "  fi; "
+                        "done; ";
+                } else {
                     initCmd += "settings put global adb_enabled 0; "
                                "settings put global development_settings_enabled 0; ";
                 }

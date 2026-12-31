@@ -297,6 +297,8 @@ private:
     std::string gpuGuestDir_;
     std::string gpuGuest32Dir_;
     bool has32Bit_ = false;
+    bool hostPtyAvailable_ = false;
+    bool hostTtyAvailable_ = false;
     std::string androidDir_;
     std::string rootfs_;
 
