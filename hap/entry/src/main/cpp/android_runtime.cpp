@@ -5,6 +5,7 @@
  * Android 14 (Zygote64 -> system_server) using svbox. */
 #include "android_runtime.h"
 #include "exec_tier_probe.h"
+#include "gsi_extractor.h"
 #include "shared_app_pool.h"
 #include "userspace_exec.h"
 #include "ohos_bridge/audio_bridge.h"
@@ -204,7 +205,10 @@ int32_t ComputeDpiForResolution(int32_t w, int32_t h) {
     return dpi;
 }
 
-void WriteApexInfoListXml(const std::string& apexDir, const std::string& outXmlPath) {
+void WriteApexInfoListXml(const std::string& apexDir,
+                          const std::string& outXmlPath,
+                          int sdkInt = 34,
+                          const std::string& releaseName = "") {
     std::ostringstream oss;
     oss << "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<apex-info-list>\n";
     DIR* d = opendir(apexDir.c_str());
@@ -219,27 +223,39 @@ void WriteApexInfoListXml(const std::string& apexDir, const std::string& outXmlP
             }
         }
         closedir(d);
+        std::sort(names.begin(), names.end());
         for (const std::string& name : names) {
             std::string modName = name;
-            uint64_t verCode = 1;
+            uint64_t verCode = 0;
+            std::string verName = releaseName;
             std::string pbPath = apexDir + "/" + name + "/apex_manifest.pb";
             int fd = open(pbPath.c_str(), O_RDONLY | O_CLOEXEC);
             if (fd >= 0) {
-                uint8_t buf[512];
+                uint8_t buf[1024];
                 ssize_t n = read(fd, buf, sizeof(buf));
                 close(fd);
                 ssize_t i = 0;
                 while (i < n) {
                     uint8_t tag = buf[i++];
-                    if (tag == 0x0a && i < n) {
-                        uint8_t ln = buf[i++];
-                        if (i + ln <= n) {
-                            modName.assign(reinterpret_cast<const char*>(buf + i), ln);
-                            i += ln;
-                        } else {
-                            break;
+                    uint8_t field = tag >> 3;
+                    uint8_t wire = tag & 0x07u;
+                    if (wire == 2) {
+                        uint64_t ln = 0;
+                        int sh = 0;
+                        while (i < n && sh < 64) {
+                            uint8_t b = buf[i++];
+                            ln |= static_cast<uint64_t>(b & 0x7fu) << sh;
+                            sh += 7;
+                            if (!(b & 0x80u)) break;
                         }
-                    } else if (tag == 0x10) {
+                        if (i + static_cast<ssize_t>(ln) > n) break;
+                        if (field == 1) {
+                            modName.assign(reinterpret_cast<const char*>(buf + i), static_cast<size_t>(ln));
+                        } else if (field == 3 && ln > 0) {
+                            verName.assign(reinterpret_cast<const char*>(buf + i), static_cast<size_t>(ln));
+                        }
+                        i += static_cast<ssize_t>(ln);
+                    } else if (wire == 0) {
                         uint64_t v = 0;
                         int sh = 0;
                         while (i < n && sh < 64) {
@@ -248,17 +264,34 @@ void WriteApexInfoListXml(const std::string& apexDir, const std::string& outXmlP
                             sh += 7;
                             if (!(b & 0x80u)) break;
                         }
-                        verCode = v;
+                        if (field == 2) verCode = v;
+                    } else if (wire == 5) {
+                        i += 4;
+                    } else if (wire == 1) {
+                        i += 8;
                     } else {
                         break;
                     }
                 }
             }
+            if (verCode == 0) {
+                verCode = static_cast<uint64_t>(sdkInt > 0 ? sdkInt : 34) * 10000000ULL;
+            }
+            struct stat ast = {}, jst = {};
+            const bool hasApexZip =
+                (stat((apexDir + "/" + name + ".apex").c_str(), &ast) == 0 && S_ISREG(ast.st_mode));
+            const bool hasCpJars =
+                (stat((apexDir + "/" + name + "/javalib").c_str(), &jst) == 0 && S_ISDIR(jst.st_mode));
+            const std::string mpath = hasApexZip
+                ? ("/system/apex/" + name + ".apex")
+                : ("/system/apex/" + name);
             oss << "  <apex-info moduleName=\"" << modName
-                << "\" modulePath=\"/system/apex/" << name
-                << "\" preinstalledModulePath=\"/system/apex/" << name
+                << "\" modulePath=\"" << mpath
+                << "\" preinstalledModulePath=\"" << mpath
                 << "\" versionCode=\"" << verCode
-                << "\" versionName=\"\" isFactory=\"true\" isActive=\"true\" />\n";
+                << "\" versionName=\"" << verName
+                << "\" isFactory=\"true\" isActive=\"true\" hasClassPathJars=\""
+                << (hasCpJars ? "true" : "false") << "\" />\n";
         }
     }
     oss << "</apex-info-list>\n";
@@ -291,6 +324,48 @@ bool FileExists(const std::string& path) {
 bool EntryExists(const std::string& path) {
     struct stat st = {};
     return lstat(path.c_str(), &st) == 0;
+}
+
+bool IsSymlink(const std::string& path) {
+    struct stat st = {};
+    return lstat(path.c_str(), &st) == 0 && S_ISLNK(st.st_mode);
+}
+
+bool WriteGzipFile(const std::string& path, const std::string& content) {
+    gzFile gz = gzopen(path.c_str(), "wb");
+    if (!gz) return false;
+    int wr = gzwrite(gz, content.data(), static_cast<unsigned int>(content.size()));
+    int rc = gzclose(gz);
+    return wr == static_cast<int>(content.size()) && rc == Z_OK;
+}
+
+int DetectMaxFcmLevel(const std::string& rootfs, int sdkInt) {
+    int maxLvl = 0;
+    const std::string vintfDir = rootfs + "/system/etc/vintf";
+    if (DIR* d = opendir(vintfDir.c_str())) {
+        while (struct dirent* de = readdir(d)) {
+            const std::string fn(de->d_name);
+            static const std::string kPref = "compatibility_matrix.";
+            static const std::string kSuf = ".xml";
+            if (fn.size() <= kPref.size() + kSuf.size()) continue;
+            if (fn.rfind(kPref, 0) != 0) continue;
+            if (fn.compare(fn.size() - kSuf.size(), kSuf.size(), kSuf) != 0) continue;
+            std::string mid = fn.substr(kPref.size(), fn.size() - kPref.size() - kSuf.size());
+            bool allDig = !mid.empty();
+            for (char c : mid) {
+                if (c < '0' || c > '9') { allDig = false; break; }
+            }
+            if (!allDig) continue;
+            int lvl = std::atoi(mid.c_str());
+            if (lvl > maxLvl) maxLvl = lvl;
+        }
+        closedir(d);
+    }
+    if (maxLvl > 0) return maxLvl;
+    if (sdkInt >= 37) return 202604;
+    if (sdkInt == 36) return 202504;
+    if (sdkInt == 35) return 202404;
+    return std::max(8, sdkInt - 26);
 }
 
 bool IsElf32Binary(const std::string& path) {
@@ -1129,6 +1204,83 @@ int SetOwnerDbTreeUidGid(const std::string& ownerDbPath,
             (void)done;
         }
 
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __atomic_store_n(&h->version, (curVer | 1u) + 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&h->lock, 0u, __ATOMIC_RELEASE);
+    }
+    munmap(mem, static_cast<size_t>(dbSt.st_size));
+    return updated;
+}
+
+struct OwnerSeedSpec {
+    std::string hostPath;
+    uint32_t uid;
+    uint32_t gid;
+    uint32_t mode;
+};
+
+int SeedOwnerDbEntries(const std::string& ownerDbPath,
+                       const std::vector<OwnerSeedSpec>& specs) {
+    if (specs.empty()) return 0;
+    EnsureOwnerDb(ownerDbPath);
+    int fd = open(ownerDbPath.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat dbSt = {};
+    if (fstat(fd, &dbSt) != 0 || dbSt.st_size < static_cast<off_t>(sizeof(OwnerHdr))) {
+        close(fd);
+        return 0;
+    }
+    void* mem = mmap(nullptr, static_cast<size_t>(dbSt.st_size), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (mem == MAP_FAILED) return 0;
+    auto* h = static_cast<OwnerHdr*>(mem);
+    int updated = 0;
+    if (std::memcmp(h->magic, "ELFOWN1\0", 8) == 0 && h->capacity >= 65536u &&
+        (h->capacity & (h->capacity - 1u)) == 0 &&
+        static_cast<uint64_t>(dbSt.st_size) >= sizeof(OwnerHdr) + static_cast<uint64_t>(h->capacity) * sizeof(OwnerRec)) {
+        auto* recs = reinterpret_cast<OwnerRec*>(h + 1);
+        const uint32_t mask = h->capacity - 1u;
+        const uint32_t maxCount = (h->capacity / 8u) * 7u;
+        while (__atomic_exchange_n(&h->lock, 1u, __ATOMIC_ACQUIRE) != 0) usleep(100);
+        uint32_t curVer = __atomic_load_n(&h->version, __ATOMIC_RELAXED);
+        __atomic_store_n(&h->version, curVer | 1u, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        for (const auto& sp : specs) {
+            struct stat st = {};
+            if (lstat(sp.hostPath.c_str(), &st) != 0) continue;
+            const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+            const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+            uint32_t at = static_cast<uint32_t>(OwnerHash(dev, ino)) & mask;
+            uint32_t firstDead = UINT32_MAX;
+            for (uint32_t n = 0; n <= mask; ++n, at = (at + 1u) & mask) {
+                uint32_t fl = recs[at].flags;
+                if (fl == 0) {
+                    uint32_t dst = (firstDead != UINT32_MAX) ? firstDead : at;
+                    if (firstDead == UINT32_MAX && h->count >= maxCount) break;
+                    recs[dst].dev = dev;
+                    recs[dst].ino = ino;
+                    recs[dst].uid = sp.uid;
+                    recs[dst].gid = sp.gid;
+                    recs[dst].mode = sp.mode & 07777u;
+                    recs[dst].flags = kOwnerUsed | kOwnerIds | kOwnerMode;
+                    if (firstDead == UINT32_MAX) ++h->count;
+                    ++updated;
+                    break;
+                }
+                if (fl & kOwnerDead) {
+                    if (firstDead == UINT32_MAX) firstDead = at;
+                    continue;
+                }
+                if (recs[at].dev == dev && recs[at].ino == ino) {
+                    recs[at].uid = sp.uid;
+                    recs[at].gid = sp.gid;
+                    recs[at].mode = sp.mode & 07777u;
+                    recs[at].flags = (fl & ~kOwnerDead) | kOwnerUsed | kOwnerIds | kOwnerMode;
+                    ++updated;
+                    break;
+                }
+            }
+        }
         __atomic_thread_fence(__ATOMIC_RELEASE);
         __atomic_store_n(&h->version, (curVer | 1u) + 1u, __ATOMIC_RELEASE);
         __atomic_store_n(&h->lock, 0u, __ATOMIC_RELEASE);
@@ -2019,7 +2171,7 @@ void AndroidRuntime::SetRefreshRate(int32_t hz) {
             << "; settings put system peak_refresh_rate " << hz << ".0"
             << "; settings put system min_refresh_rate " << hz << ".0"
             << "; cmd display set-user-preferred-display-mode " << w << " " << h << " " << hz;
-        RunGuestCmd(cmd.str(), androidDir_ + "/hap_logs/refresh_switch.log");
+        RunGuestCmd(cmd.str(), WritableLogDir() + "/refresh_switch.log");
         OH_LOG_INFO(LOG_APP, "Switched Android 14 refresh rate live to %dHz (cfg=%d)", hz, cfgIdx);
     }
 }
@@ -2034,6 +2186,9 @@ void AndroidRuntime::OnSurfaceChanged(OHNativeWindow* window, int32_t w, int32_t
         surfaceW_ = w;
         surfaceH_ = h;
         useGfx = running_.load() ? (activeGpuMode_ != "swiftshader") : (gpuMode_ != "swiftshader");
+    }
+    if (window != nullptr) {
+        OH_NativeWindow_NativeWindowSetScalingModeV2(window, OH_SCALING_MODE_SCALE_TO_WINDOW_V2);
     }
     if (useGfx) {
         // When the same OHNativeWindow is merely resized during live window drag,
@@ -2133,6 +2288,9 @@ void AndroidRuntime::OnDisplaySurfaceChanged(int32_t displaySlot, OHNativeWindow
         std::lock_guard<std::mutex> lk(mu_);
         sameWin = (window != nullptr && window == secondaryWindow_[displaySlot]);
         secondaryWindow_[displaySlot] = window;
+    }
+    if (window != nullptr) {
+        OH_NativeWindow_NativeWindowSetScalingModeV2(window, OH_SCALING_MODE_SCALE_TO_WINDOW_V2);
     }
     if (!sameWin) {
         const uint32_t bit = 1u << static_cast<uint32_t>(displaySlot);
@@ -2330,7 +2488,7 @@ void AndroidRuntime::PulseGuestRefreshRate() {
     std::ostringstream cmd;
     cmd << "service call SurfaceFlinger 1035 i32 " << altCfg
         << "; sleep 0.12; service call SurfaceFlinger 1035 i32 " << cfgIdx;
-    bool ok = RunGuestCmd(cmd.str(), androidDir_ + "/hap_logs/refresh_pulse.log");
+    bool ok = RunGuestCmd(cmd.str(), WritableLogDir() + "/refresh_pulse.log");
     OH_LOG_INFO(LOG_APP, "PulseGuestRefreshRate(hz=%{public}d, alt=%{public}d->cfg=%{public}d) -> %{public}d",
                 hz, altCfg, cfgIdx, ok ? 1 : 0);
 }
@@ -2987,7 +3145,7 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
     args.insert(args.end(), {
         "--deny-memfd-prefix", "jit-",
         "--kernel-sysname", "Linux",
-        "--kernel-release", "5.15.0-android14",
+        "--kernel-release", kernelRelease_.empty() ? "5.15.0-android14" : kernelRelease_,
         "--hostname", "localhost",
         "--mount-table", runBase_ + "/global_mounts.bin",
         "--emulate-bpf",
@@ -2998,6 +3156,20 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         "--selinux-default-context", "u:object_r:system_data_file:s0",
         "--proctab", runBase_ + "/proctab.bin",
     });
+    if (!imageHasVendor_) {
+        // Pure AOSP GSIs ship unmodified libselinux.so (calling selinux_status_open + getcon)
+        // and strict ClatCoordinator lgetxattr checks on /sys/fs/bpf & clatd.
+        args.push_back("--selinux-process-context");
+        args.push_back("u:r:su:s0");
+        args.push_back("--selinux-context-rule");
+        args.push_back("/sys/fs/bpf=u:object_r:fs_bpf:s0");
+        args.push_back("--selinux-context-rule");
+        args.push_back("/sys/fs/bpf/net_shared=u:object_r:fs_bpf_net_shared:s0");
+        args.push_back("--selinux-context-rule");
+        args.push_back("/apex/com.android.tethering/bin/for-system=u:object_r:system_file:s0");
+        args.push_back("--selinux-context-rule");
+        args.push_back("/apex/com.android.tethering/bin/for-system/clatd=u:object_r:clatd_exec:s0");
+    }
     if (enableRoot_.load()) {
         args.push_back("--ksu");
         args.push_back(runBase_ + "/ksu_state.bin");
@@ -3064,21 +3236,23 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         args.push_back(schedPol);
     }
 
+    const bool etcIsLink = IsSymlink(rootfs_ + "/etc");
+    const bool productIsLink = IsSymlink(rootfs_ + "/product");
+    const bool sysExtIsLink = IsSymlink(rootfs_ + "/system_ext");
+
     std::vector<std::string> mounts = {
         "-v", "/proc:/proc",
+        "-v", runBase_ + "/config.gz:/proc/config.gz",
+        "-v", runBase_ + "/boot_id:/proc/sys/kernel/random/boot_id",
         "-v", "/dev/null:/dev/null",
         "-v", "/dev/zero:/dev/zero",
         "-v", "/dev/urandom:/dev/urandom",
         "-v", "/dev/random:/dev/random",
         "-v", "/dev/ashmem:/dev/ashmem",
+        "-v", "/dev/ashmem:/dev/ashmem11111111-2222-4333-8444-555555555555",
         "-v", rootfs_ + "/system/apex:/apex",
-        "-v", rootfs_ + "/system/apex/com.android.vndk.current:/apex/com.android.vndk.v34",
         "-v", runBase_ + "/apex-info-list.xml:/apex/apex-info-list.xml",
-        "-v", dataBase_ + "/cache/linkerconfig_a14:/linkerconfig",
-        "-v", rootfs_ + "/system/etc:/etc",
-        "-v", runBase_ + "/resolv.conf:/etc/resolv.conf",
-        "-v", rootfs_ + "/system/product:/product",
-        "-v", rootfs_ + "/system/system_ext:/system_ext",
+        "-v", dataBase_ + "/cache/linkerconfig_" + imageCacheTag_ + ":/linkerconfig",
         "-v", runBase_ + "/__properties__:/dev/__properties__",
         "-v", sockDir + ":/dev/socket",
         "-v", runBase_ + "/dev_input:/dev/input",
@@ -3095,8 +3269,8 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         "-v", dataBase_ + "/data/misc_de:/data_mirror/misc_de/null",
         "-v", dataBase_ + "/data:/data",
         "-v", dataBase_ + "/data/data:/data/user/0",
-        "-v", dataBase_ + "/data/data:/data/data",
         "-v", runBase_ + "/cache:/cache",
+        "-v", runBase_ + "/metadata:/metadata",
         "-v", runBase_ + "/acct:/acct",
         "-v", runBase_ + "/cgroup:/sys/fs/cgroup",
         "-v", runBase_ + "/sys_fs_bpf:/sys/fs/bpf",
@@ -3110,21 +3284,46 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         "-v", runBase_ + "/mnt:/mnt",
         "-v", runBase_ + "/storage:/storage",
     };
+    // Preserve /etc -> /system/etc, /product -> /system/product, /system_ext -> /system/system_ext
+    // symlinks when present (required by Android 17+ ProtoLog realpath("/etc/core.protolog.pb")
+    // and keeps overlay injectLayer_ visible under both /etc and /system/etc).
+    if (etcIsLink) {
+        mounts.push_back("-v");
+        mounts.push_back(runBase_ + "/resolv.conf:/system/etc/resolv.conf");
+    } else {
+        mounts.push_back("-v");
+        mounts.push_back(rootfs_ + "/system/etc:/etc");
+        mounts.push_back("-v");
+        mounts.push_back(runBase_ + "/resolv.conf:/etc/resolv.conf");
+        if (FileExists(injectLayer_ + "/system/etc/prop.default")) {
+            mounts.push_back("-v");
+            mounts.push_back(injectLayer_ + "/system/etc/prop.default:/etc/prop.default");
+        }
+    }
+    if (!productIsLink) {
+        mounts.push_back("-v");
+        mounts.push_back(rootfs_ + "/system/product:/product");
+        if (FileExists(injectLayer_ + "/system/product/etc/build.prop")) {
+            mounts.push_back("-v");
+            mounts.push_back(injectLayer_ + "/system/product/etc/build.prop:/product/etc/build.prop");
+        }
+    }
+    if (!sysExtIsLink) {
+        mounts.push_back("-v");
+        mounts.push_back(rootfs_ + "/system/system_ext:/system_ext");
+        if (FileExists(injectLayer_ + "/system/system_ext/etc/build.prop")) {
+            mounts.push_back("-v");
+            mounts.push_back(injectLayer_ + "/system/system_ext/etc/build.prop:/system_ext/etc/build.prop");
+        }
+    }
+    if (imageHasVndkCurrent_ && !imageHasVndkVersioned_) {
+        mounts.push_back("-v");
+        mounts.push_back(rootfs_ + "/system/apex/com.android.vndk.current:/apex/com.android.vndk.v" +
+                         std::to_string(imageSdkInt_));
+    }
     if (FileExists(injectLayer_ + "/apex/com.android.wifi/javalib/service-wifi.jar")) {
         mounts.push_back("-v");
         mounts.push_back(injectLayer_ + "/apex/com.android.wifi/javalib/service-wifi.jar:/apex/com.android.wifi/javalib/service-wifi.jar");
-    }
-    if (FileExists(injectLayer_ + "/system/product/etc/build.prop")) {
-        mounts.push_back("-v");
-        mounts.push_back(injectLayer_ + "/system/product/etc/build.prop:/product/etc/build.prop");
-    }
-    if (FileExists(injectLayer_ + "/system/system_ext/etc/build.prop")) {
-        mounts.push_back("-v");
-        mounts.push_back(injectLayer_ + "/system/system_ext/etc/build.prop:/system_ext/etc/build.prop");
-    }
-    if (FileExists(injectLayer_ + "/system/etc/prop.default")) {
-        mounts.push_back("-v");
-        mounts.push_back(injectLayer_ + "/system/etc/prop.default:/etc/prop.default");
     }
     if (hostPtyAvailable_) {
         mounts.push_back("-v");
@@ -3132,7 +3331,7 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         mounts.push_back("-v");
         mounts.push_back("/dev/pts:/dev/pts:rw,nodac");
     }
-    if (hostTtyAvailable_) {
+    if (hostTtyAvailable_ && ptySockPath_.empty()) {
         mounts.push_back("-v");
         mounts.push_back("/dev/tty:/dev/tty:rw,nodac");
     }
@@ -3261,6 +3460,10 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         vdevsAndEnv.push_back("--vdev");
         vdevsAndEnv.push_back("/dev/net/tun:" + netSockPath_ + ":tun");
     }
+    if (!ptySockPath_.empty()) {
+        vdevsAndEnv.push_back("--pty-sock");
+        vdevsAndEnv.push_back(ptySockPath_);
+    }
     std::vector<std::string> envArgs = {
         // Android Zygote preloads core shared libraries (libart/libhwui/libskia) once and
         // shares them across all forked app processes via kernel COW. Eager loading keeps
@@ -3277,10 +3480,10 @@ std::vector<std::string> AndroidRuntime::BaseSvboxArgs(bool includeStorageSubmou
         "-e", "ANDROID_RUNTIME_ROOT=/apex/com.android.runtime",
         "-e", "EXTERNAL_STORAGE=/sdcard",
         "-e", "ASEC_MOUNTPOINT=/mnt/asec",
-        "-e", std::string("BOOTCLASSPATH=") + kBootClassPath,
-        "-e", std::string("DEX2OATBOOTCLASSPATH=") + kDex2OatBootClassPath,
-        "-e", std::string("SYSTEMSERVERCLASSPATH=") + kSystemServerClassPath,
-        "-e", std::string("STANDALONE_SYSTEMSERVER_JARS=") + kStandaloneSystemServerJars,
+        "-e", std::string("BOOTCLASSPATH=") + (bootClassPath_.empty() ? kBootClassPath : bootClassPath_),
+        "-e", std::string("DEX2OATBOOTCLASSPATH=") + (dex2OatBootClassPath_.empty() ? kDex2OatBootClassPath : dex2OatBootClassPath_),
+        "-e", std::string("SYSTEMSERVERCLASSPATH=") + (systemServerClassPath_.empty() ? kSystemServerClassPath : systemServerClassPath_),
+        "-e", std::string("STANDALONE_SYSTEMSERVER_JARS=") + (standaloneSystemServerJars_.empty() ? kStandaloneSystemServerJars : standaloneSystemServerJars_),
         "-e", "PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/vendor/bin",
     };
     args.insert(args.end(), vdevsAndEnv.begin(), vdevsAndEnv.end());
@@ -3427,6 +3630,7 @@ pid_t AndroidRuntime::Spawn(const std::vector<std::string>& argv,
             execv(cargs[0], cargs.data());
         }
         int err = errno;
+        svbox_phone::TryExecBuiltinDaemonInChild(argv);
         char msg[256];
         int n = snprintf(msg, sizeof(msg),
                          "exec(%s) failed: uexec=%d execv=%d (%s)\n",
@@ -3695,11 +3899,15 @@ int32_t AndroidRuntime::ReapOrphans(const std::string& sandboxFilesDir) {
             "svbox-binderd",
             "svbox-propd",
             "svbox-net",
+            "svbox-pty",
             "svbox-netd",
             "svbox-audio-service",
             "svbox-cameraserver",
             "svbox-sensors-service",
             "svbox-codec2-service",
+            "svbox-allocator-service",
+            "svbox-composer-service",
+            "svbox-keymint-service",
             "/bin/svbox",
             "qemu-arm",
             "app_process64",
@@ -3902,6 +4110,18 @@ void AndroidRuntime::SetInstanceConfig(const std::string& instanceId,
     }
     if (baseImageId == "redroid14" || baseImageId == "redroid14_3264" || baseImageId == "aosp14_play") {
         baseImageId_ = baseImageId;
+    } else if (!baseImageId.empty() && baseImageId.size() <= 64 &&
+               baseImageId.find('/') == std::string::npos &&
+               baseImageId.find("..") == std::string::npos) {
+        bool safeId = true;
+        for (char c : baseImageId) {
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.')) {
+                safeId = false;
+                break;
+            }
+        }
+        baseImageId_ = safeId ? baseImageId : "redroid14";
     } else if (!baseImageId.empty()) {
         baseImageId_ = "redroid14";
     }
@@ -3939,8 +4159,10 @@ bool AndroidRuntime::IsGmsAvailable() const {
     if (!sandboxFiles_.empty() && FileExists(sandboxFiles_ + "/gms_layer14/system/priv-app/GmsCore/GmsCore.apk")) {
         return true;
     }
-    std::string base = androidDir_.empty() ? "/storage/Users/currentUser/Workspace/svbox-Android" : androidDir_;
-    return FileExists(base + "/gms_layer14/system/priv-app/GmsCore/GmsCore.apk");
+    if (!androidDir_.empty()) {
+        return FileExists(androidDir_ + "/gms_layer14/system/priv-app/GmsCore/GmsCore.apk");
+    }
+    return false;
 }
 
 bool AndroidRuntime::IsMicrogAvailable() const {
@@ -3951,8 +4173,10 @@ bool AndroidRuntime::IsMicrogAvailable() const {
     if (!sandboxFiles_.empty() && FileExists(sandboxFiles_ + "/microg_layer14/system/priv-app/GmsCore/GmsCore.apk")) {
         return true;
     }
-    std::string base = androidDir_.empty() ? "/storage/Users/currentUser/Workspace/svbox-Android" : androidDir_;
-    return FileExists(base + "/microg_layer14/system/priv-app/GmsCore/GmsCore.apk");
+    if (!androidDir_.empty()) {
+        return FileExists(androidDir_ + "/microg_layer14/system/priv-app/GmsCore/GmsCore.apk");
+    }
+    return false;
 }
 
 std::string AndroidRuntime::ActiveInstanceId() const {
@@ -4233,6 +4457,15 @@ std::string AndroidRuntime::Start(const std::string& sandboxTempDir,
         }
     } else if (chosenBaseImage == "aosp14_play" && hasUsableSandboxRootfs(imgAospPlay)) {
         rootfs = imgAospPlay;
+    } else if (chosenBaseImage != "redroid14" && !chosenBaseImage.empty() &&
+               chosenBaseImage.find('/') == std::string::npos &&
+               chosenBaseImage.find("..") == std::string::npos) {
+        const std::string customRootfs = sandboxFiles + "/images/" + chosenBaseImage + "/rootfs";
+        if (hasUsableSandboxRootfs(customRootfs)) {
+            rootfs = customRootfs;
+        } else {
+            return "未找到系统镜像「" + chosenBaseImage + "」，请先在固件管理中重新导入";
+        }
     } else {
         if (hasUsableSandboxRootfs(imgRedroid64)) {
             rootfs = imgRedroid64;
@@ -5022,7 +5255,7 @@ void AndroidRuntime::LogdwLoop(std::string sockPath, std::string outPath) {
             out.flush();
         }
         if (prio >= 6 && tagLen > 0) {
-            if (svbox_phone::ShouldUseSignedHspNative() ||
+            if (prio >= 7 || svbox_phone::ShouldUseSignedHspNative() ||
                 (tagLen == 4 && std::memcmp(tag, "artd", 4) == 0) ||
                 (tagLen == 4 && std::memcmp(tag, "libc", 4) == 0) ||
                 (tagLen == 6 && std::memcmp(tag, "linker", 6) == 0) ||
@@ -5179,13 +5412,18 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     const std::string svboxNet =
         pickFirst3(guestBin + "/svbox-net", hnpBin + "/svbox-net",
                    "/storage/Users/currentUser/Workspace/svbox/build/svbox-net");
+    const std::string svboxPty =
+        pickFirst3(guestBin + "/svbox-pty", hnpBin + "/svbox-pty", "");
     const std::string sockDir = runBase_ + "/sockets";
     const std::string propDir = runBase_ + "/__properties__";
     const std::string ipcDir = runBase_ + "/ipc";
 
     // Ephemeral per-boot runtime directories (under sandboxTempDir)
     const char* runDirs[] = {
-        "", "/sockets", "/__properties__", "/ipc", "/linkerconfig", "/cache", "/acct", "/cgroup",
+        "", "/sockets", "/__properties__", "/ipc", "/linkerconfig", "/cache",
+        "/metadata", "/metadata/aconfig", "/metadata/aconfig/flags",
+        "/metadata/aconfig/maps", "/metadata/aconfig/boot",
+        "/acct", "/cgroup", "/cgroup/system", "/cgroup/apps",
         "/sys_fs_bpf", "/sys_fs_bpf/netd_shared", "/sys_fs_bpf/net_shared",
         "/sys_power", "/dev_input", "/dev_bus_usb", "/dev_bus_usb/001", "/cpuset", "/cpuset/foreground", "/cpuset/background",
         "/cpuset/system-background", "/cpuset/top-app", "/stune", "/stune/foreground",
@@ -5204,39 +5442,66 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         MkdirP(runBase_ + sub);
     }
 
-    // Rebuild ephemeral overlay upper + injection layer + linkerconfig + tmpfs scratch cleanly
+    // Rebuild ephemeral overlay upper + injection layer + linkerconfig + metadata + tmpfs scratch cleanly
     // on every boot so GPU switches never leave stale HALs and dead per-app tmpfs dirs never linger.
     // Forget any owner.db entries for ephemeral trees before deleting them on the host.
-    ForgetOwnerDbTree(dataBase_ + "/owner.db", { rootUpper_, injectLayer_, runBase_ + "/linkerconfig", runBase_ + "/tmpfs", runBase_ + "/data_mirror", runBase_ + "/sys_cpu", runBase_ + "/sys_power_supply", runBase_ + "/sys_thermal", runBase_ + "/sys_net" });
+    ForgetOwnerDbTree(dataBase_ + "/owner.db", { rootUpper_, injectLayer_, runBase_ + "/linkerconfig", runBase_ + "/metadata", runBase_ + "/tmpfs", runBase_ + "/data_mirror", runBase_ + "/sys_cpu", runBase_ + "/sys_power_supply", runBase_ + "/sys_thermal", runBase_ + "/sys_net" });
     RemoveDirRecursive(rootUpper_);
     MkdirP(rootUpper_);
     RemoveDirRecursive(injectLayer_);
     MkdirP(injectLayer_);
     RemoveDirRecursive(runBase_ + "/linkerconfig");
     MkdirP(runBase_ + "/linkerconfig");
+    RemoveDirRecursive(runBase_ + "/metadata");
+    MkdirP(runBase_ + "/metadata/aconfig/flags");
+    MkdirP(runBase_ + "/metadata/aconfig/maps");
+    MkdirP(runBase_ + "/metadata/aconfig/boot");
     RemoveDirRecursive(runBase_ + "/tmpfs");
     MkdirP(runBase_ + "/tmpfs");
     // Restrict /data_mirror to root-only (0700) so unprivileged apps (uid >= 10000) cannot
     // bypass Zygote's per-app tmpfs mount namespace via /data_mirror.
     chmod((runBase_ + "/data_mirror").c_str(), 0700);
 
-    // Probe HarmonyOS host PTY & controlling-terminal availability once per boot
-    // (same direct kernel PTY passthrough as svbox-Linux OpenCode/ChatGPT profiles)
-    // and seed mountpoint stubs in rootUpper_/dev so `ls /dev` enumerates them.
+    // 5-step runtime probe of host PTY & controlling-terminal availability (works on both
+    // PC and Phone, Debug and Release): verifies open(/dev/ptmx), TIOCSPTLCK+TIOCGPTN,
+    // open(/dev/pts/N), TCGETS ioctl, and a live 1-byte slave->master loopback.
+    // Only when all 5 succeed do we bind host /dev/ptmx + /dev/pts directly; otherwise
+    // BootWorker launches svbox-pty as a transparent userspace Unix98 PTY fallback.
+    // Always seed mountpoint stubs in rootUpper_/dev so `ls /dev` enumerates them.
+    int hostPtyProbeErr = 0;
+    bool hostPtyPtmxOk = false;
+    bool hostPtyPtsOk = false;
+    bool hostPtyIoOk = false;
     {
-        bool ptmxOk = false;
-        bool ptsOk = false;
         int probeErr = 0;
         int mfd = open("/dev/ptmx", O_RDWR | O_NOCTTY | O_CLOEXEC);
         if (mfd >= 0) {
-            ptmxOk = true;
+            hostPtyPtmxOk = true;
             int unlock = 0;
             int ptn = -1;
             if (ioctl(mfd, TIOCSPTLCK, &unlock) == 0 && ioctl(mfd, TIOCGPTN, &ptn) == 0 && ptn >= 0) {
                 std::string spath = "/dev/pts/" + std::to_string(ptn);
                 int sfd = open(spath.c_str(), O_RDWR | O_NOCTTY | O_CLOEXEC);
                 if (sfd >= 0) {
-                    ptsOk = true;
+                    hostPtyPtsOk = true;
+                    unsigned char tios[64] = {};
+                    if (ioctl(sfd, TCGETS, tios) == 0) {
+                        const char probeByte = 'P';
+                        if (write(sfd, &probeByte, 1) == 1) {
+                            struct pollfd pfd = { mfd, POLLIN, 0 };
+                            char got = 0;
+                            if (poll(&pfd, 1, 100) > 0 && (pfd.revents & POLLIN) &&
+                                read(mfd, &got, 1) == 1 && got == probeByte) {
+                                hostPtyIoOk = true;
+                            } else {
+                                probeErr = errno ? errno : EIO;
+                            }
+                        } else {
+                            probeErr = errno;
+                        }
+                    } else {
+                        probeErr = errno;
+                    }
                     close(sfd);
                 } else {
                     probeErr = errno;
@@ -5248,20 +5513,18 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         } else {
             probeErr = errno;
         }
-        hostPtyAvailable_ = (ptmxOk && ptsOk);
+        hostPtyAvailable_ = (hostPtyPtmxOk && hostPtyPtsOk && hostPtyIoOk);
         hostTtyAvailable_ = (access("/dev/tty", F_OK) == 0);
+        hostPtyProbeErr = probeErr;
         MkdirP(rootUpper_ + "/dev");
         chmod((rootUpper_ + "/dev").c_str(), 0755);
-        if (hostPtyAvailable_) {
-            MkdirP(rootUpper_ + "/dev/pts");
-            chmod((rootUpper_ + "/dev/pts").c_str(), 0755);
-            WriteFile(rootUpper_ + "/dev/ptmx", "");
-        }
-        if (hostTtyAvailable_) {
-            WriteFile(rootUpper_ + "/dev/tty", "");
-        }
-        OH_LOG_WARN(LOG_APP, "Host PTY probe: ptmx=%d pts=%d tty=%d err=%d",
-                    ptmxOk ? 1 : 0, ptsOk ? 1 : 0, hostTtyAvailable_ ? 1 : 0, probeErr);
+        MkdirP(rootUpper_ + "/dev/pts");
+        chmod((rootUpper_ + "/dev/pts").c_str(), 0755);
+        WriteFile(rootUpper_ + "/dev/ptmx", "");
+        WriteFile(rootUpper_ + "/dev/tty", "");
+        OH_LOG_WARN(LOG_APP, "Host PTY probe: ptmx=%{public}d pts=%{public}d io=%{public}d tty=%{public}d err=%{public}d",
+                    hostPtyPtmxOk ? 1 : 0, hostPtyPtsOk ? 1 : 0, hostPtyIoOk ? 1 : 0,
+                    hostTtyAvailable_ ? 1 : 0, probeErr);
     }
 
     // Persistent Android 14 /data partition (under sandboxFilesDir/userdata14)
@@ -5290,12 +5553,39 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "/data/app-ephemeral", "/data/app-asec", "/data/app-lib", "/data/app-staging",
         "/data/data", "/data/dalvik-cache/arm64", "/data/dalvik-cache/arm", "/data/dalvik-cache/profiles",
         "/data/resource-cache", "/data/anr", "/data/tombstones", "/data/local/tmp",
-        "/data/property", "/data/apex/active", "/data/rollback", "/data/server_configurable_flags",
+        "/data/property", "/data/apex/active", "/data/apex/sessions", "/data/rollback", "/data/server_configurable_flags",
         "/data/backup", "/data/cache", "/data/incremental", "/data/ota", "/data/preloads",
         "/data/ss", "/data/vendor"
     };
     for (const char* sub : dataDirs) {
         MkdirP(dataBase_ + sub);
+    }
+    // HarmonyOS appspawn applies umask 0007 (clearing 'other' bits to 0750), which blocks
+    // unprivileged Android UIDs (>= 10000, e.g. PackageInstaller / SystemUI) from traversing
+    // /data, /data/app, /data/app-staging, /data/user, /data/user_de, and /data/local/tmp
+    // when POSIX DAC enforcement is active. Explicitly chmod to standard AOSP init.rc modes.
+    const char* traverse771Dirs[] = {
+        "/data", "/data/app", "/data/app-private", "/data/app-ephemeral", "/data/app-asec",
+        "/data/app-lib", "/data/app-staging", "/data/data", "/data/user/0", "/data/user_de/0",
+        "/data/local/tmp", "/data/dalvik-cache", "/data/dalvik-cache/arm64",
+        "/data/dalvik-cache/arm", "/data/dalvik-cache/profiles", "/data/resource-cache",
+        "/data/misc", "/data/misc/profiles", "/data/misc/profiles/cur",
+        "/data/misc/profiles/cur/0", "/data/misc/profiles/ref",
+        "/data/misc_ce/0", "/data/misc_de/0", "/data/vendor_ce/0", "/data/vendor_de/0",
+        "/data/system", "/data/system/users", "/data/system/users/0",
+        "/data/system_ce", "/data/system_ce/0", "/data/system_de", "/data/system_de/0",
+        "/data/cache", "/data/property", "/data/apex", "/data/apex/active", "/data/apex/sessions",
+        "/data/vendor"
+    };
+    for (const char* sub : traverse771Dirs) {
+        chmod((dataBase_ + sub).c_str(), 0771);
+    }
+    const char* traverse711Dirs[] = {
+        "/data/user", "/data/user_de", "/data/local",
+        "/data/misc_ce", "/data/misc_de", "/data/vendor_ce", "/data/vendor_de"
+    };
+    for (const char* sub : traverse711Dirs) {
+        chmod((dataBase_ + sub).c_str(), 0711);
     }
     chmod((dataBase_ + "/data/misc/shared_relro").c_str(), 01777);
     chmod((dataBase_ + "/data/misc/adb").c_str(), 0750);
@@ -5385,54 +5675,28 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     WriteFile(runBase_ + "/sys_power/state", "mem\n");
     WriteFile(runBase_ + "/sys_power/wakeup_count", "0\n");
 
-    // Stage Android 14 BPF map/program descriptors for svbox --emulate-bpf
-    // (exact specs parsed from /system/etc/bpf/{gpuMem,gpuWork}.o and
-    // com.android.tethering/etc/bpf/{netd,block,clatd,dscpPolicy}.o)
-    struct BpfSpec { const char* rel; const char* meta; };
-    static const BpfSpec kAndroid14BpfSpecs[] = {
-        { "/map_gpuMem_gpu_mem_total_map",                   "bpf-map type=1 key=8 value=8 max=1024\n" },
-        { "/prog_gpuMem_tracepoint_gpu_mem_gpu_mem_total",   "bpf-prog type=5\n" },
-        { "/map_gpuWork_gpu_work_map",                       "bpf-map type=1 key=8 value=32 max=512\n" },
-        { "/map_gpuWork_gpu_work_global_data",               "bpf-map type=2 key=4 value=8 max=1\n" },
-        { "/prog_gpuWork_tracepoint_power_gpu_work_period",  "bpf-prog type=5\n" },
-        { "/netd_shared/map_netd_configuration_map",         "bpf-map type=2 key=4 value=4 max=2\n" },
-        { "/netd_shared/map_netd_cookie_tag_map",            "bpf-map type=1 key=8 value=8 max=10000\n" },
-        { "/netd_shared/map_netd_uid_counterset_map",        "bpf-map type=1 key=4 value=1 max=4000\n" },
-        { "/netd_shared/map_netd_app_uid_stats_map",         "bpf-map type=1 key=4 value=32 max=10000\n" },
-        { "/netd_shared/map_netd_stats_map_A",               "bpf-map type=1 key=16 value=32 max=5000\n" },
-        { "/netd_shared/map_netd_stats_map_B",               "bpf-map type=1 key=16 value=32 max=5000\n" },
-        { "/netd_shared/map_netd_iface_stats_map",           "bpf-map type=1 key=4 value=32 max=1000\n" },
-        { "/netd_shared/map_netd_uid_owner_map",             "bpf-map type=1 key=4 value=8 max=4000\n" },
-        { "/netd_shared/map_netd_uid_permission_map",        "bpf-map type=1 key=4 value=1 max=4000\n" },
-        { "/netd_shared/map_netd_iface_index_name_map",      "bpf-map type=1 key=4 value=16 max=1000\n" },
-        { "/netd_shared/map_netd_packet_trace_enabled_map",  "bpf-map type=2 key=4 value=1 max=1\n" },
-        { "/netd_shared/map_netd_packet_trace_ringbuf",      "bpf-map type=27 key=0 value=0 max=32768\n" },
-        { "/netd_shared/prog_netd_schedact_ingress_account", "bpf-prog type=3\n" },
-        { "/netd_shared/prog_netd_cgroupskb_egress_stats",   "bpf-prog type=8\n" },
-        { "/netd_shared/prog_netd_cgroupskb_ingress_stats",  "bpf-prog type=8\n" },
-        { "/netd_shared/prog_netd_cgroupsock_inet_create",   "bpf-prog type=9\n" },
-        { "/netd_shared/prog_netd_skfilter_allowlist_xtbpf", "bpf-prog type=1\n" },
-        { "/netd_shared/prog_netd_skfilter_denylist_xtbpf",  "bpf-prog type=1\n" },
-        { "/netd_shared/prog_netd_skfilter_egress_xtbpf",    "bpf-prog type=1\n" },
-        { "/netd_shared/prog_netd_skfilter_ingress_xtbpf",   "bpf-prog type=1\n" },
-        { "/net_shared/map_block_blocked_ports_map",         "bpf-map type=2 key=4 value=8 max=1024\n" },
-        { "/net_shared/prog_block_bind4_block_port",         "bpf-prog type=8\n" },
-        { "/net_shared/prog_block_bind6_block_port",         "bpf-prog type=8\n" },
-        { "/net_shared/map_clatd_clat_ingress6_map",         "bpf-map type=1 key=36 value=8 max=16\n" },
-        { "/net_shared/map_clatd_clat_egress4_map",          "bpf-map type=1 key=8 value=40 max=16\n" },
-        { "/net_shared/prog_clatd_schedcls_egress4_clat_rawip",  "bpf-prog type=3\n" },
-        { "/net_shared/prog_clatd_schedcls_ingress6_clat_rawip", "bpf-prog type=3\n" },
-        { "/net_shared/prog_clatd_schedcls_ingress6_clat_ether", "bpf-prog type=3\n" },
-        { "/net_shared/map_dscpPolicy_socket_policy_cache_map",  "bpf-map type=1 key=8 value=44 max=1024\n" },
-        { "/net_shared/map_dscpPolicy_ipv4_dscp_policies_map",   "bpf-map type=2 key=4 value=48 max=16\n" },
-        { "/net_shared/map_dscpPolicy_ipv6_dscp_policies_map",   "bpf-map type=2 key=4 value=48 max=16\n" },
-        { "/net_shared/prog_dscpPolicy_schedcls_set_dscp_ether", "bpf-prog type=3\n" },
-    };
-    for (const auto& sp : kAndroid14BpfSpecs) {
-        std::string p = runBase_ + "/sys_fs_bpf" + sp.rel;
-        WriteFile(p, sp.meta);
-        chmod(p.c_str(), 0644);
-    }
+    // Synthesize /proc/config.gz (Android 15+ Debug.isVmapStack()) and
+    // /proc/sys/kernel/random/boot_id (Android 16+ libcutils ashmem<boot_id>).
+    WriteGzipFile(runBase_ + "/config.gz",
+                  "CONFIG_64BIT=y\n"
+                  "CONFIG_VMAP_STACK=y\n"
+                  "CONFIG_ADVISE_SYSCALLS=y\n"
+                  "CONFIG_BPF=y\n"
+                  "CONFIG_BPF_SYSCALL=y\n"
+                  "CONFIG_CGROUPS=y\n"
+                  "CONFIG_EPOLL=y\n"
+                  "CONFIG_EVENTFD=y\n"
+                  "CONFIG_FUTEX=y\n"
+                  "CONFIG_INET=y\n"
+                  "CONFIG_IPV6=y\n"
+                  "CONFIG_NET=y\n"
+                  "CONFIG_SHMEM=y\n"
+                  "CONFIG_UNIX=y\n"
+                  "CONFIG_ANDROID_BINDER_IPC=y\n"
+                  "CONFIG_PSI=y\n");
+    chmod((runBase_ + "/config.gz").c_str(), 0644);
+    WriteFile(runBase_ + "/boot_id", "11111111-2222-4333-8444-555555555555\n");
+    chmod((runBase_ + "/boot_id").c_str(), 0444);
 
     std::string activeCpusetSnap;
     std::string profileSnap;
@@ -5483,7 +5747,60 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         winWSnap = surfaceW_;
         winHSnap = surfaceH_;
     }
-    const bool useGfx = (gpuModeSnap == "gles" || gpuModeSnap == "vulkan");
+    // Dynamic introspection of already-extracted rootfs (re-verified after lazy tar extract if needed)
+    auto refreshImageMeta = [&]() {
+        svbox::GsiMetadata m;
+        std::string merr;
+        if (svbox::IntrospectRootfs(rootfs_, m, merr)) {
+            imageSdkInt_ = m.sdkInt > 0 ? m.sdkInt : 34;
+            imageFcmLevel_ = DetectMaxFcmLevel(rootfs_, imageSdkInt_);
+            imageRelease_ = m.release.empty() ? "14" : m.release;
+            imageBuildId_ = m.buildId.empty() ? "UD2A.240505.001.W1" : m.buildId;
+            imageSecurityPatch_ = m.securityPatch.empty() ? "2024-06-05" : m.securityPatch;
+            imageHasVendor_ = m.hasVendor;
+            struct stat vst{};
+            imageHasVndkCurrent_ = (stat((rootfs_ + "/system/apex/com.android.vndk.current").c_str(), &vst) == 0 && S_ISDIR(vst.st_mode));
+            imageHasVndkVersioned_ = (stat((rootfs_ + "/system/apex/com.android.vndk.v" + std::to_string(imageSdkInt_)).c_str(), &vst) == 0 && S_ISDIR(vst.st_mode));
+            if (imageSdkInt_ >= 37) kernelRelease_ = "6.18.0-android17";
+            else if (imageSdkInt_ == 36) kernelRelease_ = "6.12.0-android16";
+            else if (imageSdkInt_ == 35) kernelRelease_ = "6.1.0-android15";
+            else kernelRelease_ = "5.15.0-android14";
+            // Keep legacy cache dir name "a14" for Redroid 14; isolate per-image for GSIs / newer SDKs
+            if (imageHasVendor_ && imageSdkInt_ == 34) {
+                imageCacheTag_ = "a14";
+            } else {
+                uint32_t h = 2166136261u;
+                for (unsigned char c : rootfs_) { h ^= c; h *= 16777619u; }
+                char tagBuf[32];
+                snprintf(tagBuf, sizeof(tagBuf), "a%d_%08x", imageSdkInt_, h);
+                imageCacheTag_ = tagBuf;
+            }
+            if (!svbox_phone::ShouldUseSignedHspNative() && !qemuArmPath_.empty()) {
+                has32Bit_ = m.has32Bit;
+            }
+        } else {
+            imageSdkInt_ = 34;
+            imageFcmLevel_ = 8;
+            imageRelease_ = "14";
+            imageBuildId_ = "UD2A.240505.001.W1";
+            imageSecurityPatch_ = "2024-06-05";
+            imageHasVendor_ = true;
+            imageHasVndkCurrent_ = true;
+            imageHasVndkVersioned_ = false;
+            imageCacheTag_ = "a14";
+            kernelRelease_ = "5.15.0-android14";
+        }
+        bootClassPath_ = kBootClassPath;
+        dex2OatBootClassPath_ = kDex2OatBootClassPath;
+        systemServerClassPath_ = kSystemServerClassPath;
+        standaloneSystemServerJars_ = kStandaloneSystemServerJars;
+    };
+    refreshImageMeta();
+    // Pure GSIs have no Redroid software gralloc/hwcomposer, so always use hardware gfxstream.
+    if (!imageHasVendor_ && gpuModeSnap != "gles" && gpuModeSnap != "vulkan") {
+        gpuModeSnap = "gles";
+    }
+    const bool useGfx = !imageHasVendor_ || (gpuModeSnap == "gles" || gpuModeSnap == "vulkan");
     const bool useVk = (gpuModeSnap == "vulkan");
 
     const int32_t targetHz = refreshRate_.load();
@@ -5513,8 +5830,8 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     if (effDevice.empty()) effDevice = "aln";
     const std::string buildInc = "11842670";
     const std::string buildFp = effBrand + "/" + effDevice + "/" + effDevice +
-                                ":14/UD2A.240505.001.W1/" + buildInc + ":" + buildType + "/" + buildTags;
-    const std::string buildDesc = effDevice + "-" + buildType + " 14 UD2A.240505.001.W1 " + buildInc + " " + buildTags;
+                                ":" + imageRelease_ + "/" + imageBuildId_ + "/" + buildInc + ":" + buildType + "/" + buildTags;
+    const std::string buildDesc = effDevice + "-" + buildType + " " + imageRelease_ + " " + imageBuildId_ + " " + buildInc + " " + buildTags;
 
     const std::string hostHw = ReadHostHardwareName();
     std::string socManuf = "ARM";
@@ -6297,6 +6614,13 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         WriteFile(img3264Dir + "/.ready", "image=redroid/redroid:14.0.0-latest\n");
         logLine("Rootfs14_3264 import complete -> " + rootfs_ + " (" + extRes + ")");
     }
+    refreshImageMeta();
+    logLine("Image introspected: Android " + imageRelease_ + " (API " + std::to_string(imageSdkInt_) +
+            ", build=" + imageBuildId_ + ", hasVendor=" + std::to_string(imageHasVendor_ ? 1 : 0) +
+            ", vndkCur=" + std::to_string(imageHasVndkCurrent_ ? 1 : 0) +
+            ", vndkVer=" + std::to_string(imageHasVndkVersioned_ ? 1 : 0) +
+            ", 32bit=" + std::to_string(has32Bit_ ? 1 : 0) +
+            ", kernel=" + kernelRelease_ + ", cacheTag=" + imageCacheTag_ + ")");
 
     static const char* kGuestGpuLibs[] = {
         "libandroidemu.so",
@@ -6315,8 +6639,106 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "hw/vulkan.ranchu.so",
     };
 
-    // Generate ephemeral /apex/apex-info-list.xml for Android 14 linkerconfig & apexd consumers
-    WriteApexInfoListXml(rootfs_ + "/system/apex", runBase_ + "/apex-info-list.xml");
+    // Stage Android 14-17 BPF map/program descriptors for svbox --emulate-bpf
+    // (exact specs parsed from /system/etc/bpf/{gpuMem,gpuWork}.o and
+    // com.android.tethering/etc/bpf/{netd,block,clatd,dscpPolicy}.o across API 34-37)
+    {
+        struct BpfSpec { const char* rel; const char* meta; };
+        const char* ingressDiscardMeta = (imageSdkInt_ >= 37)
+            ? "bpf-map type=1 key=16 value=4 max=100\n"
+            : "bpf-map type=1 key=16 value=8 max=100\n";
+        const char* skStorageMeta = (imageSdkInt_ >= 37)
+            ? "bpf-map type=24 key=4 value=152 max=0\n"
+            : "bpf-map type=24 key=4 value=8 max=0\n";
+        const BpfSpec kBpfSpecs[] = {
+            { "/map_gpuMem_gpu_mem_total_map",                       "bpf-map type=1 key=8 value=8 max=1024\n" },
+            { "/prog_gpuMem_tracepoint_gpu_mem_gpu_mem_total",       "bpf-prog type=5\n" },
+            { "/map_gpuWork_gpu_work_map",                           "bpf-map type=1 key=8 value=32 max=512\n" },
+            { "/map_gpuWork_gpu_work_global_data",                   "bpf-map type=2 key=4 value=8 max=1\n" },
+            { "/prog_gpuWork_tracepoint_power_gpu_work_period",      "bpf-prog type=5\n" },
+            { "/netd_shared/map_netd_configuration_map",             "bpf-map type=2 key=4 value=4 max=2\n" },
+            { "/netd_shared/map_netd_cookie_tag_map",                "bpf-map type=1 key=8 value=8 max=10000\n" },
+            { "/netd_shared/map_netd_uid_counterset_map",            "bpf-map type=1 key=4 value=1 max=4000\n" },
+            { "/netd_shared/map_netd_app_uid_stats_map",             "bpf-map type=1 key=4 value=32 max=10000\n" },
+            { "/netd_shared/map_netd_stats_map_A",                   "bpf-map type=1 key=16 value=32 max=5000\n" },
+            { "/netd_shared/map_netd_stats_map_B",                   "bpf-map type=1 key=16 value=32 max=5000\n" },
+            { "/netd_shared/map_netd_iface_stats_map",               "bpf-map type=1 key=4 value=32 max=1000\n" },
+            { "/netd_shared/map_netd_uid_owner_map",                 "bpf-map type=1 key=4 value=8 max=4000\n" },
+            { "/netd_shared/map_netd_uid_permission_map",            "bpf-map type=1 key=4 value=1 max=4000\n" },
+            { "/netd_shared/map_netd_iface_index_name_map",          "bpf-map type=1 key=4 value=16 max=1000\n" },
+            { "/netd_shared/map_netd_packet_trace_enabled_map",      "bpf-map type=2 key=4 value=1 max=1\n" },
+            { "/netd_shared/map_netd_packet_trace_ringbuf",          "bpf-map type=27 key=0 value=0 max=32768\n" },
+            { "/netd_shared/map_netd_data_saver_enabled_map",        "bpf-map type=2 key=4 value=1 max=1\n" },
+            { "/netd_shared/map_netd_blocked_ports_map",             "bpf-map type=2 key=4 value=8 max=1024\n" },
+            { "/netd_shared/map_netd_ingress_discard_map",           ingressDiscardMeta },
+            { "/netd_shared/map_netd_lock_array_test_map",           "bpf-map type=2 key=4 value=1 max=1\n" },
+            { "/netd_shared/map_netd_lock_hash_test_map",            "bpf-map type=1 key=4 value=1 max=1\n" },
+            { "/netd_shared/map_netd_sk_storage",                    skStorageMeta },
+            { "/netd_shared/map_netd_local_net_access_map",          "bpf-map type=11 key=28 value=1 max=1000\n" },
+            { "/netd_shared/map_netd_local_net_blocked_uid_map",     "bpf-map type=1 key=4 value=1 max=1000\n" },
+            { "/netd_shared/map_netd_uid_permission_chunk_map",      "bpf-map type=1 key=4 value=1024 max=1000\n" },
+            { "/netd_shared/map_netd_netd_pid_map",                  "bpf-map type=2 key=4 value=4 max=1\n" },
+            { "/netd_shared/map_netd_local_net_uid_host_allowlist_map", "bpf-map type=11 key=28 value=1 max=1000\n" },
+            { "/netd_shared/map_netd_local_net_note_op_ringbuf",     "bpf-map type=27 key=0 value=0 max=32768\n" },
+            { "/netd_shared/map_netd_local_net_note_op_cache_map",   "bpf-map type=9 key=4 value=4 max=1000\n" },
+            { "/netd_shared/map_netd_local_net_cache_generation_id_map", "bpf-map type=2 key=4 value=8 max=1\n" },
+            { "/netd_shared/map_netd_loopback_access_ringbuf",       "bpf-map type=27 key=0 value=0 max=32768\n" },
+            { "/netd_shared/map_netd_loopback_access_cache_map",     "bpf-map type=9 key=12 value=8 max=1000\n" },
+            { "/netd_shared/map_netd_loopback_permission_enabled_map", "bpf-map type=2 key=4 value=1 max=1\n" },
+            { "/netd_shared/map_netd_tcp_metrics_ringbuf",           "bpf-map type=27 key=0 value=0 max=32768\n" },
+            { "/netd_shared/map_netd_test_ringbuf",                  "bpf-map type=27 key=0 value=0 max=32768\n" },
+            { "/netd_shared/map_netd_l4s_conn_counter",              "bpf-map type=2 key=4 value=4 max=16\n" },
+            { "/netd_shared/map_netd_l4s_accecn_enabled_map",        "bpf-map type=2 key=4 value=1 max=1\n" },
+            { "/netd_shared/map_netd_l4s_accecn_ce_map",             "bpf-map type=9 key=4 value=4 max=128\n" },
+            { "/netd_shared/map_netd_l4s_accecn_byte_map",           "bpf-map type=9 key=4 value=24 max=128\n" },
+            { "/netd_shared/map_netd_l4s_accecn_mss_map",            "bpf-map type=9 key=4 value=2 max=128\n" },
+            { "/netd_shared/prog_netd_schedact_ingress_account",     "bpf-prog type=3\n" },
+            { "/netd_shared/prog_netd_cgroupskb_egress_stats",       "bpf-prog type=8\n" },
+            { "/netd_shared/prog_netd_cgroupskb_ingress_stats",      "bpf-prog type=8\n" },
+            { "/netd_shared/prog_netd_cgroupsock_inet_create",       "bpf-prog type=9\n" },
+            { "/netd_shared/prog_netd_cgroupsockrelease_inet_release", "bpf-prog type=9\n" },
+            { "/netd_shared/prog_netd_skfilter_allowlist_xtbpf",     "bpf-prog type=1\n" },
+            { "/netd_shared/prog_netd_skfilter_denylist_xtbpf",      "bpf-prog type=1\n" },
+            { "/netd_shared/prog_netd_skfilter_egress_xtbpf",        "bpf-prog type=1\n" },
+            { "/netd_shared/prog_netd_skfilter_ingress_xtbpf",       "bpf-prog type=1\n" },
+            { "/netd_shared/prog_netd_sockops_accecn_option",        "bpf-prog type=13\n" },
+            { "/netd_shared/prog_netd_schedcls_ingress_accecn_eth",  "bpf-prog type=3\n" },
+            { "/netd_shared/prog_netd_schedcls_egress_accecn_eth",   "bpf-prog type=3\n" },
+            { "/netd_shared/prog_netd_schedcls_ingress_accecn_rawip", "bpf-prog type=3\n" },
+            { "/netd_shared/prog_netd_schedcls_egress_accecn_rawip", "bpf-prog type=3\n" },
+            { "/netd_shared/prog_netd_bind4_inet4_bind",             "bpf-prog type=8\n" },
+            { "/netd_shared/prog_netd_bind6_inet6_bind",             "bpf-prog type=8\n" },
+            { "/netd_shared/prog_netd_connect4_inet4_connect",       "bpf-prog type=8\n" },
+            { "/netd_shared/prog_netd_connect6_inet6_connect",       "bpf-prog type=8\n" },
+            { "/netd_shared/prog_netd_recvmsg4_udp4_recvmsg",        "bpf-prog type=8\n" },
+            { "/netd_shared/prog_netd_recvmsg6_udp6_recvmsg",        "bpf-prog type=8\n" },
+            { "/netd_shared/prog_netd_sendmsg4_udp4_sendmsg",        "bpf-prog type=8\n" },
+            { "/netd_shared/prog_netd_sendmsg6_udp6_sendmsg",        "bpf-prog type=8\n" },
+            { "/netd_shared/prog_netd_getsockopt_prog",              "bpf-prog type=8\n" },
+            { "/netd_shared/prog_netd_setsockopt_prog",              "bpf-prog type=8\n" },
+            { "/netd_shared/mainline_done",                          "1\n" },
+            { "/net_shared/map_block_blocked_ports_map",             "bpf-map type=2 key=4 value=8 max=1024\n" },
+            { "/net_shared/prog_block_bind4_block_port",             "bpf-prog type=8\n" },
+            { "/net_shared/prog_block_bind6_block_port",             "bpf-prog type=8\n" },
+            { "/net_shared/map_clatd_clat_ingress6_map",             "bpf-map type=1 key=36 value=8 max=16\n" },
+            { "/net_shared/map_clatd_clat_egress4_map",              "bpf-map type=1 key=8 value=40 max=16\n" },
+            { "/net_shared/prog_clatd_schedcls_egress4_clat_rawip",  "bpf-prog type=3\n" },
+            { "/net_shared/prog_clatd_schedcls_ingress6_clat_rawip", "bpf-prog type=3\n" },
+            { "/net_shared/prog_clatd_schedcls_ingress6_clat_ether", "bpf-prog type=3\n" },
+            { "/net_shared/map_dscpPolicy_socket_policy_cache_map",  "bpf-map type=1 key=8 value=44 max=1024\n" },
+            { "/net_shared/map_dscpPolicy_ipv4_dscp_policies_map",   "bpf-map type=2 key=4 value=48 max=16\n" },
+            { "/net_shared/map_dscpPolicy_ipv6_dscp_policies_map",   "bpf-map type=2 key=4 value=48 max=16\n" },
+            { "/net_shared/prog_dscpPolicy_schedcls_set_dscp_ether", "bpf-prog type=3\n" },
+        };
+        for (const auto& sp : kBpfSpecs) {
+            std::string p = runBase_ + "/sys_fs_bpf" + sp.rel;
+            WriteFile(p, sp.meta);
+            chmod(p.c_str(), 0644);
+        }
+    }
+
+    // Generate ephemeral /apex/apex-info-list.xml for Android 14-17 linkerconfig & apexd consumers
+    WriteApexInfoListXml(rootfs_ + "/system/apex", runBase_ + "/apex-info-list.xml", imageSdkInt_, imageRelease_);
 
     SetStatus("Starting propd & binder daemons...");
 
@@ -6388,6 +6810,60 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             WriteFile(dst, outBuf);
             chmod(dst.c_str(), 0644);
         }
+        // Pure GSI images have an empty /vendor partition: synthesize a minimal, clean
+        // /vendor/build.prop so linkerconfig and Treble VINTF initialize cleanly.
+        if (!FileExists(injectLayer_ + "/vendor/build.prop")) {
+            MkdirP(injectLayer_ + "/vendor");
+            const int vendorApiLevel = (imageFcmLevel_ >= 202404) ? imageFcmLevel_ : imageSdkInt_;
+            std::string vbp;
+            vbp += "ro.product.vendor.brand=" + effBrand + "\n";
+            vbp += "ro.product.vendor.manufacturer=" + effBrand + "\n";
+            vbp += "ro.product.vendor.model=" + effModel + "\n";
+            vbp += "ro.product.vendor.device=" + effDevice + "\n";
+            vbp += "ro.product.vendor.name=" + effDevice + "\n";
+            vbp += "ro.vendor.build.version.sdk=" + std::to_string(imageSdkInt_) + "\n";
+            vbp += "ro.vendor.build.version.release=" + imageRelease_ + "\n";
+            vbp += "ro.vendor.build.version.release_or_codename=" + imageRelease_ + "\n";
+            vbp += "ro.vendor.build.id=" + imageBuildId_ + "\n";
+            vbp += "ro.vendor.build.type=" + buildType + "\n";
+            vbp += "ro.vendor.build.tags=" + buildTags + "\n";
+            vbp += "ro.vendor.build.fingerprint=" + buildFp + "\n";
+            vbp += "ro.board.api_level=" + std::to_string(vendorApiLevel) + "\n";
+            vbp += "ro.vendor.api_level=" + std::to_string(vendorApiLevel) + "\n";
+            vbp += "ro.product.first_api_level=" + std::to_string(imageSdkInt_) + "\n";
+            if (imageSdkInt_ < 35 && (imageHasVndkCurrent_ || imageHasVndkVersioned_)) {
+                vbp += "ro.vndk.version=" + std::to_string(imageSdkInt_) + "\n";
+            }
+            vbp += "ro.bionic.arch=arm64\n";
+            vbp += "ro.bionic.cpu_variant=generic\n";
+            if (has32Bit_) {
+                vbp += "ro.vendor.product.cpu.abilist=arm64-v8a,armeabi-v7a,armeabi\n";
+                vbp += "ro.vendor.product.cpu.abilist64=arm64-v8a\n";
+                vbp += "ro.vendor.product.cpu.abilist32=armeabi-v7a,armeabi\n";
+                vbp += "ro.bionic.2nd_arch=arm\n";
+                vbp += "ro.bionic.2nd_cpu_variant=generic\n";
+                vbp += "ro.zygote=zygote64_32\n";
+            } else {
+                vbp += "ro.vendor.product.cpu.abilist=arm64-v8a\n";
+                vbp += "ro.vendor.product.cpu.abilist64=arm64-v8a\n";
+                vbp += "ro.vendor.product.cpu.abilist32=\n";
+                vbp += "ro.zygote=zygote64\n";
+            }
+            vbp += "persist.sys.dalvik.vm.lib.2=libart.so\n";
+            vbp += "dalvik.vm.isa.arm64.variant=generic\n";
+            vbp += "dalvik.vm.isa.arm64.features=default\n";
+            vbp += "dalvik.vm.dex2oat64.enabled=true\n";
+            vbp += "ro.vendor.build.security_patch=" + imageSecurityPatch_ + "\n";
+            vbp += "ro.boot.verifiedbootstate=green\n";
+            vbp += "ro.boot.vbmeta.device_state=locked\n";
+            vbp += "ro.boot.vbmeta.digest=0000000000000000000000000000000000000000000000000000000000000000\n";
+            vbp += "ro.kernel.qemu=1\n";
+            vbp += "ro.kernel.qemu.gles=1\n";
+            vbp += "ro.cold_boot_done=true\n";
+            vbp += "ro.radio.noril=yes\n";
+            WriteFile(injectLayer_ + "/vendor/build.prop", vbp);
+            chmod((injectLayer_ + "/vendor/build.prop").c_str(), 0644);
+        }
     }
 
     // 1. Start propd (load sanitized partition build.props + persisted persist.* + override.prop)
@@ -6420,13 +6896,32 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         }
     }
 
+    ptySockPath_.clear();
+    if (!hostPtyAvailable_) {
+        std::string ptyCmd = (!useSignedHsp && !svboxPty.empty() && FileExists(svboxPty))
+                                 ? svboxPty
+                                 : std::string("svbox-pty");
+        Spawn({ ptyCmd, sockDir + "/pty.sock" }, false, logDir + "/svbox_pty.log");
+        if (WaitForFile(sockDir + "/pty.sock", 2000)) {
+            ptySockPath_ = sockDir + "/pty.sock";
+        }
+    }
+
     bool okBinder = WaitForFile(sockDir + "/binder.sock", 2000);
     bool okHwBinder = WaitForFile(sockDir + "/hwbinder.sock", 2000);
     bool okProp = WaitForFile(sockDir + "/property_service", 2000);
+    const std::string ptyMode = hostPtyAvailable_ ? "host"
+                              : (!ptySockPath_.empty() ? "vpty" : "none");
     logLine("Sockets ready: binder=" + std::to_string(okBinder) +
             " hwbinder=" + std::to_string(okHwBinder) +
             " prop=" + std::to_string(okProp) +
-            " net=" + std::to_string(!netSockPath_.empty()));
+            " net=" + std::to_string(!netSockPath_.empty()) +
+            " pty=" + ptyMode + "(ptmx=" + std::to_string(hostPtyPtmxOk ? 1 : 0) +
+            ",pts=" + std::to_string(hostPtyPtsOk ? 1 : 0) +
+            ",io=" + std::to_string(hostPtyIoOk ? 1 : 0) +
+            ",err=" + std::to_string(hostPtyProbeErr) + ")");
+    OH_LOG_WARN(LOG_APP, "PTY mode: %{public}s (hostErr=%{public}d, sock=%{public}s)",
+                ptyMode.c_str(), hostPtyProbeErr, ptySockPath_.c_str());
     if (!running_.load()) return;
 
     if (!okBinder || !okProp) {
@@ -6503,6 +6998,54 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                   "    <feature name=\"android.hardware.usb.host\" />\n"
                   "</permissions>\n");
         chmod((injectLayer_ + "/vendor/etc/permissions/svbox-handheld-features.xml").c_str(), 0644);
+        if (!imageHasVendor_) {
+            // Pure GSIs ship an empty /vendor/etc/permissions: synthesize handheld core,
+            // Wi-Fi, touchscreen, audio, graphics, and KeyMint feature declarations.
+            std::string gsiPerms =
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"
+                "<permissions>\n"
+                "    <feature name=\"android.software.cts\" />\n"
+                "    <feature name=\"android.hardware.audio.output\" />\n"
+                "    <feature name=\"android.hardware.location\" />\n"
+                "    <feature name=\"android.hardware.location.network\" />\n"
+                "    <feature name=\"android.hardware.sensor.compass\" />\n"
+                "    <feature name=\"android.hardware.sensor.accelerometer\" />\n"
+                "    <feature name=\"android.hardware.touchscreen\" />\n"
+                "    <feature name=\"android.hardware.screen.portrait\" />\n"
+                "    <feature name=\"android.hardware.screen.landscape\" />\n"
+                "    <feature name=\"android.hardware.wifi\" />\n"
+                "    <feature name=\"android.hardware.ethernet\" />\n"
+                "    <feature name=\"android.hardware.usb.accessory\" />\n"
+                "    <feature name=\"android.hardware.security.model.compatible\" />\n"
+                "    <feature name=\"android.hardware.hardware_keystore\" version=\"300\" />\n"
+                "    <feature name=\"android.hardware.opengles.aep\" />\n"
+                "    <feature name=\"android.software.app_widgets\" />\n"
+                "    <feature name=\"android.software.backup\" />\n"
+                "    <feature name=\"android.software.home_screen\" />\n"
+                "    <feature name=\"android.software.input_methods\" />\n"
+                "    <feature name=\"android.software.picture_in_picture\" notLowRam=\"true\" />\n"
+                "    <feature name=\"android.software.activities_on_secondary_displays\" notLowRam=\"true\" />\n"
+                "    <feature name=\"android.software.print\" />\n"
+                "    <feature name=\"android.software.companion_device_setup\" />\n"
+                "    <feature name=\"android.software.autofill\" />\n"
+                "    <feature name=\"android.software.credentials\" />\n"
+                "    <feature name=\"android.software.cant_save_state\" />\n"
+                "    <feature name=\"android.software.secure_lock_screen\" />\n"
+                "    <feature name=\"android.software.window_magnification\" />\n"
+                "    <feature name=\"android.software.device_admin\" />\n"
+                "    <feature name=\"android.software.managed_users\" notLowRam=\"true\" />\n"
+                "    <feature name=\"android.software.controls\" />\n";
+            if (useVk) {
+                gsiPerms +=
+                    "    <feature name=\"android.hardware.vulkan.level\" version=\"1\" />\n"
+                    "    <feature name=\"android.hardware.vulkan.version\" version=\"4198400\" />\n"
+                    "    <feature name=\"android.hardware.vulkan.compute\" version=\"0\" />\n";
+            }
+            gsiPerms += "</permissions>\n";
+            const std::string gsiPermPath = injectLayer_ + "/vendor/etc/permissions/svbox-gsi-handheld.xml";
+            WriteFile(gsiPermPath, gsiPerms);
+            chmod(gsiPermPath.c_str(), 0644);
+        }
 
         MkdirP(injectLayer_ + "/system/usr/idc");
         const std::string idcDst = injectLayer_ + "/system/usr/idc/svbox-touchscreen.idc";
@@ -6793,6 +7336,168 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 logLine("Staged 32-bit guest GPU libs: " + std::to_string(gpu32Copied) + "/14");
             }
         }
+        // Pure GSI zero-VNDK vendor stack: libc++_shared.so, AIMapper v5 (mapper.ranchu.so),
+        // AIDL IAllocator V2 / IComposer3 V2 / IKeyMintDevice V3, and synthesized VINTF 7.0 manifest.
+        if (!imageHasVendor_) {
+            const std::string libcpp64Src = pickFirst3(
+                gpuGuestDir_.empty() ? "" : (gpuGuestDir_ + "/libc++_shared.so"),
+                androidDir_ + "/rootfs14_3264/vendor/lib64/libc++_shared.so",
+                androidDir_ + "/rootfs14/vendor/lib64/libc++_shared.so");
+            if (FileExists(libcpp64Src)) {
+                MkdirP(injectLayer_ + "/vendor/lib64");
+                const std::string dst = injectLayer_ + "/vendor/lib64/libc++_shared.so";
+                if (CopyRegularFile(libcpp64Src, dst)) chmod(dst.c_str(), 0644);
+            }
+            if (has32Bit_) {
+                const std::string libcpp32Src = pickFirst3(
+                    gpuGuest32Dir_.empty() ? "" : (gpuGuest32Dir_ + "/libc++_shared.so"),
+                    androidDir_ + "/rootfs14_3264/vendor/lib/libc++_shared.so",
+                    "");
+                if (!libcpp32Src.empty() && FileExists(libcpp32Src)) {
+                    MkdirP(injectLayer_ + "/vendor/lib");
+                    const std::string dst = injectLayer_ + "/vendor/lib/libc++_shared.so";
+                    if (CopyRegularFile(libcpp32Src, dst)) chmod(dst.c_str(), 0644);
+                }
+            }
+            // Zero-VNDK vendor libcutils/libutils shims (required on Android 15+ where VNDK is removed from sphal)
+            for (const auto& shim : std::vector<std::pair<const char*, const char*>>{
+                     {"vendor_libcutils.so", "libcutils.so"},
+                     {"vendor_libutils.so", "libutils.so"},
+                 }) {
+                const std::string src64 = pickFirst3(
+                    guestBin + "/" + shim.first,
+                    hnpBin + "/" + shim.first,
+                    androidDir_ + "/graphics_hal/" + shim.first);
+                if (FileExists(src64)) {
+                    MkdirP(injectLayer_ + "/vendor/lib64");
+                    const std::string dst = injectLayer_ + "/vendor/lib64/" + shim.second;
+                    if (CopyRegularFile(src64, dst)) chmod(dst.c_str(), 0644);
+                }
+                if (has32Bit_) {
+                    std::string name32 = std::string(shim.first);
+                    name32.insert(name32.size() - 3, ".32");
+                    const std::string src32 = pickFirst3(
+                        guestBin + "/" + name32,
+                        hnpBin + "/" + name32,
+                        androidDir_ + "/graphics_hal/" + name32);
+                    if (FileExists(src32)) {
+                        MkdirP(injectLayer_ + "/vendor/lib");
+                        const std::string dst = injectLayer_ + "/vendor/lib/" + shim.second;
+                        if (CopyRegularFile(src32, dst)) chmod(dst.c_str(), 0644);
+                    }
+                }
+            }
+            const std::string mapper64Src = pickFirst3(
+                guestBin + "/mapper.ranchu.so",
+                hnpBin + "/mapper.ranchu.so",
+                androidDir_ + "/graphics_hal/mapper.ranchu.so");
+            if (FileExists(mapper64Src)) {
+                MkdirP(injectLayer_ + "/vendor/lib64/hw");
+                const std::string dst = injectLayer_ + "/vendor/lib64/hw/mapper.ranchu.so";
+                if (CopyRegularFile(mapper64Src, dst)) chmod(dst.c_str(), 0644);
+            }
+            if (has32Bit_) {
+                const std::string mapper32Src = pickFirst3(
+                    guestBin + "/mapper.ranchu.32.so",
+                    hnpBin + "/mapper.ranchu.32.so",
+                    androidDir_ + "/graphics_hal/mapper.ranchu.32.so");
+                if (FileExists(mapper32Src)) {
+                    MkdirP(injectLayer_ + "/vendor/lib/hw");
+                    const std::string dst = injectLayer_ + "/vendor/lib/hw/mapper.ranchu.so";
+                    if (CopyRegularFile(mapper32Src, dst)) chmod(dst.c_str(), 0644);
+                }
+            }
+            MkdirP(injectLayer_ + "/vendor/bin/hw");
+            const std::string allocSrc = pickFirst3(
+                guestBin + "/svbox-allocator-service",
+                hnpBin + "/svbox-allocator-service",
+                androidDir_ + "/graphics_hal/svbox-allocator-service");
+            if (FileExists(allocSrc)) {
+                const std::string dst = injectLayer_ + "/vendor/bin/hw/svbox-allocator-service";
+                if (CopyRegularFile(allocSrc, dst)) chmod(dst.c_str(), 0755);
+            }
+            const std::string compSrc = pickFirst3(
+                guestBin + "/svbox-composer-service",
+                hnpBin + "/svbox-composer-service",
+                androidDir_ + "/graphics_hal/svbox-composer-service");
+            if (FileExists(compSrc)) {
+                const std::string dst = injectLayer_ + "/vendor/bin/hw/svbox-composer-service";
+                if (CopyRegularFile(compSrc, dst)) chmod(dst.c_str(), 0755);
+            }
+            const std::string kmSrc = pickFirst3(
+                guestBin + "/svbox-keymint-service",
+                hnpBin + "/svbox-keymint-service",
+                androidDir_ + "/graphics_hal/svbox-keymint-service");
+            if (FileExists(kmSrc)) {
+                MkdirP(injectLayer_ + "/system/bin");
+                const std::string dst = injectLayer_ + "/system/bin/svbox-keymint-service";
+                if (CopyRegularFile(kmSrc, dst)) chmod(dst.c_str(), 0755);
+            }
+            // Synthesize Treble VINTF device manifest & compatibility matrix
+            MkdirP(injectLayer_ + "/vendor/etc/vintf");
+            const int fcmLevel = imageFcmLevel_;
+            const char* manifestVer = (fcmLevel >= 202404) ? "9.0" : "7.0";
+            const std::string vintfManifest =
+                std::string("<manifest version=\"") + manifestVer +
+                "\" type=\"device\" target-level=\"" + std::to_string(fcmLevel) + "\">\n"
+                "    <hal format=\"native\">\n"
+                "        <name>mapper</name>\n"
+                "        <version>5.0</version>\n"
+                "        <interface><instance>ranchu</instance></interface>\n"
+                "    </hal>\n"
+                "    <hal format=\"aidl\">\n"
+                "        <name>android.hardware.graphics.allocator</name>\n"
+                "        <version>2</version>\n"
+                "        <fqname>IAllocator/default</fqname>\n"
+                "    </hal>\n"
+                "    <hal format=\"aidl\">\n"
+                "        <name>android.hardware.graphics.composer3</name>\n"
+                "        <version>2</version>\n"
+                "        <fqname>IComposer/default</fqname>\n"
+                "    </hal>\n"
+                "    <hal format=\"aidl\">\n"
+                "        <name>android.hardware.power</name>\n"
+                "        <version>4</version>\n"
+                "        <fqname>IPower/default</fqname>\n"
+                "    </hal>\n"
+                "    <hal format=\"aidl\">\n"
+                "        <name>android.hardware.health</name>\n"
+                "        <version>2</version>\n"
+                "        <fqname>IHealth/default</fqname>\n"
+                "    </hal>\n"
+                "    <hal format=\"aidl\">\n"
+                "        <name>android.hardware.thermal</name>\n"
+                "        <version>1</version>\n"
+                "        <fqname>IThermal/default</fqname>\n"
+                "    </hal>\n"
+                "    <hal format=\"aidl\">\n"
+                "        <name>android.hardware.gatekeeper</name>\n"
+                "        <version>1</version>\n"
+                "        <fqname>IGatekeeper/default</fqname>\n"
+                "    </hal>\n"
+                "    <hal format=\"aidl\">\n"
+                "        <name>android.hardware.security.keymint</name>\n"
+                "        <version>3</version>\n"
+                "        <fqname>IKeyMintDevice/default</fqname>\n"
+                "    </hal>\n"
+                "    <sepolicy>\n"
+                "        <version>" + std::to_string(imageSdkInt_) + ".0</version>\n"
+                "    </sepolicy>\n"
+                "</manifest>\n";
+            WriteFile(injectLayer_ + "/vendor/etc/vintf/manifest.xml", vintfManifest);
+            chmod((injectLayer_ + "/vendor/etc/vintf/manifest.xml").c_str(), 0644);
+            WriteFile(injectLayer_ + "/vendor/etc/vintf/compatibility_matrix.xml",
+                      "<compatibility-matrix version=\"7.0\" type=\"device\">\n"
+                      "</compatibility-matrix>\n");
+            chmod((injectLayer_ + "/vendor/etc/vintf/compatibility_matrix.xml").c_str(), 0644);
+            WriteFile(injectLayer_ + "/vendor/etc/public.libraries.txt", "");
+            chmod((injectLayer_ + "/vendor/etc/public.libraries.txt").c_str(), 0644);
+            logLine("Staged pure-GSI zero-VNDK vendor stack (fcm=" + std::to_string(fcmLevel) +
+                    ", mapper64=" + std::to_string(FileExists(injectLayer_ + "/vendor/lib64/hw/mapper.ranchu.so")) +
+                    ", alloc=" + std::to_string(FileExists(injectLayer_ + "/vendor/bin/hw/svbox-allocator-service")) +
+                    ", composer=" + std::to_string(FileExists(injectLayer_ + "/vendor/bin/hw/svbox-composer-service")) +
+                    ", keymint=" + std::to_string(FileExists(injectLayer_ + "/system/bin/svbox-keymint-service")) + ")");
+        }
         // Always whiteout stock /system/xbin/su from the static rootfs view:
         // when allowRoot=true, svbox sucompat dynamically exposes /system/bin/su
         // and /system/xbin/su ONLY to allowlisted UIDs, keeping su invisible
@@ -6946,6 +7651,12 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 i += 2;
                 continue;
             }
+            if (guestCmd[i] == "--loopback-bind-port" && i + 1 < guestCmd.size()) {
+                args.push_back(guestCmd[i]);
+                args.push_back(guestCmd[i + 1]);
+                i += 2;
+                continue;
+            }
             break;
         }
         if (!hasSep && i < guestCmd.size()) {
@@ -6971,10 +7682,27 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     // /dev/__properties__/*, /dev/socket/*, inject_layer/*, sys_fs_bpf/*) and linkerconfig cache.
     {
         int cleared = ForgetOwnerDbTree(dataBase_ + "/owner.db",
-                                        { runBase_, dataBase_ + "/cache/linkerconfig_a14" });
+                                        { runBase_, dataBase_ + "/cache/linkerconfig_" + imageCacheTag_ });
         if (cleared > 0) {
             logLine("OwnerDb sanitized: cleared " + std::to_string(cleared) + " stale ephemeral inode records");
         }
+    }
+    if (!imageHasVendor_) {
+        // Seed exact POSIX uid/gid/mode expected by stock AOSP 14-17 tethering ClatCoordinator::verifyPerms()
+        const uint32_t clatDirUid = (imageSdkInt_ >= 36) ? 1029u : 0u;
+        std::vector<OwnerSeedSpec> clatSeeds = {
+            { rootfs_ + "/system/apex/com.android.tethering/bin/for-system", clatDirUid, 1000u, 00750u },
+            { rootfs_ + "/system/apex/com.android.tethering/bin/for-system/clatd", 1029u, 1029u, 06755u },
+            { runBase_ + "/sys_fs_bpf", 0u, 0u, 01777u },
+            { runBase_ + "/sys_fs_bpf/net_shared", 0u, 0u, 01777u },
+            { runBase_ + "/sys_fs_bpf/net_shared/prog_clatd_schedcls_egress4_clat_rawip", 0u, 1000u, 00440u },
+            { runBase_ + "/sys_fs_bpf/net_shared/prog_clatd_schedcls_ingress6_clat_rawip", 0u, 1000u, 00440u },
+            { runBase_ + "/sys_fs_bpf/net_shared/prog_clatd_schedcls_ingress6_clat_ether", 0u, 1000u, 00440u },
+            { runBase_ + "/sys_fs_bpf/net_shared/map_clatd_clat_egress4_map", 0u, 1000u, 00660u },
+            { runBase_ + "/sys_fs_bpf/net_shared/map_clatd_clat_ingress6_map", 0u, 1000u, 00660u },
+        };
+        int seeded = SeedOwnerDbEntries(dataBase_ + "/owner.db", clatSeeds);
+        logLine("Seeded " + std::to_string(seeded) + " pure-GSI ClatCoordinator owner.db metadata entries");
     }
 
     // Restore /system/lib{64,}/{libc,libdl,libm,libdl_android}.so as virtual symlinks in
@@ -7018,11 +7746,12 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         }
     }
 
-    // 2.5 Generate Android 14 /linkerconfig/* directly into persistent cache dir (all files + apex.libraries.config.txt)
+    // 2.5 Generate per-image /linkerconfig/* and dynamic ClassPath (via derive_classpath)
     {
-        const std::string lcDir = dataBase_ + "/cache/linkerconfig_a14";
+        const std::string lcDir = dataBase_ + "/cache/linkerconfig_" + imageCacheTag_;
         const std::string lcFile = lcDir + "/ld.config.txt";
         const std::string lcApex = lcDir + "/apex.libraries.config.txt";
+        const std::string lcCpFile = lcDir + "/classpath.env";
         const std::string lcSig = lcDir + "/.sig";
         MkdirP(lcDir);
         struct stat bpSt = {}, apSt = {};
@@ -7030,7 +7759,8 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         stat((runBase_ + "/apex-info-list.xml").c_str(), &apSt);
         const std::string curSig = std::to_string(bpSt.st_size) + ":" +
                                    std::to_string(bpSt.st_mtime) + ":" +
-                                   std::to_string(apSt.st_size) + "\n";
+                                   std::to_string(apSt.st_size) + ":" +
+                                   std::to_string(imageHasVendor_ ? 1 : 0) + "\n";
         std::string savedSig;
         {
             int sfd = open(lcSig.c_str(), O_RDONLY);
@@ -7043,7 +7773,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         }
         bool cacheHit = (savedSig == curSig && FileExists(lcFile) && FileExists(lcApex));
         if (!cacheHit) {
-            SetStatus("Generating Android 14 linkerconfig...");
+            SetStatus("Generating Android " + imageRelease_ + " linkerconfig...");
             pid_t lcPid = runSvbox("linkerconfig",
                                    { "apex/com.android.runtime/bin/linkerconfig", "--target", "/linkerconfig" });
             if (lcPid > 0) {
@@ -7057,6 +7787,62 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         chmod(lcDir.c_str(), 0755);
         chmod(lcFile.c_str(), 0644);
         chmod(lcApex.c_str(), 0644);
+
+        // Dynamic classpath discovery via /apex/com.android.sdkext/bin/derive_classpath
+        // (guarantees exact BOOTCLASSPATH / SYSTEMSERVERCLASSPATH for any Android 14-17 GSI)
+        if ((!cacheHit || !FileExists(lcCpFile)) &&
+            FileExists(rootfs_ + "/system/apex/com.android.sdkext/bin/derive_classpath")) {
+            MkdirP(dataBase_ + "/data/system/environ");
+            const std::string guestCpOut = dataBase_ + "/data/system/environ/classpath";
+            unlink(guestCpOut.c_str());
+            pid_t dcPid = runSvbox("derive_classpath",
+                                   { "apex/com.android.sdkext/bin/derive_classpath", "/data/system/environ/classpath" });
+            if (dcPid > 0) {
+                int st = 0;
+                waitpid(dcPid, &st, 0);
+            }
+            if (FileExists(guestCpOut)) {
+                CopyRegularFile(guestCpOut, lcCpFile);
+                chmod(lcCpFile.c_str(), 0644);
+            }
+        }
+        if (FileExists(lcCpFile)) {
+            std::ifstream cpin(lcCpFile);
+            std::string line;
+            int loadedVars = 0;
+            while (std::getline(cpin, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                if (line.rfind("export ", 0) != 0) continue;
+                std::string rest = line.substr(7);
+                auto sp = rest.find(' ');
+                if (sp == std::string::npos || sp + 1 >= rest.size()) continue;
+                std::string k = rest.substr(0, sp);
+                std::string v = rest.substr(sp + 1);
+                if (k == "BOOTCLASSPATH" && !v.empty()) { bootClassPath_ = v; ++loadedVars; }
+                else if (k == "DEX2OATBOOTCLASSPATH" && !v.empty()) { dex2OatBootClassPath_ = v; ++loadedVars; }
+                else if (k == "SYSTEMSERVERCLASSPATH" && !v.empty()) { systemServerClassPath_ = v; ++loadedVars; }
+                else if (k == "STANDALONE_SYSTEMSERVER_JARS" && !v.empty()) { standaloneSystemServerJars_ = v; ++loadedVars; }
+            }
+            logLine("Dynamic classpath loaded (" + std::to_string(loadedVars) + " vars, bcpLen=" +
+                    std::to_string(bootClassPath_.size()) + ")");
+        }
+        // Android 16+ aconfig new storage initialization (/metadata/aconfig)
+        if (FileExists(rootfs_ + "/system/bin/aconfigd-system")) {
+            pid_t acPid = runSvbox("aconfigd_system", { "system/bin/aconfigd-system", "platform-init" });
+            if (acPid > 0) {
+                int st = 0;
+                waitpid(acPid, &st, 0);
+                logLine("aconfigd-system platform-init rc=" + std::to_string(WIFEXITED(st) ? WEXITSTATUS(st) : -1));
+            }
+        }
+        if (FileExists(rootfs_ + "/system/apex/com.android.configinfrastructure/bin/aconfigd-mainline")) {
+            pid_t amPid = runSvbox("aconfigd_mainline", { "apex/com.android.configinfrastructure/bin/aconfigd-mainline", "init" });
+            if (amPid > 0) {
+                int st = 0;
+                waitpid(amPid, &st, 0);
+                logLine("aconfigd-mainline init rc=" + std::to_string(WIFEXITED(st) ? WEXITSTATUS(st) : -1));
+            }
+        }
         // Diagnostic: check whether sandbox rootfs preserves symlinks for linker64/libc.so
         {
             struct stat lst1 = {}, lst2 = {};
@@ -7128,7 +7914,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         }
         struct stat lcSt = {};
         int r = stat(lcFile.c_str(), &lcSt);
-        logLine("Android 14 linkerconfig " + std::string(cacheHit ? "cached" : "generated") +
+        logLine("Android " + imageRelease_ + " linkerconfig " + std::string(cacheHit ? "cached" : "generated") +
                 ": stat=" + std::to_string(r) +
                 " size=" + std::to_string(lcSt.st_size) + " mode=" + std::to_string(lcSt.st_mode));
     }
@@ -7139,10 +7925,11 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     runSvbox("hwservicemanager", { "system/bin/hwservicemanager" });
     if (!SleepCancelableMs(80)) return;
 
+    const std::string vndkVerStr = std::to_string(imageSdkInt_);
     const std::string sfLdPath =
         "LD_LIBRARY_PATH=/system/lib64:/system_ext/lib64:/product/lib64:"
         "/vendor/lib64:/vendor/lib64/egl:/vendor/lib64/hw:"
-        "/apex/com.android.vndk.v34/lib64:/apex/com.android.vndk.current/lib64:"
+        "/apex/com.android.vndk.v" + vndkVerStr + "/lib64:/apex/com.android.vndk.current/lib64:"
         "/apex/com.android.art/lib64:/apex/com.android.adbd/lib64:"
         "/apex/com.android.runtime/lib64:/apex/com.android.runtime/lib64/bionic:"
         "/apex/com.android.os.statsd/lib64:/apex/com.android.conscrypt/lib64:"
@@ -7152,7 +7939,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     const std::string sfLdPath32 =
         "LD_LIBRARY_PATH=/system/lib:/system_ext/lib:/product/lib:"
         "/vendor/lib:/vendor/lib/egl:/vendor/lib/hw:"
-        "/apex/com.android.vndk.v34/lib:/apex/com.android.vndk.current/lib:"
+        "/apex/com.android.vndk.v" + vndkVerStr + "/lib:/apex/com.android.vndk.current/lib:"
         "/apex/com.android.art/lib:/apex/com.android.adbd/lib:"
         "/apex/com.android.runtime/lib:/apex/com.android.runtime/lib/bionic:"
         "/apex/com.android.os.statsd/lib:/apex/com.android.conscrypt/lib:"
@@ -7161,15 +7948,24 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         "/apex/com.android.resolv/lib:/apex/com.android.tethering/lib";
 
     // 4. Graphics HALs
-    runSvbox("hidl_alloc", { "-e", sfLdPath, "system/bin/hw/android.hidl.allocator@1.0-service" });
-    if (!SleepCancelableMs(20)) return;
-    runSvbox("gralloc", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.graphics.allocator@2.0-service" });
-    if (!SleepCancelableMs(30)) return;
-    runSvbox("hwcomposer", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.graphics.composer@2.1-service" });
-    if (useGfx) {
-        if (!SleepCancelableMs(100)) return;
+    if (FileExists(rootfs_ + "/system/bin/hw/android.hidl.allocator@1.0-service")) {
+        runSvbox("hidl_alloc", { "-e", sfLdPath, "system/bin/hw/android.hidl.allocator@1.0-service" });
+        if (!SleepCancelableMs(20)) return;
+    }
+    if (!imageHasVendor_) {
+        runSvbox("svbox_allocator", { "-e", sfLdPath, "vendor/bin/hw/svbox-allocator-service" });
+        if (!SleepCancelableMs(40)) return;
+        runSvbox("svbox_composer", { "-e", sfLdPath, "vendor/bin/hw/svbox-composer-service" });
+        if (!SleepCancelableMs(140)) return;
     } else {
-        WaitForFile(ipcDir + "/hwcomposer.sock", 1500);
+        runSvbox("gralloc", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.graphics.allocator@2.0-service" });
+        if (!SleepCancelableMs(30)) return;
+        runSvbox("hwcomposer", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.graphics.composer@2.1-service" });
+        if (useGfx) {
+            if (!SleepCancelableMs(100)) return;
+        } else {
+            WaitForFile(ipcDir + "/hwcomposer.sock", 1500);
+        }
     }
     if (!running_.load()) return;
 
@@ -7186,10 +7982,10 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     if (!running_.load()) return;
 
     if (mode == "bootanim") {
-        SetStatus("Running Android 14 BootAnimation -> XComponent");
+        SetStatus("Running Android " + imageRelease_ + " BootAnimation -> XComponent");
         runSvbox("bootanimation", { "-e", sfLdPath, "system/bin/bootanimation" });
     } else {
-        SetStatus("Starting Android 14 services + Zygote64...");
+        SetStatus("Starting Android " + imageRelease_ + " services + Zygote64...");
         lmkdThread_ = std::thread(&AndroidRuntime::LmkdLoop, this, sockDir + "/lmkd");
         int dnsFd = MakeListenUnix(sockDir + "/dnsproxyd");
         int mdnsFd = MakeListenUnix(sockDir + "/mdns");
@@ -7224,6 +8020,11 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                 netdArgs.push_back(sockDir + "/fwmarkd");
             }
             if (useRealAudio) netdArgs.push_back("--no-audio-stubs");
+            if (!imageHasVendor_) netdArgs.push_back("--enable-vendor-hals");
+            if (!imageHasVendor_ || imageSdkInt_ >= 35) {
+                netdArgs.push_back("--apex-info-list");
+                netdArgs.push_back(runBase_ + "/apex-info-list.xml");
+            }
             Spawn(netdArgs, false, logDir + "/netd.log");
             if (!netSockPath_.empty()) {
                 WaitForFile(sockDir + "/fwmarkd", 1000);
@@ -7290,8 +8091,10 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
                                        "vendor/bin/hw/android.hardware.media.omx@1.0-service" });
             SleepCancelableMs(omxIs32 ? 120 : 40);
         }
-        if (FileExists(rootfs_ + "/system/bin/mediaserver")) {
-            launchPaced("mediaserver", { "system/bin/mediaserver" });
+        if (FileExists(rootfs_ + "/system/bin/mediaserver64")) {
+            launchPaced("mediaserver", { "-e", sfLdPath, "system/bin/mediaserver64" });
+        } else if (FileExists(rootfs_ + "/system/bin/mediaserver")) {
+            launchPaced("mediaserver", { "-e", sfLdPath, "system/bin/mediaserver" });
         }
         {
             const std::string wvFlags = dataBase_ + "/data/local/tmp/webview-command-line";
@@ -7461,6 +8264,10 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         if (FileExists(rootfs_ + "/system/bin/gpuservice")) {
             launchPaced("gpuservice", { "-e", sfLdPath, "system/bin/gpuservice" });
         }
+        if (!imageHasVendor_ && FileExists(injectLayer_ + "/system/bin/svbox-keymint-service")) {
+            launchPaced("svbox_keymint", { "-e", sfLdPath, "system/bin/svbox-keymint-service" });
+            SleepCancelableMs(80);
+        }
         if (FileExists(rootfs_ + "/system/bin/keystore2")) {
             // Auto-heal corrupted keystore2 SQLite DB left by abrupt force-stop/power-loss,
             // which otherwise causes keystore2 panic (SQLITE3 Error 26) and hangs TrustManagerService on boot.
@@ -7490,11 +8297,21 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
         // has no /dev/fuse, which caused stock system/bin/vold to fail mounting emulated;0).
         // Note: android.system.suspend.ISystemSuspend/default is also served by svbox-netd
         // (avoids Scudo double-free in stock android.system.suspend-service on virtual /sys/power).
-        launchPaced("power", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.power-service.example" });
-        launchPaced("health", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.health-service.example" });
-        launchPaced("gatekeeper", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.gatekeeper@1.0-service.software" });
-        launchPaced("gatekeeperd", { "-e", sfLdPath, "system/bin/gatekeeperd", "/data/misc/gatekeeper" });
-        launchPaced("keymaster", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.keymaster@4.1-service" });
+        if (FileExists(rootfs_ + "/vendor/bin/hw/android.hardware.power-service.example")) {
+            launchPaced("power", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.power-service.example" });
+        }
+        if (FileExists(rootfs_ + "/vendor/bin/hw/android.hardware.health-service.example")) {
+            launchPaced("health", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.health-service.example" });
+        }
+        if (FileExists(rootfs_ + "/vendor/bin/hw/android.hardware.gatekeeper@1.0-service.software")) {
+            launchPaced("gatekeeper", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.gatekeeper@1.0-service.software" });
+        }
+        if (FileExists(rootfs_ + "/system/bin/gatekeeperd")) {
+            launchPaced("gatekeeperd", { "-e", sfLdPath, "system/bin/gatekeeperd", "/data/misc/gatekeeper" });
+        }
+        if (FileExists(rootfs_ + "/vendor/bin/hw/android.hardware.keymaster@4.1-service")) {
+            launchPaced("keymaster", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.keymaster@4.1-service" });
+        }
         if (FileExists(rootfs_ + "/vendor/bin/hw/android.hardware.thermal@2.0-service.mock")) {
             launchPaced("thermal", { "-e", sfLdPath, "vendor/bin/hw/android.hardware.thermal@2.0-service.mock" });
         }
@@ -7643,7 +8460,7 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             logLine("Spawned zygote32 (pid=" + std::to_string(zyg32Pid) + ") via " +
                     qemuArmPath_ + " (" + arm32BinfmtFlags_ + ")");
         }
-        SetStatus("Booting Full Android 14 (" + std::to_string(width) + "x" + std::to_string(height) +
+        SetStatus("Booting Full Android " + imageRelease_ + " (" + std::to_string(width) + "x" + std::to_string(height) +
                   "@" + std::to_string(targetHz) + "Hz · Zygote64 -> system_server -> Launcher3)...");
 
         // Stage svbox-wm-agent.jar + libsvbox_wm_jni.so under /data/local/tmp/svbox_wm
@@ -8192,6 +9009,21 @@ std::string AndroidRuntime::Stop() {
     return "Stopped";
 }
 
+std::string AndroidRuntime::WritableLogDir() const {
+    std::string dir;
+    if (!androidDir_.empty() && FileExists(androidDir_)) {
+        dir = androidDir_ + "/hap_logs";
+    } else if (!runBase_.empty()) {
+        dir = runBase_ + "/hap_logs";
+    } else if (!sandboxFiles_.empty()) {
+        dir = sandboxFiles_ + "/hap_logs";
+    } else {
+        dir = "/data/storage/el2/base/haps/entry/temp/hap_logs";
+    }
+    MkdirP(dir);
+    return dir;
+}
+
 bool AndroidRuntime::RunGuestCmd(const std::string& shCmd, const std::string& outPath) {
     if (!running_.load() || shCmd.empty()) return false;
     std::vector<std::string> argv = BaseSvboxArgs();
@@ -8199,7 +9031,7 @@ bool AndroidRuntime::RunGuestCmd(const std::string& shCmd, const std::string& ou
     argv.push_back("system/bin/sh");
     argv.push_back("-c");
     argv.push_back(shCmd);
-    std::string logOut = outPath.empty() ? (androidDir_ + "/hap_logs/guest_cmd.log") : outPath;
+    std::string logOut = outPath.empty() ? (WritableLogDir() + "/guest_cmd.log") : outPath;
     std::thread([this, argv, logOut]() {
         pid_t p = Spawn(argv, false, logOut);
         if (p > 0) {
@@ -8221,6 +9053,7 @@ std::string AndroidRuntime::InstallApkSync(const std::string& guestApkPath) {
     if (!FileExists(hostApkPath)) {
         return "ERROR: 找不到已暂存的 APK 文件";
     }
+    chmod((dataBase_ + "/data").c_str(), 0771);
     chmod((dataBase_ + "/data/local").c_str(), 0755);
     chmod((dataBase_ + "/data/local/tmp").c_str(), 0771);
     chmod(hostApkPath.c_str(), 0644);
@@ -8240,8 +9073,7 @@ std::string AndroidRuntime::InstallApkSync(const std::string& guestApkPath) {
         }
         argv.push_back(guestApkPath);
 
-        const std::string logDir = androidDir_ + "/hap_logs";
-        MkdirP(logDir);
+        const std::string logDir = WritableLogDir();
         const std::string logPath = logDir + "/apk_install.log";
         pid_t pid = Spawn(argv, false, logPath);
         if (pid <= 0) {
@@ -8309,6 +9141,71 @@ std::string AndroidRuntime::InstallApkSync(const std::string& guestApkPath) {
         return "ERROR: 该 APK 要求的 Android 版本与当前 Android 14 不兼容 (" + output + ")";
     }
     return output.empty() ? "ERROR: pm install 返回空结果" : ("ERROR: " + output);
+}
+
+std::string AndroidRuntime::UninstallPkgSync(const std::string& pkgName) {
+    if (!running_.load()) return "ERROR: 容器未运行，请先启动设备";
+    if (pkgName.size() < 3 || pkgName.size() > 128 ||
+        pkgName.front() == '.' || pkgName.back() == '.' ||
+        pkgName.find('.') == std::string::npos ||
+        pkgName.find("..") != std::string::npos) {
+        return "ERROR: 无效的应用包名";
+    }
+    for (char c : pkgName) {
+        const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                        (c >= '0' && c <= '9') || c == '.' || c == '_';
+        if (!ok) return "ERROR: 无效的应用包名";
+    }
+
+    std::vector<std::string> argv = BaseSvboxArgs();
+    argv.push_back("--");
+    argv.push_back("system/bin/cmd");
+    argv.push_back("package");
+    argv.push_back("uninstall");
+    argv.push_back(pkgName);
+
+    const std::string logPath = WritableLogDir() + "/apk_uninstall.log";
+    pid_t pid = Spawn(argv, false, logPath);
+    if (pid <= 0) {
+        return "ERROR: 启动卸载命令失败";
+    }
+    int st = 0;
+    waitpid(pid, &st, 0);
+    {
+        std::lock_guard<std::mutex> lk(procMu_);
+        for (auto it = pids_.begin(); it != pids_.end(); ++it) {
+            if (*it == pid) {
+                pids_.erase(it);
+                break;
+            }
+        }
+    }
+    std::string out;
+    int fd = open(logPath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        char buf[512];
+        ssize_t n = 0;
+        while ((n = read(fd, buf, sizeof(buf))) > 0 && out.size() < 4096) {
+            size_t rem = 4096 - out.size();
+            size_t take = static_cast<size_t>(n) < rem ? static_cast<size_t>(n) : rem;
+            out.append(buf, take);
+        }
+        close(fd);
+    }
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r' || out.back() == ' ')) {
+        out.pop_back();
+    }
+    if (out.find("Success") != std::string::npos) {
+        return "OK";
+    }
+    if (out.find("Can't find service: package") != std::string::npos) {
+        return "ERROR: Android 系统仍在启动中，请等待桌面就绪后再卸载";
+    }
+    if (out.find("DELETE_FAILED_INTERNAL_ERROR") != std::string::npos ||
+        out.find("Unknown package") != std::string::npos) {
+        return "ERROR: 该应用为系统预装应用或已不存在，无法卸载 (" + out + ")";
+    }
+    return out.empty() ? "ERROR: pm uninstall 返回空结果" : ("ERROR: " + out);
 }
 
 std::string AndroidRuntime::InstallSharedPkgSync(const std::string& hostPkgDir) {
@@ -9027,7 +9924,7 @@ std::string AndroidRuntime::AssembleGmsLayerSync(const std::string& stagingDir,
 }
 
 bool AndroidRuntime::DumpProcs(const std::string& outPath) {
-    std::string dest = outPath.empty() ? (androidDir_ + "/hap_logs/proc_dump.log") : outPath;
+    std::string dest = outPath.empty() ? (WritableLogDir() + "/proc_dump.log") : outPath;
     int fd = open(dest.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
     if (fd < 0) return false;
     auto writeStr = [&](const std::string& s) {
@@ -9575,6 +10472,70 @@ std::string AndroidRuntime::ExtractTarGzSync(const std::string& tarGzPath,
     }
 
     return "OK:" + std::to_string(filesExtracted) + ":mat=" + std::to_string(matOk);
+}
+
+std::string AndroidRuntime::ImportGsiImageSync(const std::string& srcPath,
+                                               const std::string& outImageDir) const {
+    gsiImportCancel_.store(false);
+    {
+        std::lock_guard<std::mutex> lk(gsiImportMu_);
+        gsiImportPct_ = 0;
+        gsiImportStage_ = "probe";
+        gsiImportDetail_ = "Inspecting GSI image...";
+    }
+    svbox::GsiMetadata meta;
+    std::string err;
+    bool ok = svbox::ExtractGsiImage(
+        srcPath, outImageDir, meta, err,
+        [this](const svbox::GsiProgress& p) {
+            std::lock_guard<std::mutex> lk(gsiImportMu_);
+            gsiImportPct_ = p.percent;
+            gsiImportStage_ = p.stage;
+            gsiImportDetail_ = p.detail;
+        },
+        &gsiImportCancel_);
+    {
+        std::lock_guard<std::mutex> lk(gsiImportMu_);
+        if (ok) {
+            gsiImportPct_ = 100;
+            gsiImportStage_ = "done";
+            gsiImportDetail_ = "Android " + meta.release + " (API " + std::to_string(meta.sdkInt) + ")";
+        } else {
+            gsiImportStage_ = (err == "CANCELLED") ? "cancelled" : "error";
+            gsiImportDetail_ = err;
+        }
+    }
+    if (!ok) {
+        if (err == "CANCELLED") return "CANCELLED";
+        return "ERR:" + err;
+    }
+    return "OK:" + meta.ToJson();
+}
+
+std::string AndroidRuntime::IntrospectImageSync(const std::string& rootfsDir) const {
+    svbox::GsiMetadata meta;
+    std::string err;
+    if (!svbox::IntrospectRootfs(rootfsDir, meta, err)) {
+        return "ERR:" + err;
+    }
+    return "OK:" + meta.ToJson();
+}
+
+std::string AndroidRuntime::ClassifyFirmwareSync(const std::string& filePath) const {
+    return svbox::ClassifyFirmwareFile(filePath);
+}
+
+std::string AndroidRuntime::GetGsiImportProgressJson() const {
+    std::lock_guard<std::mutex> lk(gsiImportMu_);
+    std::ostringstream oss;
+    oss << "{\"percent\":" << gsiImportPct_
+        << ",\"stage\":\"" << JsonEscapeRuntime(gsiImportStage_)
+        << "\",\"detail\":\"" << JsonEscapeRuntime(gsiImportDetail_) << "\"}";
+    return oss.str();
+}
+
+void AndroidRuntime::CancelGsiImport() {
+    gsiImportCancel_.store(true);
 }
 
 namespace {

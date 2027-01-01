@@ -32,6 +32,7 @@ int svbox_binderd_main(int argc, char** argv);
 int svbox_propd_main(int argc, char** argv);
 int svbox_netd_main(int argc, char** argv);
 int svbox_net_main(int argc, char** argv);
+int svbox_pty_main(int argc, char** argv);
 }
 
 #undef LOG_DOMAIN
@@ -444,6 +445,7 @@ bool TryExecBuiltinDaemonInChild(const std::vector<std::string>& argv) {
     else if (base == "svbox-binderd") entry = &svbox_binderd_main;
     else if (base == "svbox-netd") entry = &svbox_netd_main;
     else if (base == "svbox-net") entry = &svbox_net_main;
+    else if (base == "svbox-pty") entry = &svbox_pty_main;
     else return false;
 
     std::vector<char*> cargs;

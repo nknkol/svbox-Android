@@ -1,7 +1,7 @@
 import { common, Want } from '@kit.AbilityKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
-import { LengthUnit } from '@kit.ArkUI';
+import { LengthUnit, promptAction } from '@kit.ArkUI';
 import native, { HostCapabilityInfo, RuntimeStatus } from 'libentry.so';
 import {
   AndroidAppItem,
@@ -67,7 +67,8 @@ import {
   formatGpuModeLabel,
   formatRunModeLabel,
   GlobalSettings,
-  instanceManager
+  instanceManager,
+  isCustomGsiImageId
 } from '../model/InstanceModel';
 import { CreateInstanceSheet } from '../components/CreateInstanceDialog';
 import { DeviceSettingsSheet } from '../components/DeviceSettingsDialog';
@@ -184,6 +185,7 @@ struct Index {
   @State private paused: boolean = false;
   @State private wmAgentReady: boolean = false;
   @State private installingApk: boolean = false;
+  @State private uninstallingPkg: string = '';
   @State private activeInstanceId: string = 'inst_0';
   @State private refreshRate: number = 120;
   @State private fps: number = 0;
@@ -306,6 +308,7 @@ struct Index {
 
   private reloadInstances(animated: boolean = false): void {
     const filesDir: string = this.getSandboxFilesDir();
+    imageManager.listCustomGsiImages(filesDir);
     const nextList: DeviceInstance[] = instanceManager.getSorted(filesDir, this.sortBy);
     if (animated) {
       this.runAnimated(Motion.SPRING_SMOOTH, Motion.DUR_MEDIUM, () => {
@@ -1248,6 +1251,49 @@ struct Index {
     }
   }
 
+  private async confirmAndUninstallApp(app: AndroidAppItem): Promise<void> {
+    if (this.uninstallingPkg.length > 0) return;
+    if (app.isSystem) {
+      this.showToast(tr('系统预装应用无法卸载', 'System preinstalled apps cannot be uninstalled', this.appLang));
+      return;
+    }
+    const targetId: string = this.resolveAppsDaemonId();
+    if (!daemonClient.isRunning(targetId)) {
+      this.showToast(tr('请先启动目标 Android 设备后再卸载应用', 'Please start the target Android device before uninstalling', this.appLang));
+      return;
+    }
+    try {
+      const displayLabel: string = app.label.length > 0 ? app.label : app.packageName;
+      const resp: promptAction.ShowDialogSuccessResponse = await this.getUIContext().getPromptAction().showDialog({
+        title: tr(`卸载「${displayLabel}」？`, `Uninstall "${displayLabel}"?`, this.appLang),
+        message: tr(
+          `将从当前设备中卸载 ${app.packageName} 及其应用数据，此操作不可撤销。`,
+          `This will uninstall ${app.packageName} and remove its data from the device.`,
+          this.appLang
+        ),
+        buttons: [
+          { text: tr('取消', 'Cancel', this.appLang), color: '#666666' },
+          { text: tr('卸载', 'Uninstall', this.appLang), color: '#E84026' },
+        ],
+      });
+      if (resp.index !== 1) return;
+      this.uninstallingPkg = app.packageName;
+      this.showToast(tr(`正在卸载「${displayLabel}」...`, `Uninstalling "${displayLabel}"...`, this.appLang));
+      const res: string = await native.daemonUninstallPkgAsync(targetId, app.packageName);
+      if (res === 'OK') {
+        this.showToast(tr(`已卸载「${displayLabel}」`, `Uninstalled "${displayLabel}"`, this.appLang));
+        await this.refreshApps(true);
+      } else {
+        this.showToast(tr(`卸载失败：${res}`, `Uninstall failed: ${res}`, this.appLang));
+      }
+    } catch (err) {
+      hilog.warn(0x0000, TAG, 'confirmAndUninstallApp error: %{public}s', String(err));
+      this.showToast(tr('卸载失败，请重试', 'Uninstall failed, please retry', this.appLang));
+    } finally {
+      this.uninstallingPkg = '';
+    }
+  }
+
   private async pickAndInstallOfflineApk(): Promise<void> {
     if (this.installingApk) return;
     const targetId: string = this.resolveAppsDaemonId();
@@ -1655,6 +1701,9 @@ struct Index {
   private isInstanceFirmwareReady(inst: DeviceInstance): boolean {
     if (this.fwEpoch < 0) return false;
     const filesDir: string = this.getSandboxFilesDir();
+    if (isCustomGsiImageId(inst.baseImageId)) {
+      return imageManager.isBaseImageInstalledSync(inst.baseImageId, filesDir, this.androidDir);
+    }
     if (imageManager.isBaseImageInstalledSync(inst.baseImageId, filesDir, this.androidDir)) {
       return true;
     }
@@ -1666,6 +1715,9 @@ struct Index {
 
   private alignInstanceToAvailableFirmware(inst: DeviceInstance, preferredItemId?: string): DeviceInstance {
     const filesDir: string = this.getSandboxFilesDir();
+    if (isCustomGsiImageId(inst.baseImageId)) {
+      return inst;
+    }
     if (imageManager.isBaseImageInstalledSync(inst.baseImageId, filesDir, this.androidDir)) {
       return inst;
     }
@@ -1688,14 +1740,16 @@ struct Index {
 
   private onFirmwareInstalledUpdateDevices(installedItemId?: string): void {
     this.fwEpoch += 1;
+    const filesDir: string = this.getSandboxFilesDir();
+    imageManager.listCustomGsiImages(filesDir);
     if (installedItemId !== 'redroid14' && installedItemId !== 'redroid14_3264') {
       return;
     }
-    const filesDir: string = this.getSandboxFilesDir();
     let alignedCount: number = 0;
     for (let i: number = 0; i < this.instances.length; i++) {
       const dev: DeviceInstance = this.instances[i];
       if (!this.isInstanceRunning(dev) &&
+          !isCustomGsiImageId(dev.baseImageId) &&
           !imageManager.isBaseImageInstalledSync(dev.baseImageId, filesDir, this.androidDir)) {
         dev.baseImageId = installedItemId;
         instanceManager.updateInstance(filesDir, dev);
@@ -2316,6 +2370,16 @@ struct Index {
           .onClick(() => {
             const targetInst: DeviceInstance | undefined = this.getInstanceById(this.resolveAppsDaemonId()) ?? this.instances[0];
             this.openAotPrecompileSheet(targetInst, app.packageName, app.label || app.packageName);
+          })
+      }
+      if (!app.isSystem) {
+        MenuItem({
+          content: tr('卸载应用', 'Uninstall App', this.appLang)
+        })
+          .contentFontColor('#E84026')
+          .enabled(this.running && this.uninstallingPkg.length === 0)
+          .onClick(() => {
+            this.confirmAndUninstallApp(app);
           })
       }
     }
@@ -4582,6 +4646,24 @@ struct Index {
                         .onClick(() => {
                           const targetInst: DeviceInstance | undefined = this.getInstanceById(this.resolveAppsDaemonId()) ?? this.instances[0];
                           this.openAotPrecompileSheet(targetInst, app.packageName, app.label || app.packageName);
+                        })
+                      }
+
+                      if (!app.isSystem) {
+                        Button({ type: ButtonType.Circle }) {
+                          SymbolGlyph($r('sys.symbol.trash'))
+                            .fontSize(IconSize.XS)
+                            .fontColor([this.running ? '#E84026' : $r('sys.color.icon_tertiary')])
+                        }
+                        .width(ControlSize.BTN_XS)
+                        .height(ControlSize.BTN_XS)
+                        .backgroundColor($r('sys.color.background_secondary'))
+                        .border({ width: 0.5, color: $r('sys.color.comp_divider') })
+                        .enabled(this.running && this.uninstallingPkg.length === 0)
+                        .opacity(this.running ? 1.0 : 0.45)
+                        .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.92 })
+                        .onClick(() => {
+                          this.confirmAndUninstallApp(app);
                         })
                       }
                     }

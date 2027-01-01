@@ -98,9 +98,10 @@ public:
     std::string GetImeStateJson(const std::string& instanceId);
     void SetHostImeActive(const std::string& instanceId, int32_t slot, bool active);
 
-    // Guest commands & APK install
+    // Guest commands & APK install/uninstall
     bool RunGuestCmd(const std::string& instanceId, const std::string& shCmd, const std::string& outPath);
     std::string InstallApkSync(const std::string& instanceId, const std::string& guestApkPath);
+    std::string UninstallPkgSync(const std::string& instanceId, const std::string& pkgName);
     std::string InstallSharedPkgSync(const std::string& instanceId, const std::string& hostPkgDir);
 
     // Non-blocking async input forwarding (dedicated zero-OHIPC fast DGRAM channel)
@@ -133,7 +134,7 @@ private:
     void EnqueueSurfaceAttach(const std::string& instanceId, int32_t slot,
                               OHNativeWindow* window, int32_t w, int32_t h);
     void EnqueueSurfaceResize(const std::string& instanceId, int32_t slot,
-                              int32_t w, int32_t h);
+                              OHNativeWindow* window, int32_t w, int32_t h);
     void EnqueueSurfaceDetach(const std::string& instanceId, int32_t slot);
     void ReattachPendingSurfaces(const std::string& instanceId);
 };

@@ -39,6 +39,14 @@ set_source_files_properties(
     PROPERTIES COMPILE_DEFINITIONS "main=svbox_net_main"
 )
 
+set(SVBOX_PTY_DAEMON_SRCS
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../svbox/tools/pty/svbox_pty.c
+)
+set_source_files_properties(
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../svbox/tools/pty/svbox_pty.c
+    PROPERTIES COMPILE_DEFINITIONS "main=svbox_pty_main"
+)
+
 add_library(entry SHARED
     napi_init.cpp
     android_runtime.cpp
@@ -51,8 +59,10 @@ add_library(entry SHARED
     userspace_exec.cpp
     userspace_exec_tramp.S
     xz_tiny.cpp
+    gsi_extractor.cpp
     ${SVBOX_BUILTIN_DAEMONS}
     ${SVBOX_NET_DAEMON_SRCS}
+    ${SVBOX_PTY_DAEMON_SRCS}
 )
 set_source_files_properties(host_bench_runner.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8-a+crypto")
 

@@ -24,10 +24,9 @@ function svboxPhoneTargetPlugin(): HvigorPlugin {
         const productName = appCtx.getCurrentProduct()?.getProductName();
         const buildMode = appCtx.getBuildMode();
 
-        // When building a PC/tablet debug HAP (or explicitly requesting SVBOX_PC_FORT_DEBUG=1),
-        // also declare ALLOW_EXECUTABLE_FORT_MEMORY in module.json5 so developers can test
-        // real Tier 2 Wasm JIT + WasmCache alongside Tier 1 Native on HarmonyOS PC via hda debug signing.
-        // Release default builds NEVER include FORT ACL (keeping AppGallery PC/tablet audit pure).
+        // Only declare ALLOW_EXECUTABLE_FORT_MEMORY when SVBOX_PC_FORT_DEBUG=1 is explicitly
+        // requested (for local Tier 2 Wasm JIT testing); normal debug and release PC/tablet
+        // builds stay pure WCM-only without extra restricted ACLs.
         const isPhoneProduct = (productName === 'phone' || productName === 'phoneLocal');
         if (!isPhoneProduct) {
           if (process.env['SVBOX_ZERO_WCM_TEST'] === '1') {
@@ -45,7 +44,7 @@ function svboxPhoneTargetPlugin(): HvigorPlugin {
             }
           }
           if (process.env['SVBOX_ZERO_WCM_TEST'] !== '1' &&
-              (buildMode === 'debug' || process.env['SVBOX_PC_FORT_DEBUG'] === '1')) {
+              process.env['SVBOX_PC_FORT_DEBUG'] === '1') {
             const modOpt = hapCtx.getModuleJsonOpt();
             if (modOpt && modOpt.module) {
               const perms = Array.isArray(modOpt.module.requestPermissions)
@@ -64,7 +63,7 @@ function svboxPhoneTargetPlugin(): HvigorPlugin {
         // Per Huawei faqs-access-control-24: same AppID (org.svbox.android),
         // v0.2.0 phone HAP keeps ZERO sensitive ACLs (Tier 1S Signed-HSP Native 1.0x)
         // and targets deviceTypes=["phone"] (or ["phone","2in1"] ONLY when
-        // SVBOX_PHONE_LOCAL_PC_TEST=1 is explicitly set for local HAD-W32 validation).
+        // SVBOX_PHONE_LOCAL_PC_TEST=1 is explicitly set for local PC validation).
         const localPcTest = (productName === 'phoneLocal') || (process.env['SVBOX_PHONE_LOCAL_PC_TEST'] === '1');
         const modOpt = hapCtx.getModuleJsonOpt();
         if (modOpt && modOpt.module) {

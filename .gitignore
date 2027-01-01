@@ -23,6 +23,17 @@ camera_stub/svbox-cameraserver
 sensors_hal/svbox-sensors-service
 codec2_hal/svbox-codec2-service
 camera_hal/svbox-camera-service
+graphics_hal/mapper.ranchu.so
+graphics_hal/mapper.ranchu.32.so
+graphics_hal/vendor_libcutils.so
+graphics_hal/vendor_libcutils.32.so
+graphics_hal/vendor_libutils.so
+graphics_hal/vendor_libutils.32.so
+graphics_hal/svbox-allocator-service
+graphics_hal/svbox-composer-service
+graphics_hal/svbox-keymint-service
+dist/
+svbox-diag-*.txt
 apk_backup/
 mumu/
 *.png

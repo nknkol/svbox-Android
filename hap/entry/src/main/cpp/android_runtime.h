@@ -101,6 +101,7 @@ public:
     std::string TrimMemory(bool gentle = false);
     bool RunGuestCmd(const std::string& shCmd, const std::string& outPath);
     std::string InstallApkSync(const std::string& guestApkPath);
+    std::string UninstallPkgSync(const std::string& pkgName);
     std::string InstallSharedPkgSync(const std::string& hostPkgDir);
     std::string GetGsfAndroidId(const std::string& filesDir, const std::string& dataSubdir) const;
     std::string ResetGmsPlayCacheSync();
@@ -116,6 +117,12 @@ public:
                                  const std::string& outDir) const;
     std::string ExtractTarGzSync(const std::string& tarGzPath,
                                  const std::string& outDir) const;
+    std::string ImportGsiImageSync(const std::string& srcPath,
+                                   const std::string& outImageDir) const;
+    std::string IntrospectImageSync(const std::string& rootfsDir) const;
+    std::string ClassifyFirmwareSync(const std::string& filePath) const;
+    std::string GetGsiImportProgressJson() const;
+    void CancelGsiImport();
     bool DumpProcs(const std::string& outPath);
 
     // Multi-window / WM Agent RPC & slot management
@@ -188,6 +195,7 @@ private:
     bool SleepCancelableMs(int totalMs) const;
     bool WaitForConditionMs(int maxMs, const std::function<bool()>& pred) const;
     void SetStatus(const std::string& s);
+    std::string WritableLogDir() const;
     pid_t Spawn(const std::vector<std::string>& argv,
                 bool nullStdio,
                 const std::string& logPath = "",
@@ -288,6 +296,7 @@ private:
     std::string arm32BinfmtFlags_ = "H0";
     bool arm32UsesCompat32_ = false;
     std::string netSockPath_;
+    std::string ptySockPath_;
     std::string procCmdline_;
     std::string audioHalPath_;
     std::string audioHal32Path_;
@@ -301,6 +310,28 @@ private:
     bool hostTtyAvailable_ = false;
     std::string androidDir_;
     std::string rootfs_;
+
+    // Dynamic per-image boot introspection (supports Redroid & generic Android 14-17 GSIs)
+    int imageSdkInt_ = 34;
+    int imageFcmLevel_ = 8;
+    std::string imageRelease_ = "14";
+    std::string imageBuildId_ = "UD2A.240505.001.W1";
+    std::string imageSecurityPatch_ = "2024-06-05";
+    bool imageHasVendor_ = true;
+    bool imageHasVndkCurrent_ = false;
+    bool imageHasVndkVersioned_ = false;
+    std::string imageCacheTag_ = "a14";
+    std::string kernelRelease_ = "5.15.0-android14";
+    std::string bootClassPath_;
+    std::string dex2OatBootClassPath_;
+    std::string systemServerClassPath_;
+    std::string standaloneSystemServerJars_;
+
+    mutable std::mutex gsiImportMu_;
+    mutable int gsiImportPct_ = 0;
+    mutable std::string gsiImportStage_;
+    mutable std::string gsiImportDetail_;
+    mutable std::atomic<bool> gsiImportCancel_{false};
 
     std::atomic<bool> wmAgentReady_{false};
     std::atomic<pid_t> wmAgentPid_{-1};

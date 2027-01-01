@@ -18,7 +18,7 @@ import {
   ImageProgressListener,
   imageManager
 } from '../common/ImageManager';
-import { DeviceInstance, formatDiskSize, normalizeBaseImageId } from '../model/InstanceModel';
+import { CustomGsiImage, DeviceInstance, formatDiskSize, normalizeBaseImageId } from '../model/InstanceModel';
 
 function emptyFwStatus(id: string, supports32Bit: boolean): ImageItemStatus {
   return {
@@ -251,6 +251,7 @@ export struct FirmwareManagerSheet {
   @State private statusGoogle: ImageItemStatus = emptyFwStatus('aosp14_play', false);
   @State private statusGmsFull: ImageItemStatus = emptyFwStatus('gms_full', false);
   @State private statusMicrog: ImageItemStatus = emptyFwStatus('gms_microg', false);
+  @State private customGsis: CustomGsiImage[] = [];
   @State private probing: boolean = false;
   @State private activeId: string = '';
   @State private progressPct: number = 0;
@@ -332,6 +333,7 @@ export struct FirmwareManagerSheet {
       this.statusGoogle = await imageManager.probeItemStatus('aosp14_play', this.filesDir, this.androidDir);
       this.statusGmsFull = await imageManager.probeItemStatus('gms_full', this.filesDir, this.androidDir);
       this.statusMicrog = await imageManager.probeItemStatus('gms_microg', this.filesDir, this.androidDir);
+      this.customGsis = imageManager.listCustomGsiImages(this.filesDir);
     } catch (_e) {
     } finally {
       this.probing = false;
@@ -435,6 +437,77 @@ export struct FirmwareManagerSheet {
       }
       this.onToast(tr(`选择文件失败：${String(e)}`, `Failed to pick file: ${String(e)}`, this.appLang));
     }
+  }
+
+  private async handleImportLocalGsi(): Promise<void> {
+    if (this.filesDir.length === 0 || this.activeId.length > 0 || imageManager.isBusy()) return;
+    try {
+      const ctx: common.UIAbilityContext = this.getUIContext().getHostContext() as common.UIAbilityContext;
+      const docPicker: picker.DocumentViewPicker = new picker.DocumentViewPicker(ctx);
+      const opts: picker.DocumentSelectOptions = new picker.DocumentSelectOptions();
+      opts.maxSelectNumber = 1;
+      opts.fileSuffixFilters = [
+        tr('Android GSI 镜像|.img,.xz,.gz,.zip', 'Android GSI Image|.img,.xz,.gz,.zip', this.appLang)
+      ];
+      const uris: string[] = await docPicker.select(opts);
+      if (!uris || uris.length === 0 || !uris[0]) {
+        return;
+      }
+      this.localTaskActive = true;
+      this.activeId = 'gsi_import';
+      this.progressPct = 4;
+      this.receivedMb = 0;
+      this.totalMb = 0;
+      this.detailText = tr('正在读取本地 GSI 镜像...', 'Reading local GSI image...', this.appLang);
+      const res: string = await imageManager.importLocalGsi(
+        uris[0],
+        this.filesDir,
+        (_p: ImageDownloadProgress): void => {}
+      );
+      this.localTaskActive = false;
+      if (this.isAlive) {
+        this.activeId = '';
+        await this.refreshStatuses();
+      }
+      if (res.startsWith('OK:')) {
+        const newId: string = res.substring(3);
+        this.onFirmwareChanged(newId);
+        this.onToast(tr(
+          'GSI 系统镜像导入成功，可在「新建设备」中选择启动',
+          'GSI image imported. Select it in "Create Device" to boot.',
+          this.appLang
+        ));
+      } else if (res === 'CANCELLED') {
+        this.onToast(tr('已取消 GSI 镜像导入', 'GSI import cancelled', this.appLang));
+      } else {
+        this.onToast(res.replace('ERR:', ''));
+      }
+    } catch (e) {
+      this.localTaskActive = false;
+      if (this.isAlive) {
+        this.activeId = '';
+      }
+      this.onToast(tr(`选择 GSI 文件失败：${String(e)}`, `Failed to pick GSI file: ${String(e)}`, this.appLang));
+    }
+  }
+
+  private async handleDeleteCustomGsi(gsi: CustomGsiImage): Promise<void> {
+    if (this.activeId.length > 0) return;
+    const refs: number = this.countDevicesUsing(gsi.id);
+    if (refs > 0) {
+      this.onToast(tr(
+        `当前有 ${refs} 台设备正在使用「${gsi.name}」，请先删除对应设备后再删除镜像`,
+        `${refs} device(s) still use "${gsi.name}". Delete those device(s) first.`,
+        this.appLang
+      ));
+      return;
+    }
+    const ok: boolean = await imageManager.deleteCustomGsi(this.filesDir, gsi.id);
+    await this.refreshStatuses();
+    this.onFirmwareChanged();
+    this.onToast(ok
+      ? tr(`已删除 GSI 镜像「${gsi.name}」`, `Removed GSI image "${gsi.name}"`, this.appLang)
+      : tr('删除 GSI 镜像失败', 'Failed to remove GSI image', this.appLang));
   }
 
   private async handleDelete(st: ImageItemStatus): Promise<void> {
@@ -608,6 +681,170 @@ export struct FirmwareManagerSheet {
               onDelete: (): void => { this.handleDelete(this.status3264); },
               onCancel: (): void => { imageManager.cancelActiveDownload(); }
             })
+
+            Text(tr('自定义 GSI 系统镜像（Android 14+）', 'Custom GSI System Images (Android 14+)', this.appLang))
+              .fontSize(FontSize.CAPTION)
+              .fontWeight(FontWeight.Medium)
+              .fontColor($r('sys.color.font_secondary'))
+              .width('100%')
+              .padding({ top: Spacing.SM })
+
+            Column({ space: Spacing.SM }) {
+              Row({ space: Spacing.SM }) {
+                Column({ space: 4 }) {
+                  Flex({
+                    wrap: FlexWrap.Wrap,
+                    alignItems: ItemAlign.Center,
+                    space: { main: { value: Spacing.XS, unit: LengthUnit.VP }, cross: { value: Spacing.XS, unit: LengthUnit.VP } }
+                  }) {
+                    Text(tr('导入本地 Treble GSI 镜像', 'Import Local Treble GSI Image', this.appLang))
+                      .fontSize(FontSize.BODY_LG)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor($r('sys.color.font_primary'))
+                    Text('Android 14+')
+                      .fontSize(FontSize.MICRO)
+                      .fontColor($r('sys.color.font_emphasize'))
+                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                      .borderRadius(Radius.BADGE)
+                      .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+                  }
+                  Text(tr(
+                    '支持 Google 官方 AOSP 或第三方 Treble GSI（.img / .img.xz / .img.gz / .zip），内置原生解析 ext4/EROFS 与 APEX 自动展开。',
+                    'Supports official Google AOSP and third-party Treble GSIs (.img / .img.xz / .img.gz / .zip) with native ext4/EROFS & APEX extraction.',
+                    this.appLang
+                  ))
+                    .fontSize(FontSize.MICRO)
+                    .fontColor($r('sys.color.font_tertiary'))
+                    .lineHeight(17)
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+              }
+              .width('100%')
+
+              if (this.activeId === 'gsi_import') {
+                Column({ space: Spacing.XS }) {
+                  Row({ space: Spacing.SM }) {
+                    Text(this.detailText)
+                      .fontSize(FontSize.MICRO)
+                      .fontColor($r('sys.color.font_emphasize'))
+                      .layoutWeight(1)
+                      .maxLines(2)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Button(tr('取消', 'Cancel', this.appLang), { type: ButtonType.Normal })
+                      .height(24)
+                      .padding({ left: 8, right: 8 })
+                      .fontSize(FontSize.MICRO)
+                      .fontColor($r('sys.color.warning'))
+                      .backgroundColor(Color.Transparent)
+                      .onClick((): void => {
+                        imageManager.cancelActiveDownload();
+                      })
+                  }
+                  .width('100%')
+
+                  Progress({ value: this.progressPct, total: 100, type: ProgressType.Linear })
+                    .width('100%')
+                    .height(5)
+                    .color($r('sys.color.brand'))
+                    .backgroundColor($r('sys.color.comp_background_tertiary'))
+                }
+                .width('100%')
+              } else {
+                Button(
+                  tr('选择本地 GSI 文件 (.img / .img.xz / .zip)', 'Choose Local GSI (.img / .img.xz / .zip)', this.appLang),
+                  { type: ButtonType.Capsule }
+                )
+                  .height(ControlSize.BTN_SM)
+                  .padding({ left: Spacing.MD, right: Spacing.MD })
+                  .fontSize(FontSize.CAPTION)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.font_on_primary'))
+                  .backgroundColor($r('sys.color.brand'))
+                  .enabled(this.activeId.length === 0)
+                  .opacity(this.activeId.length === 0 ? 1.0 : 0.45)
+                  .clickEffect({ level: ClickEffectLevel.LIGHT, scale: 0.95 })
+                  .onClick((): void => {
+                    this.handleImportLocalGsi();
+                  })
+              }
+            }
+            .width('100%')
+            .padding(Spacing.LG)
+            .borderRadius(Radius.CARD)
+            .backgroundColor($r('sys.color.comp_background_primary'))
+            .border({ width: 0.6, color: $r('sys.color.comp_divider') })
+            .alignItems(HorizontalAlign.Start)
+
+            ForEach(this.customGsis, (gsi: CustomGsiImage): void => {
+              Row({ space: Spacing.MD }) {
+                Column({ space: 4 }) {
+                  Flex({
+                    wrap: FlexWrap.Wrap,
+                    alignItems: ItemAlign.Center,
+                    space: { main: { value: Spacing.XS, unit: LengthUnit.VP }, cross: { value: Spacing.XS, unit: LengthUnit.VP } }
+                  }) {
+                    Text(gsi.name)
+                      .fontSize(FontSize.BODY_MD)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor($r('sys.color.font_primary'))
+                    Text(`API ${gsi.sdkInt}`)
+                      .fontSize(FontSize.MICRO)
+                      .fontColor($r('sys.color.font_emphasize'))
+                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                      .borderRadius(Radius.BADGE)
+                      .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+                    Text(gsi.supports32Bit ? tr('32/64 位', '32/64-bit', this.appLang) : tr('64 位', '64-bit', this.appLang))
+                      .fontSize(FontSize.MICRO)
+                      .fontColor($r('sys.color.font_secondary'))
+                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                      .borderRadius(Radius.BADGE)
+                      .backgroundColor($r('sys.color.comp_background_tertiary'))
+                    Text(gsi.installedMb > 0.05
+                      ? tr(`已就绪 · ${formatDiskSize(gsi.installedMb, this.appLang)}`, `Ready · ${formatDiskSize(gsi.installedMb, this.appLang)}`, this.appLang)
+                      : tr('已就绪', 'Ready', this.appLang))
+                      .fontSize(FontSize.MICRO)
+                      .fontColor($r('sys.color.confirm'))
+                      .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                      .borderRadius(Radius.BADGE)
+                      .backgroundColor('#1F64BB5C')
+                    if (this.countDevicesUsing(gsi.id) > 0) {
+                      Text(tr(`${this.countDevicesUsing(gsi.id)} 台设备使用中`, `${this.countDevicesUsing(gsi.id)} device(s)`, this.appLang))
+                        .fontSize(FontSize.MICRO)
+                        .fontColor($r('sys.color.font_secondary'))
+                        .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                        .borderRadius(Radius.BADGE)
+                        .backgroundColor($r('sys.color.comp_background_tertiary'))
+                    }
+                  }
+                  Text(`Build ${gsi.buildId} · ${gsi.sourceFormat.toUpperCase()}${gsi.hasGms ? ' · GMS' : ''}`)
+                    .fontSize(FontSize.MICRO)
+                    .fontColor($r('sys.color.font_tertiary'))
+                }
+                .alignItems(HorizontalAlign.Start)
+                .layoutWeight(1)
+
+                Button(tr('删除镜像', 'Delete', this.appLang), { type: ButtonType.Capsule })
+                  .height(ControlSize.BTN_SM)
+                  .padding({ left: Spacing.MD, right: Spacing.MD })
+                  .fontSize(FontSize.CAPTION)
+                  .fontColor($r('sys.color.warning'))
+                  .backgroundColor('#1AE84026')
+                  .enabled(this.activeId.length === 0)
+                  .opacity(this.countDevicesUsing(gsi.id) > 0 ? 0.55 : (this.activeId.length === 0 ? 1.0 : 0.45))
+                  .onClick((): void => {
+                    this.handleDeleteCustomGsi(gsi);
+                  })
+              }
+              .width('100%')
+              .padding(Spacing.LG)
+              .borderRadius(Radius.CARD)
+              .backgroundColor($r('sys.color.comp_background_primary'))
+              .border({
+                width: this.highlightItemId === gsi.id ? 1.5 : 0.6,
+                color: this.highlightItemId === gsi.id ? $r('sys.color.brand') : $r('sys.color.comp_divider')
+              })
+            }, (gsi: CustomGsiImage): string => `${gsi.id}_${gsi.installedMb}`)
           }
 
           Text(tr('Google 服务扩展包（可选）', 'Google Services Add-ons (Optional)', this.appLang))

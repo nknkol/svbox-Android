@@ -311,6 +311,7 @@ bool SurfaceBridge::PresentRgbaFrame(const uint8_t* srcRgba, int32_t srcW, int32
         OH_NativeWindow_NativeWindowHandleOpt(window_, SET_USAGE, usage);
         OH_NativeWindow_NativeWindowHandleOpt(window_, SET_BUFFER_GEOMETRY, srcW, srcH);
         OH_NativeWindow_NativeWindowHandleOpt(window_, SET_FORMAT, NATIVEBUFFER_PIXEL_FMT_RGBA_8888);
+        OH_NativeWindow_NativeWindowSetScalingModeV2(window_, OH_SCALING_MODE_SCALE_TO_WINDOW_V2);
         cfgW_ = srcW;
         cfgH_ = srcH;
         configured_ = true;

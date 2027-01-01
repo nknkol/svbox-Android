@@ -78,6 +78,15 @@ def main() -> None:
         (os.path.join(repo, "audio_hal", "svbox-audio-service"), "bin/svbox-audio-service", 0o755),
         (os.path.join(repo, "camera_stub", "svbox-cameraserver"), "bin/svbox-cameraserver", 0o755),
         (os.path.join(repo, "sensors_hal", "svbox-sensors-service"), "bin/svbox-sensors-service", 0o755),
+        (os.path.join(repo, "graphics_hal", "mapper.ranchu.so"), "bin/mapper.ranchu.so", 0o644),
+        (os.path.join(repo, "graphics_hal", "mapper.ranchu.32.so"), "bin/mapper.ranchu.32.so", 0o644),
+        (os.path.join(repo, "graphics_hal", "vendor_libcutils.so"), "bin/vendor_libcutils.so", 0o644),
+        (os.path.join(repo, "graphics_hal", "vendor_libcutils.32.so"), "bin/vendor_libcutils.32.so", 0o644),
+        (os.path.join(repo, "graphics_hal", "vendor_libutils.so"), "bin/vendor_libutils.so", 0o644),
+        (os.path.join(repo, "graphics_hal", "vendor_libutils.32.so"), "bin/vendor_libutils.32.so", 0o644),
+        (os.path.join(repo, "graphics_hal", "svbox-allocator-service"), "bin/svbox-allocator-service", 0o755),
+        (os.path.join(repo, "graphics_hal", "svbox-composer-service"), "bin/svbox-composer-service", 0o755),
+        (os.path.join(repo, "graphics_hal", "svbox-keymint-service"), "bin/svbox-keymint-service", 0o755),
         (os.path.join(repo, "wm_agent", "libsvbox_wm_jni.so"), "bin/libsvbox_wm_jni.so", 0o755),
         (os.path.join(repo, "wm_agent", "svbox-wm-agent.jar"), "bin/svbox-wm-agent.jar", 0o644),
         (os.path.join(repo, "wifi_service", "svbox-wifi-service.jar"), "bin/svbox-wifi-service.jar", 0o644),
@@ -135,6 +144,13 @@ def main() -> None:
             "-o", net_static
         ], env=cc_env, check=True)
 
+        pty_static = os.path.join(td, "svbox-pty")
+        subprocess.run([
+            clang, "-O2", "-static", "-I", svbox_inc,
+            os.path.join(svbox_repo, "tools", "pty", "svbox_pty.c"),
+            "-o", pty_static
+        ], env=cc_env, check=True)
+
         netd_static = os.path.join(td, "svbox-netd")
         subprocess.run([
             clang, "-O2", "-static", "-I", svbox_inc,
@@ -157,11 +173,12 @@ def main() -> None:
         ], env=cc_env, check=True)
 
         if llvm_strip:
-            subprocess.run([llvm_strip, binderd_static, net_static, netd_static, propd_static, ksu_static], check=True)
+            subprocess.run([llvm_strip, binderd_static, net_static, pty_static, netd_static, propd_static, ksu_static], check=True)
 
         static_host_bins = [
             (svbox_bin, "bin/svbox"),
             (net_static, "bin/svbox-net"),
+            (pty_static, "bin/svbox-pty"),
             (netd_static, "bin/svbox-netd"),
             (binderd_static, "bin/svbox-binderd"),
             (propd_static, "bin/svbox-propd"),
@@ -191,6 +208,18 @@ def main() -> None:
                         payload = stripped
                     add_file_to_tar(tf, payload, f"gpu_guest/lib64/{rel}", 0o644)
                 print(f"Packed {len(guest_gpu_files)} ARM64 guest GPU libs into rawfile")
+                libcpp64 = os.path.join(repo, "rootfs14_3264", "vendor", "lib64", "libc++_shared.so")
+                if not os.path.exists(libcpp64):
+                    libcpp64 = os.path.join(repo, "gpu", "ndk_sysroot", "sysroot", "usr", "lib", "aarch64-linux-android", "libc++_shared.so")
+                if os.path.exists(libcpp64):
+                    payload = libcpp64
+                    if llvm_strip:
+                        stripped = os.path.join(td, "64_libc++_shared.so")
+                        shutil.copy2(libcpp64, stripped)
+                        subprocess.run([llvm_strip, "--strip-unneeded", stripped], check=True)
+                        payload = stripped
+                    add_file_to_tar(tf, payload, "gpu_guest/lib64/libc++_shared.so", 0o644)
+                    print("Packed ARM64 libc++_shared.so for GSI vendor layer")
 
             if has_gpu32:
                 for rel in guest_gpu_files:
@@ -203,6 +232,16 @@ def main() -> None:
                         payload = stripped
                     add_file_to_tar(tf, payload, f"gpu_guest/lib/{rel}", 0o644)
                 print(f"Packed {len(guest_gpu_files)} ARM32 guest GPU libs into rawfile")
+                libcpp32 = os.path.join(repo, "rootfs14_3264", "vendor", "lib", "libc++_shared.so")
+                if os.path.exists(libcpp32):
+                    payload = libcpp32
+                    if llvm_strip:
+                        stripped = os.path.join(td, "32_libc++_shared.so")
+                        shutil.copy2(libcpp32, stripped)
+                        subprocess.run([llvm_strip, "--strip-unneeded", stripped], check=True)
+                        payload = stripped
+                    add_file_to_tar(tf, payload, "gpu_guest/lib/libc++_shared.so", 0o644)
+                    print("Packed ARM32 libc++_shared.so for GSI vendor layer")
 
     with open(tar_path, "rb") as f:
         digest = hashlib.sha256(f.read()).hexdigest()[:16]

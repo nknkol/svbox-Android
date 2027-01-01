@@ -2372,6 +2372,80 @@ napi_value ExtractTarGzAsyncNapi(napi_env env, napi_callback_info info) {
     return ExtractArchiveAsyncCommon(env, info, true);
 }
 
+struct GsiImportAsyncCtx {
+    napi_async_work work = nullptr;
+    napi_deferred deferred = nullptr;
+    std::string srcPath;
+    std::string outImageDir;
+    std::string result;
+};
+
+napi_value ImportGsiImageAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new GsiImportAsyncCtx();
+    ctx->srcPath = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->outImageDir = argc > 1 ? GetStringArg(env, args[1]) : "";
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value name = nullptr;
+    napi_create_string_utf8(env, "svbox_import_gsi_async", NAPI_AUTO_LENGTH, &name);
+    napi_create_async_work(
+        env, nullptr, name,
+        [](napi_env, void* data) {
+            auto* c = static_cast<GsiImportAsyncCtx*>(data);
+            c->result = AndroidRuntime::Instance().ImportGsiImageSync(c->srcPath, c->outImageDir);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<GsiImportAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
+napi_value IntrospectImageSyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string rootfsDir = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string res = AndroidRuntime::Instance().IntrospectImageSync(rootfsDir);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, res.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value ClassifyFirmwareSyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    std::string filePath = argc > 0 ? GetStringArg(env, args[0]) : "";
+    std::string res = AndroidRuntime::Instance().ClassifyFirmwareSync(filePath);
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, res.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value GetGsiImportProgressJsonNapi(napi_env env, napi_callback_info) {
+    std::string res = AndroidRuntime::Instance().GetGsiImportProgressJson();
+    napi_value out = nullptr;
+    napi_create_string_utf8(env, res.c_str(), NAPI_AUTO_LENGTH, &out);
+    return out;
+}
+
+napi_value CancelGsiImportNapi(napi_env env, napi_callback_info) {
+    AndroidRuntime::Instance().CancelGsiImport();
+    napi_value out = nullptr;
+    napi_get_undefined(env, &out);
+    return out;
+}
+
 napi_value GetArm32TranslatorInfoNapi(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {};
@@ -3007,6 +3081,36 @@ napi_value DaemonInstallApkAsyncNapi(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+napi_value DaemonUninstallPkgAsyncNapi(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    auto* ctx = new DaemonStrAsyncCtx();
+    ctx->instId = argc > 0 ? GetStringArg(env, args[0]) : "";
+    ctx->arg1 = argc > 1 ? GetStringArg(env, args[1]) : "";
+    napi_value promise = nullptr;
+    napi_create_promise(env, &ctx->deferred, &promise);
+    napi_value workName = nullptr;
+    napi_create_string_utf8(env, "daemon_uninstall_pkg", NAPI_AUTO_LENGTH, &workName);
+    napi_create_async_work(
+        env, nullptr, workName,
+        [](napi_env, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            c->result = svbox_daemon::DaemonManager::Instance().UninstallPkgSync(c->instId, c->arg1);
+        },
+        [](napi_env env, napi_status, void* data) {
+            auto* c = static_cast<DaemonStrAsyncCtx*>(data);
+            napi_value val = nullptr;
+            napi_create_string_utf8(env, c->result.c_str(), NAPI_AUTO_LENGTH, &val);
+            napi_resolve_deferred(env, c->deferred, val);
+            napi_delete_async_work(env, c->work);
+            delete c;
+        },
+        ctx, &ctx->work);
+    napi_queue_async_work(env, ctx->work);
+    return promise;
+}
+
 napi_value DaemonRunGuestCmdAsyncNapi(napi_env env, napi_callback_info info) {
     size_t argc = 3;
     napi_value args[3] = {};
@@ -3228,6 +3332,11 @@ napi_value Init(napi_env env, napi_value exports) {
         { "assembleGmsLayerAsync", nullptr, AssembleGmsLayerAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "extractZip64Async", nullptr, ExtractZip64AsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "extractTarGzAsync", nullptr, ExtractTarGzAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "importGsiImageAsync", nullptr, ImportGsiImageAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "introspectImageSync", nullptr, IntrospectImageSyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "classifyFirmwareSync", nullptr, ClassifyFirmwareSyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "getGsiImportProgressJson", nullptr, GetGsiImportProgressJsonNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "cancelGsiImport", nullptr, CancelGsiImportNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "ensureDir", nullptr, EnsureDirNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "entryExists", nullptr, EntryExistsNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "chmodWorldRw", nullptr, ChmodWorldRwNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
@@ -3308,6 +3417,7 @@ napi_value Init(napi_env env, napi_value exports) {
         { "daemonSetDisplay0Rotation", nullptr, DaemonSetDisplay0RotationNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "daemonSetPausedAsync", nullptr, DaemonSetPausedAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "daemonInstallApkAsync", nullptr, DaemonInstallApkAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
+        { "daemonUninstallPkgAsync", nullptr, DaemonUninstallPkgAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "daemonRunGuestCmdAsync", nullptr, DaemonRunGuestCmdAsyncNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "daemonSetKeymap", nullptr, DaemonSetKeymapNapi, nullptr, nullptr, nullptr, napi_default, nullptr },
         { "daemonInjectNormTouch", nullptr, DaemonInjectNormTouchNapi, nullptr, nullptr, nullptr, napi_default, nullptr },

@@ -85,6 +85,7 @@ constexpr uint32_t kCmdReleaseAllKeys = 31;
 constexpr uint32_t kCmdGetPid = 32;
 constexpr uint32_t kCmdTouchFrame = 33;
 constexpr uint32_t kCmdAxis = 34;
+constexpr uint32_t kCmdUninstallPkg = 35;
 
 constexpr uint32_t kFastMagic = 0x5356494Eu; // 'SVIN'
 constexpr uint16_t kFastTouchFrame = 1;
@@ -690,6 +691,12 @@ int OnDaemonRemoteRequest(uint32_t code, const OHIPCParcel* data, OHIPCParcel* r
             if (reply) OH_IPCParcel_WriteString(reply, res.c_str());
             return 0;
         }
+        case kCmdUninstallPkg: {
+            std::string pkg = SafeReadStr(data);
+            std::string res = AndroidRuntime::Instance().UninstallPkgSync(pkg);
+            if (reply) OH_IPCParcel_WriteString(reply, res.c_str());
+            return 0;
+        }
         case kCmdInstallSharedPkg: {
             std::string dir = SafeReadStr(data);
             std::string res = AndroidRuntime::Instance().InstallSharedPkgSync(dir);
@@ -880,6 +887,9 @@ struct DaemonEntry {
                 AndroidRuntime::Instance().SetDisplayVisible(op.slot, true, /*forceImmediate=*/true);
             } else if (op.kind == SurfaceOp::Resize) {
                 InputBridge::Instance().SetDisplaySurfaceSize(op.slot, op.w, op.h);
+                if (op.win) {
+                    AndroidRuntime::Instance().OnDisplaySurfaceChanged(op.slot, op.win, op.w, op.h);
+                }
             } else if (op.kind == SurfaceOp::Detach) {
                 AndroidRuntime::Instance().SetDisplayVisible(op.slot, false);
                 AndroidRuntime::Instance().OnDisplaySurfaceDestroyed(op.slot, nullptr);
@@ -1342,12 +1352,16 @@ void DaemonManager::EnqueueSurfaceAttach(const std::string& instanceId, int32_t 
 }
 
 void DaemonManager::EnqueueSurfaceResize(const std::string& instanceId, int32_t slot,
-                                         int32_t w, int32_t h) {
+                                         OHNativeWindow* window, int32_t w, int32_t h) {
     auto d = LookupDaemon(instanceId);
     if (!d) return;
+    if (window) {
+        OH_NativeWindow_NativeObjectReference(window);
+    }
     SurfaceOp op;
     op.kind = SurfaceOp::Resize;
     op.slot = slot;
+    op.win = window;
     op.w = w;
     op.h = h;
     {
@@ -1393,6 +1407,7 @@ void DaemonManager::ReattachPendingSurfaces(const std::string& instanceId) {
 void DaemonManager::OnXComponentSurfaceCreated(const std::string& instanceId, int32_t slot,
                                                OHNativeWindow* window, int32_t w, int32_t h) {
     if (!window) return;
+    OH_NativeWindow_NativeWindowSetScalingModeV2(window, OH_SCALING_MODE_SCALE_TO_WINDOW_V2);
     const std::string id = instanceId.empty() ? DefaultInstanceId() : instanceId;
     const std::string key = SurfaceKey(id, slot);
     OHNativeWindow* oldWin = nullptr;
@@ -1414,6 +1429,7 @@ void DaemonManager::OnXComponentSurfaceCreated(const std::string& instanceId, in
 void DaemonManager::OnXComponentSurfaceChanged(const std::string& instanceId, int32_t slot,
                                                OHNativeWindow* window, int32_t w, int32_t h) {
     if (!window) return;
+    OH_NativeWindow_NativeWindowSetScalingModeV2(window, OH_SCALING_MODE_SCALE_TO_WINDOW_V2);
     const std::string id = instanceId.empty() ? DefaultInstanceId() : instanceId;
     const std::string key = SurfaceKey(id, slot);
     bool isNewWindow = false;
@@ -1437,7 +1453,7 @@ void DaemonManager::OnXComponentSurfaceChanged(const std::string& instanceId, in
     if (isNewWindow) {
         EnqueueSurfaceAttach(id, slot, window, w, h);
     } else {
-        EnqueueSurfaceResize(id, slot, w, h);
+        EnqueueSurfaceResize(id, slot, window, w, h);
     }
 }
 
@@ -1663,6 +1679,20 @@ std::string DaemonManager::InstallApkSync(const std::string& instanceId, const s
     OH_IPCParcel_WriteString(req, guestApkPath.c_str());
     std::string out = "ERROR: ipc failed";
     if (SendSync(d, kCmdInstallApk, req, rep)) out = SafeReadStr(rep);
+    OH_IPCParcel_Destroy(req);
+    OH_IPCParcel_Destroy(rep);
+    return out;
+}
+
+std::string DaemonManager::UninstallPkgSync(const std::string& instanceId, const std::string& pkgName) {
+    auto d = LookupDaemon(instanceId);
+    if (!d) return "ERROR: daemon not running";
+    if (d->isLocal) return AndroidRuntime::Instance().UninstallPkgSync(pkgName);
+    OHIPCParcel* req = OH_IPCParcel_Create();
+    OHIPCParcel* rep = OH_IPCParcel_Create();
+    OH_IPCParcel_WriteString(req, pkgName.c_str());
+    std::string out = "ERROR: ipc failed";
+    if (SendSync(d, kCmdUninstallPkg, req, rep)) out = SafeReadStr(rep);
     OH_IPCParcel_Destroy(req);
     OH_IPCParcel_Destroy(rep);
     return out;

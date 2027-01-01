@@ -1,7 +1,31 @@
 import { http } from '@kit.NetworkKit';
 import { fileIo } from '@kit.CoreFileKit';
+import { buffer } from '@kit.ArkTS';
 import native from 'libentry.so';
 import { tr } from './I18n';
+import { CustomGsiImage, isCustomGsiImageId, registerCustomGsiLabels } from '../model/InstanceModel';
+
+interface GsiRegistryDoc {
+  version: number;
+  images: CustomGsiImage[];
+}
+
+interface GsiMetaJson {
+  sdkInt?: number;
+  release?: string;
+  buildId?: string;
+  sourceFormat?: string;
+  has32Bit?: boolean;
+  hasVendor?: boolean;
+  hasGms?: boolean;
+  filesExtracted?: number;
+}
+
+interface GsiProgressJson {
+  percent?: number;
+  stage?: string;
+  detail?: string;
+}
 
 export interface ImageItemStatus {
   id: string;
@@ -228,6 +252,49 @@ function copyFileSync(srcPath: string, dstPath: string): void {
   }
 }
 
+function readTextFileSync(srcPath: string): string {
+  if (!pathExistsSync(srcPath)) return '';
+  try {
+    const st: fileIo.Stat = fileIo.statSync(srcPath);
+    if (st.size <= 0 || st.size > 4 * 1024 * 1024) return '';
+    const f: fileIo.File = fileIo.openSync(srcPath, fileIo.OpenMode.READ_ONLY);
+    try {
+      const ab: ArrayBuffer = new ArrayBuffer(st.size);
+      const n: number = fileIo.readSync(f.fd, ab);
+      if (n <= 0) return '';
+      return buffer.from(ab, 0, n).toString('utf-8');
+    } finally {
+      try { fileIo.closeSync(f); } catch (_e) {}
+    }
+  } catch (_e2) {
+    return '';
+  }
+}
+
+function guessGsiFileSuffix(srcUri: string): string {
+  const lower: string = srcUri.toLowerCase();
+  if (lower.endsWith('.img.xz')) return '.img.xz';
+  if (lower.endsWith('.img.gz')) return '.img.gz';
+  if (lower.endsWith('.xz')) return '.xz';
+  if (lower.endsWith('.gz')) return '.gz';
+  if (lower.endsWith('.zip')) return '.zip';
+  if (lower.endsWith('.img')) return '.img';
+  return '.img';
+}
+
+function extractBaseNameFromUri(uri: string): string {
+  let clean: string = uri;
+  const qIdx: number = clean.indexOf('?');
+  if (qIdx >= 0) clean = clean.substring(0, qIdx);
+  try {
+    clean = decodeURIComponent(clean);
+  } catch (_e) {
+  }
+  const slashIdx: number = clean.lastIndexOf('/');
+  const base: string = slashIdx >= 0 ? clean.substring(slashIdx + 1) : clean;
+  return base.replace(/\.(img\.xz|img\.gz|zip|img|xz|gz)$/i, '').trim();
+}
+
 function writeTextFileSync(dstPath: string, content: string): void {
   const slashIdx: number = dstPath.lastIndexOf('/');
   if (slashIdx > 0) {
@@ -303,12 +370,259 @@ class ImageManagerService {
 
   public cancelActiveDownload(): void {
     this.cancelRequested = true;
+    try {
+      native.cancelGsiImport();
+    } catch (_e) {
+    }
     if (this.activeReq) {
       try {
         this.activeReq.destroy();
       } catch (_e) {
       }
       this.activeReq = undefined;
+    }
+  }
+
+  private getGsiRegistryPath(filesDir: string): string {
+    return `${filesDir}/images/registry.json`;
+  }
+
+  private isCustomGsiDirReady(filesDir: string, id: string): boolean {
+    if (!isCustomGsiImageId(id)) return false;
+    const rootfsDir: string = `${filesDir}/images/${id}/rootfs`;
+    return pathExistsSync(`${rootfsDir}/system/build.prop`) &&
+      native.entryExists(`${rootfsDir}/system/bin/linker64`);
+  }
+
+  public listCustomGsiImages(filesDir: string): CustomGsiImage[] {
+    if (filesDir.length === 0) return [];
+    const regPath: string = this.getGsiRegistryPath(filesDir);
+    const raw: string = readTextFileSync(regPath);
+    const valid: CustomGsiImage[] = [];
+    if (raw.length > 0) {
+      try {
+        const parsed: GsiRegistryDoc = JSON.parse(raw) as GsiRegistryDoc;
+        if (parsed && Array.isArray(parsed.images)) {
+          for (let i: number = 0; i < parsed.images.length; i++) {
+            const item: CustomGsiImage = parsed.images[i];
+            if (item && isCustomGsiImageId(item.id) && this.isCustomGsiDirReady(filesDir, item.id)) {
+              valid.push(item);
+            }
+          }
+        }
+      } catch (_e) {
+      }
+    }
+    registerCustomGsiLabels(valid);
+    return valid;
+  }
+
+  public getCustomGsiImage(filesDir: string, id: string): CustomGsiImage | null {
+    const list: CustomGsiImage[] = this.listCustomGsiImages(filesDir);
+    for (let i: number = 0; i < list.length; i++) {
+      if (list[i].id === id) {
+        return list[i];
+      }
+    }
+    return null;
+  }
+
+  private saveCustomGsiImages(filesDir: string, list: CustomGsiImage[]): void {
+    const doc: GsiRegistryDoc = {
+      version: 1,
+      images: list,
+    };
+    writeTextFileSync(this.getGsiRegistryPath(filesDir), JSON.stringify(doc, null, 2));
+    registerCustomGsiLabels(list);
+  }
+
+  public async deleteCustomGsi(filesDir: string, id: string): Promise<boolean> {
+    if (filesDir.length === 0 || !isCustomGsiImageId(id)) return false;
+    const targetDir: string = `${filesDir}/images/${id}`;
+    const ok: boolean = await native.deleteManagedPathAsync(targetDir);
+    const existing: CustomGsiImage[] = this.listCustomGsiImages(filesDir);
+    const nextList: CustomGsiImage[] = [];
+    for (let i: number = 0; i < existing.length; i++) {
+      if (existing[i].id !== id) {
+        nextList.push(existing[i]);
+      }
+    }
+    this.saveCustomGsiImages(filesDir, nextList);
+    return ok || !pathExistsSync(targetDir);
+  }
+
+  public async importLocalGsi(
+    srcUri: string,
+    filesDir: string,
+    onProgress: (p: ImageDownloadProgress) => void,
+    preferredName?: string
+  ): Promise<string> {
+    if (this.activeItemId.length > 0) {
+      return `ERR:${tr('已有正在进行的下载或导入任务，请稍候', 'Another download or import task is already running')}`;
+    }
+    const itemId: string = 'gsi_import';
+    this.activeItemId = itemId;
+    this.cancelRequested = false;
+
+    let terminalEmitted: boolean = false;
+    const emit = (p: ImageDownloadProgress): void => {
+      if (p.phase === 'done' || p.phase === 'error' || p.phase === 'cancelled') {
+        terminalEmitted = true;
+      }
+      this.publishProgress(p, onProgress);
+    };
+
+    const suffix: string = guessGsiFileSuffix(srcUri);
+    const tmpArchive: string = `${filesDir}/image_cache/_import_gsi_${Date.now()}${suffix}`;
+    const newId: string = `gsi_${Date.now().toString(36)}`;
+    const outDir: string = `${filesDir}/images/${newId}`;
+    let pollTimer: number = -1;
+    let res: string = 'ERR:Unknown';
+
+    try {
+      native.ensureDir(`${filesDir}/image_cache`);
+      emit({
+        itemId: itemId,
+        phase: 'downloading',
+        percent: 4,
+        receivedMb: 0,
+        totalMb: 0,
+        detail: tr('正在读取本地 GSI 镜像文件...', 'Reading local GSI image file...'),
+      });
+      copyFileSync(srcUri, tmpArchive);
+      if (this.cancelRequested) {
+        res = 'CANCELLED';
+        return res;
+      }
+      const szMb: number = fileSizeSync(tmpArchive) / (1024 * 1024);
+      if (szMb < 32) {
+        res = `ERR:${tr('所选文件体积过小，请选择有效的 Android 14+ GSI 镜像 (.img / .img.xz / .img.gz / .zip)', 'Selected file is too small. Choose a valid Android 14+ GSI image (.img / .img.xz / .img.gz / .zip).')}`;
+        return res;
+      }
+      emit({
+        itemId: itemId,
+        phase: 'extracting',
+        percent: 12,
+        receivedMb: szMb,
+        totalMb: szMb,
+        detail: tr(`正在解析并解压 GSI 系统镜像（${szMb.toFixed(0)} MB）...`, `Parsing & extracting GSI image (${szMb.toFixed(0)} MB)...`),
+      });
+
+      pollTimer = setInterval((): void => {
+        try {
+          const progRaw: string = native.getGsiImportProgressJson();
+          if (progRaw.length === 0) return;
+          const prog: GsiProgressJson = JSON.parse(progRaw) as GsiProgressJson;
+          const rawPct: number = prog.percent !== undefined ? prog.percent : 0;
+          const mappedPct: number = Math.min(98, Math.max(12, 12 + Math.round(rawPct * 0.86)));
+          const detailStr: string = (prog.detail && prog.detail.length > 0)
+            ? prog.detail
+            : tr('正在解压 GSI 系统镜像与 APEX 组件...', 'Extracting GSI system image and APEX modules...');
+          emit({
+            itemId: itemId,
+            phase: 'extracting',
+            percent: mappedPct,
+            receivedMb: szMb,
+            totalMb: szMb,
+            detail: detailStr,
+          });
+        } catch (_pe) {
+        }
+      }, 250);
+
+      const nativeRes: string = await native.importGsiImageAsync(tmpArchive, outDir);
+      if (pollTimer >= 0) {
+        clearInterval(pollTimer);
+        pollTimer = -1;
+      }
+
+      if (nativeRes === 'CANCELLED') {
+        await native.deleteManagedPathAsync(outDir);
+        res = 'CANCELLED';
+        return res;
+      }
+      if (!nativeRes.startsWith('OK:')) {
+        await native.deleteManagedPathAsync(outDir);
+        res = nativeRes.startsWith('ERR:') ? nativeRes : `ERR:${nativeRes}`;
+        return res;
+      }
+
+      const metaStr: string = nativeRes.substring(3);
+      let meta: GsiMetaJson = {};
+      try {
+        meta = JSON.parse(metaStr) as GsiMetaJson;
+      } catch (_je) {
+      }
+      const sdkInt: number = meta.sdkInt !== undefined && meta.sdkInt > 0 ? meta.sdkInt : 34;
+      if (sdkInt < 34) {
+        await native.deleteManagedPathAsync(outDir);
+        res = `ERR:${tr(
+          `当前仅支持 Android 14+ (API 34+) GSI 镜像，检测到 API ${sdkInt}`,
+          `Only Android 14+ (API 34+) GSI images are supported (detected API ${sdkInt})`
+        )}`;
+        return res;
+      }
+      const releaseStr: string = (meta.release && meta.release.length > 0) ? meta.release : String(sdkInt - 20);
+      const buildIdStr: string = (meta.buildId && meta.buildId.length > 0) ? meta.buildId : 'GSI';
+      const installedMb: number = await native.getPathSizeMbAsync(outDir);
+      const fileHint: string = preferredName && preferredName.trim().length > 0
+        ? preferredName.trim()
+        : extractBaseNameFromUri(srcUri);
+      const displayName: string = fileHint.length > 0 && fileHint.length <= 36
+        ? `Android ${releaseStr} · ${fileHint}`
+        : `Android ${releaseStr} GSI (${buildIdStr})`;
+
+      const entry: CustomGsiImage = {
+        id: newId,
+        name: displayName,
+        androidVersion: `Android ${releaseStr}`,
+        release: releaseStr,
+        sdkInt: sdkInt,
+        buildId: buildIdStr,
+        supports32Bit: meta.has32Bit === true,
+        hasGms: meta.hasGms === true,
+        sourceFormat: (meta.sourceFormat && meta.sourceFormat.length > 0) ? meta.sourceFormat : 'gsi',
+        installedMb: installedMb,
+        importedAt: Date.now(),
+      };
+      const existing: CustomGsiImage[] = this.listCustomGsiImages(filesDir);
+      existing.push(entry);
+      this.saveCustomGsiImages(filesDir, existing);
+
+      emit({
+        itemId: itemId,
+        phase: 'done',
+        percent: 100,
+        receivedMb: installedMb,
+        totalMb: installedMb,
+        detail: tr(`GSI 镜像导入完成：${displayName}`, `GSI image imported: ${displayName}`),
+      });
+      res = `OK:${newId}`;
+      return res;
+    } catch (e) {
+      await native.deleteManagedPathAsync(outDir);
+      res = `ERR:${tr(`导入 GSI 镜像失败：${formatErrorMsg(e)}`, `GSI import failed: ${formatErrorMsg(e)}`)}`;
+      return res;
+    } finally {
+      if (pollTimer >= 0) {
+        clearInterval(pollTimer);
+      }
+      try { fileIo.unlinkSync(tmpArchive); } catch (_ue) {}
+      if (!terminalEmitted) {
+        emit({
+          itemId: itemId,
+          phase: res.startsWith('OK') ? 'done' : (res === 'CANCELLED' ? 'cancelled' : 'error'),
+          percent: res.startsWith('OK') ? 100 : 0,
+          receivedMb: 0,
+          totalMb: 0,
+          detail: res.startsWith('OK')
+            ? tr('GSI 镜像导入完成', 'GSI image imported')
+            : res.replace('ERR:', ''),
+        });
+      }
+      this.activeItemId = '';
+      this.activeProgress = null;
+      this.cancelRequested = false;
     }
   }
 
@@ -342,6 +656,9 @@ class ImageManagerService {
 
   public isBaseImageInstalledSync(baseImageId: string, filesDir: string, androidDir: string): boolean {
     if (filesDir.length === 0) return false;
+    if (isCustomGsiImageId(baseImageId)) {
+      return this.isCustomGsiDirReady(filesDir, baseImageId);
+    }
     if (baseImageId === 'redroid14_3264') {
       if (this.isRedroid3264ManagedReady(filesDir)) {
         return true;
@@ -527,7 +844,7 @@ class ImageManagerService {
     const req: http.HttpRequest = http.createHttp();
     this.activeReq = req;
     const reqHeaders: Record<string, string> = {};
-    reqHeaders['User-Agent'] = 'svbox-android/0.2.8 (HarmonyOS)';
+    reqHeaders['User-Agent'] = 'svbox-android/0.2.9 (HarmonyOS)';
     const keys: string[] = Object.keys(headers);
     for (let i: number = 0; i < keys.length; i++) {
       const k: string = keys[i];
@@ -621,7 +938,7 @@ class ImageManagerService {
     let httpCode: number = 0;
     try {
       const reqHeaders: Record<string, string> = {};
-      reqHeaders['User-Agent'] = 'svbox-android/0.2.8 (HarmonyOS)';
+      reqHeaders['User-Agent'] = 'svbox-android/0.2.9 (HarmonyOS)';
       if (headers) {
         const hKeys: string[] = Object.keys(headers);
         for (let i: number = 0; i < hKeys.length; i++) {

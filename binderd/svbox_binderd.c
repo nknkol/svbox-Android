@@ -119,6 +119,7 @@ struct bnode {
     uint64_t ptr;
     uint64_t cookie;
     bool     is_ctx_mgr;
+    bool     txn_security_ctx;
     bool     has_weak_ref;
     bool     has_strong_ref;
     bool     pending_weak_ref;
@@ -796,6 +797,11 @@ static bool should_spawn_looper(struct bproc *proc, struct bthread *excluding)
     return true;
 }
 
+static inline bool is_br_txn_cmd(uint32_t cmd)
+{
+    return cmd == SV_BR_TRANSACTION || cmd == SV_BR_TRANSACTION_SEC_CTX;
+}
+
 /* Try to satisfy a parked thread's BINDER_WRITE_READ read request. */
 static void try_deliver_to_thread(struct bthread *t)
 {
@@ -824,7 +830,7 @@ static void try_deliver_to_thread(struct bthread *t)
             if (br_off + 4 + t->direct_head->payload_len > cap ||
                 fd_count + t->direct_head->fd_count > VDEV_MAX_FDS)
                 break;
-            if (!spawned && t->is_looper && t->direct_head->br_cmd == SV_BR_TRANSACTION &&
+            if (!spawned && t->is_looper && is_br_txn_cmd(t->direct_head->br_cmd) &&
                 should_spawn_looper(proc, t) &&
                 br_off + 4 + 4 + t->direct_head->payload_len <= cap) {
                 uint32_t sp = SV_BR_SPAWN_LOOPER;
@@ -834,7 +840,7 @@ static void try_deliver_to_thread(struct bthread *t)
                 spawned = true;
             }
             m = pop_direct(t);
-            if (m && m->br_cmd == SV_BR_TRANSACTION && !m->is_oneway) {
+            if (m && is_br_txn_cmd(m->br_cmd) && !m->is_oneway) {
                 if (t->reply_top < 16)
                     t->reply_stack[t->reply_top++] = m->reply_to_thread_id;
             }
@@ -852,7 +858,7 @@ static void try_deliver_to_thread(struct bthread *t)
                 spawned = true;
             }
             m = pop_inbox(proc);
-            if (m && m->br_cmd == SV_BR_TRANSACTION && !m->is_oneway) {
+            if (m && is_br_txn_cmd(m->br_cmd) && !m->is_oneway) {
                 if (t->reply_top < 16)
                     t->reply_stack[t->reply_top++] = m->reply_to_thread_id;
             }
@@ -1060,10 +1066,12 @@ static void handle_transaction(struct bthread *sender_t, struct bproc *sender_p,
         }
     }
 
-    /* Allocate space in target_p's shared memfd for data + offsets + sg buffers. */
+    /* Allocate space in target_p's shared memfd for data + offsets + sg buffers (+ optional secctx). */
+    bool use_secctx = (!is_reply && target_node && target_node->txn_security_ctx);
     uint32_t data_aligned = align8((uint32_t)in_txn->data_size);
     uint32_t offs_aligned = align8((uint32_t)in_txn->offsets_size);
-    uint32_t total_alloc = data_aligned + offs_aligned + sg_alloc_bytes;
+    uint32_t secctx_aligned = use_secctx ? 16u : 0u;
+    uint32_t total_alloc = data_aligned + offs_aligned + sg_alloc_bytes + secctx_aligned;
     uint32_t mem_off = 0;
     int alloc_idx = -1;
     if (proc_mem_alloc(target_p, total_alloc, &mem_off, &alloc_idx) < 0) {
@@ -1099,7 +1107,7 @@ static void handle_transaction(struct bthread *sender_t, struct bproc *sender_p,
         memcpy(dst_offs, toffs, (size_t)in_txn->offsets_size);
 
     struct bmsg *msg = (struct bmsg *)calloc(1, sizeof(*msg));
-    msg->br_cmd = is_reply ? SV_BR_REPLY : SV_BR_TRANSACTION;
+    msg->br_cmd = is_reply ? SV_BR_REPLY : (use_secctx ? SV_BR_TRANSACTION_SEC_CTX : SV_BR_TRANSACTION);
     msg->is_oneway = is_oneway;
     msg->reply_to_thread_id = sender_t->thread_id;
 
@@ -1170,6 +1178,8 @@ static void handle_transaction(struct bthread *sender_t, struct bproc *sender_p,
         if (obj.type == SV_BINDER_TYPE_BINDER || obj.type == SV_BINDER_TYPE_WEAK_BINDER) {
             bool is_strong = (obj.type == SV_BINDER_TYPE_BINDER);
             struct bnode *node = get_or_create_node(sender_p->proc_id, obj.binder, obj.cookie);
+            if (node && (obj.flags & SV_FLAT_BINDER_FLAG_TXN_SECURITY_CTX))
+                node->txn_security_ctx = true;
             if (node && target_p->proc_id != sender_p->proc_id) {
                 uint32_t nid = node->node_id;
                 uint32_t h = 0;
@@ -1270,8 +1280,19 @@ static void handle_transaction(struct bthread *sender_t, struct bproc *sender_p,
     out_txn.data.ptr.buffer = target_p->guest_base + mem_off;
     out_txn.data.ptr.offsets = target_p->guest_base + mem_off + data_aligned;
 
-    memcpy(msg->payload, &out_txn, sizeof(out_txn));
-    msg->payload_len = sizeof(out_txn);
+    if (use_secctx) {
+        static const char kSecCtx[] = "u:r:su:s0";
+        uint32_t secctx_off = mem_off + data_aligned + offs_aligned + sg_alloc_bytes;
+        memcpy(target_p->mem_base + secctx_off, kSecCtx, sizeof(kSecCtx));
+        struct sv_binder_transaction_data_secctx out_sec;
+        out_sec.transaction_data = out_txn;
+        out_sec.secctx = target_p->guest_base + secctx_off;
+        memcpy(msg->payload, &out_sec, sizeof(out_sec));
+        msg->payload_len = sizeof(out_sec);
+    } else {
+        memcpy(msg->payload, &out_txn, sizeof(out_txn));
+        msg->payload_len = sizeof(out_txn);
+    }
     msg->data_guest_ptr = out_txn.data.ptr.buffer;
 
     DLOG("%s proc=%u(pid=%u) -> proc=%u(pid=%u) handle=%u code=0x%x flags=0x%x data=%llu offs=%llu",
@@ -1651,7 +1672,7 @@ static void drop_conn(struct conn_entry *ce)
                 close(p->memfd);
             while (p->inbox_head) {
                 struct bmsg *m = pop_inbox(p);
-                if (m->br_cmd == SV_BR_TRANSACTION && !m->is_oneway) {
+                if (is_br_txn_cmd(m->br_cmd) && !m->is_oneway) {
                     struct bthread *ct = find_thread(m->reply_to_thread_id);
                     if (ct && ct->used) {
                         push_direct(ct, make_simple_br(SV_BR_DEAD_REPLY, NULL, 0));
@@ -1935,15 +1956,19 @@ static void handle_conn_event(struct conn_entry *ce)
                 rc = -EBUSY;
             } else {
                 uint64_t ptr = 0, cookie = 0;
+                uint32_t cm_flags = 0;
                 if (hdr.arg0 == SV_BINDER_SET_CONTEXT_MGR_EXT && hdr.payload_len >= sizeof(struct sv_flat_binder_object)) {
                     struct sv_flat_binder_object obj;
                     memcpy(&obj, payload, sizeof(obj));
                     ptr = obj.binder;
                     cookie = obj.cookie;
+                    cm_flags = obj.flags;
                 }
                 struct bnode *n = get_or_create_node(p->proc_id, ptr, cookie);
                 if (n) {
                     n->is_ctx_mgr = true;
+                    if (cm_flags & SV_FLAT_BINDER_FLAG_TXN_SECURITY_CTX)
+                        n->txn_security_ctx = true;
                     g_ctx_mgr_node_id = n->node_id;
                     DLOG("SET_CONTEXT_MGR proc=%u (pid=%u) node=%u ptr=0x%llx",
                          p->proc_id, p->pid, n->node_id, (unsigned long long)ptr);

@@ -134,9 +134,11 @@ struct EmulatorWindowPage {
   @State private floatBallYRatio: number = 0.72;
   @State private floatBallDragDx: number = 0;
   @State private floatBallDragDy: number = 0;
+  @State private floatBallDocked: boolean = false;
 
   private pollTimer: number = -1;
   private snapDebounceTimer: number = -1;
+  private floatBallDockTimer: number = -1;
   private snapInFlight: boolean = false;
   private ignoreSnapUntilMs: number = 0;
   private lastSnapW: number = 0;
@@ -227,18 +229,62 @@ struct EmulatorWindowPage {
     return getDeviceFormFactor() === 'phone' && !this.emuEmbedded;
   }
 
+  private cancelFloatBallAutoDock(): void {
+    if (this.floatBallDockTimer !== -1) {
+      clearTimeout(this.floatBallDockTimer);
+      this.floatBallDockTimer = -1;
+    }
+  }
+
+  private scheduleFloatBallAutoDock(delayMs: number = 2400): void {
+    this.cancelFloatBallAutoDock();
+    if (!this.isPhoneFloatingMode() || this.floatBallExpanded) return;
+    this.floatBallDockTimer = setTimeout(() => {
+      this.floatBallDockTimer = -1;
+      if (!this.isPhoneFloatingMode() || this.floatBallExpanded) return;
+      try {
+        this.getUIContext().animateTo({ duration: 280, curve: Curve.EaseOut }, () => {
+          this.floatBallDocked = true;
+        });
+      } catch (_e) {
+        this.floatBallDocked = true;
+      }
+    }, delayMs);
+  }
+
+  private wakeFloatBall(): void {
+    this.cancelFloatBallAutoDock();
+    if (!this.floatBallDocked) return;
+    try {
+      this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
+        this.floatBallDocked = false;
+      });
+    } catch (_e) {
+      this.floatBallDocked = false;
+    }
+  }
+
+  private collapseFloatBallMenu(): void {
+    this.floatBallExpanded = false;
+    this.scheduleFloatBallAutoDock(2400);
+  }
+
   private floatBallLeftPx(): number {
-    const margin: number = 10;
     const ballSz: number = 42;
+    const dragging: boolean = this.floatBallDragDx !== 0 || this.floatBallDragDy !== 0;
+    if (this.floatBallDocked && !dragging) {
+      return this.floatBallRight ? Math.max(0, this.stageW - 20) : -22;
+    }
+    const margin: number = 6;
     const base: number = this.floatBallRight
       ? Math.max(margin, this.stageW - ballSz - margin)
       : margin;
-    return Math.max(margin, Math.min(Math.max(margin, this.stageW - ballSz - margin), base + this.floatBallDragDx));
+    return Math.max(0, Math.min(Math.max(0, this.stageW - ballSz), base + this.floatBallDragDx));
   }
 
   private floatBallTopPx(): number {
-    const minY: number = Math.max(24, this.safeTopVp + 16);
-    const maxY: number = Math.max(minY + 40, this.stageH - 88);
+    const minY: number = Math.max(16, this.safeTopVp + 12);
+    const maxY: number = Math.max(minY + 32, this.stageH - this.safeBottomVp - 58);
     const base: number = minY + (maxY - minY) * this.floatBallYRatio;
     return Math.max(minY, Math.min(maxY, base + this.floatBallDragDy));
   }
@@ -275,19 +321,19 @@ struct EmulatorWindowPage {
             SymbolGlyph($r('sys.symbol.chevron_left')).fontSize(IconSize.SM).fontColor(['#FFFFFF'])
           }
           .width(38).height(38).backgroundColor('#33FFFFFF')
-          .onClick(() => { native.daemonSendNavKey(this.targetId(), 'back', 0); this.floatBallExpanded = false; })
+          .onClick(() => { native.daemonSendNavKey(this.targetId(), 'back', 0); this.collapseFloatBallMenu(); })
 
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.house')).fontSize(IconSize.SM).fontColor(['#FFFFFF'])
           }
           .width(38).height(38).backgroundColor('#33FFFFFF')
-          .onClick(() => { native.daemonSendNavKey(this.targetId(), 'home', 0); this.floatBallExpanded = false; })
+          .onClick(() => { native.daemonSendNavKey(this.targetId(), 'home', 0); this.collapseFloatBallMenu(); })
 
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.rectangle_on_rectangle')).fontSize(IconSize.SM).fontColor(['#FFFFFF'])
           }
           .width(38).height(38).backgroundColor('#33FFFFFF')
-          .onClick(() => { native.daemonSendNavKey(this.targetId(), 'recents', 0); this.floatBallExpanded = false; })
+          .onClick(() => { native.daemonSendNavKey(this.targetId(), 'recents', 0); this.collapseFloatBallMenu(); })
 
           PasteButton({
             icon: PasteIconStyle.LINES,
@@ -299,7 +345,7 @@ struct EmulatorWindowPage {
             .iconColor('#FFFFFF')
             .backgroundColor('#33FFFFFF')
             .onClick((_event: ClickEvent, result: PasteButtonOnClickResult): void => {
-              this.floatBallExpanded = false;
+              this.collapseFloatBallMenu();
               if (result === PasteButtonOnClickResult.SUCCESS) {
                 this.handlePasteClipboard();
               } else {
@@ -311,7 +357,7 @@ struct EmulatorWindowPage {
             SymbolGlyph($r('sys.symbol.xmark')).fontSize(IconSize.XS).fontColor(['#FFFFFF'])
           }
           .width(34).height(34).backgroundColor('#4DE84026')
-          .onClick(() => { this.floatBallExpanded = false; })
+          .onClick(() => { this.collapseFloatBallMenu(); })
         }
 
         Row({ space: Spacing.SM }) {
@@ -319,25 +365,25 @@ struct EmulatorWindowPage {
             SymbolGlyph($r('sys.symbol.screen_rotation')).fontSize(IconSize.SM).fontColor(['#FFFFFF'])
           }
           .width(38).height(38).backgroundColor('#33FFFFFF')
-          .onClick(() => { this.handleToggleRotation(); this.floatBallExpanded = false; })
+          .onClick(() => { this.handleToggleRotation(); this.collapseFloatBallMenu(); })
 
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.keyboard')).fontSize(IconSize.SM).fontColor(['#FFFFFF'])
           }
           .width(38).height(38).backgroundColor('#33FFFFFF')
-          .onClick(() => { this.handleToggleHostIme(); this.floatBallExpanded = false; })
+          .onClick(() => { this.handleToggleHostIme(); this.collapseFloatBallMenu(); })
 
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.folder')).fontSize(IconSize.SM).fontColor(['#80C4FF'])
           }
           .width(38).height(38).backgroundColor('#33FFFFFF')
-          .onClick(() => { this.floatBallExpanded = false; this.showSharedStorageSheet = true; })
+          .onClick(() => { this.collapseFloatBallMenu(); this.showSharedStorageSheet = true; })
 
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph($r('sys.symbol.bolt_fill')).fontSize(IconSize.SM).fontColor(['#FFD666'])
           }
           .width(38).height(38).backgroundColor('#33FFFFFF')
-          .onClick(() => { this.floatBallExpanded = false; this.showBenchmarkSheet = true; })
+          .onClick(() => { this.collapseFloatBallMenu(); this.showBenchmarkSheet = true; })
         }
 
         Row({ space: Spacing.SM }) {
@@ -351,7 +397,7 @@ struct EmulatorWindowPage {
           .padding({ left: Spacing.MD, right: Spacing.MD })
           .backgroundColor('#33FFFFFF')
           .onClick(() => {
-            this.floatBallExpanded = false;
+            this.collapseFloatBallMenu();
             this.closeWindowKeepDaemon();
           })
 
@@ -365,7 +411,7 @@ struct EmulatorWindowPage {
           .padding({ left: Spacing.MD, right: Spacing.MD })
           .backgroundColor('#4DE84026')
           .onClick(() => {
-            this.floatBallExpanded = false;
+            this.collapseFloatBallMenu();
             this.confirmStopInstanceFromPhone();
           })
         }
@@ -388,7 +434,7 @@ struct EmulatorWindowPage {
             : (this.execMode === 'no_accel' ? '#CCED6F21' : '#CC0A59F7'))
           .enabled(!this.switchingExecMode)
           .onClick(() => {
-            this.floatBallExpanded = false;
+            this.collapseFloatBallMenu();
             this.handleToggleNoAccelMode();
           })
         }
@@ -399,8 +445,11 @@ struct EmulatorWindowPage {
       .border({ width: 0.8, color: '#40FFFFFF' })
       .shadow(ShadowStyle.OUTER_DEFAULT_MD)
       .position({
-        x: this.floatBallRight ? Math.max(10, this.stageW - 256) : 10,
-        y: Math.max(this.safeTopVp + 16, Math.min(this.stageH - this.safeBottomVp - 204, this.floatBallTopPx() - 28))
+        x: this.floatBallRight ? Math.max(8, this.stageW - 256) : 8,
+        y: Math.max(
+          this.safeTopVp + 12,
+          Math.min(Math.max(this.safeTopVp + 12, this.stageH - this.safeBottomVp - 210), this.floatBallTopPx() - 28)
+        )
       })
       .transition(Motion.pillPopTransition())
     } else {
@@ -418,25 +467,53 @@ struct EmulatorWindowPage {
       }
       .width(42)
       .height(42)
+      .opacity(this.floatBallDocked ? 0.48 : 1.0)
       .position({ x: this.floatBallLeftPx(), y: this.floatBallTopPx() })
+      .onAppear(() => {
+        this.scheduleFloatBallAutoDock(2600);
+      })
       .onClick(() => {
+        this.cancelFloatBallAutoDock();
+        this.floatBallDocked = false;
         this.floatBallExpanded = true;
       })
       .gesture(
         PanGesture({ distance: 4 })
+          .onActionStart(() => {
+            this.wakeFloatBall();
+          })
           .onActionUpdate((ev: GestureEvent) => {
             this.floatBallDragDx = ev.offsetX;
             this.floatBallDragDy = ev.offsetY;
           })
           .onActionEnd(() => {
-            const finalX: number = this.floatBallLeftPx() + 21;
+            const finalCenterX: number = this.floatBallLeftPx() + 21;
             const finalY: number = this.floatBallTopPx();
-            const minY: number = Math.max(24, this.safeTopVp + 16);
-            const maxY: number = Math.max(minY + 40, this.stageH - 88);
-            this.floatBallRight = finalX >= this.stageW * 0.5;
-            this.floatBallYRatio = Math.max(0, Math.min(1, (finalY - minY) / Math.max(1, maxY - minY)));
+            const minY: number = Math.max(16, this.safeTopVp + 12);
+            const maxY: number = Math.max(minY + 32, this.stageH - this.safeBottomVp - 58);
+            const snapRight: boolean = finalCenterX >= this.stageW * 0.5;
+            const nextRatio: number = Math.max(0, Math.min(1, (finalY - minY) / Math.max(1, maxY - minY)));
+            try {
+              this.getUIContext().animateTo({ duration: 240, curve: Curve.EaseOut }, () => {
+                this.floatBallRight = snapRight;
+                this.floatBallYRatio = nextRatio;
+                this.floatBallDragDx = 0;
+                this.floatBallDragDy = 0;
+                this.floatBallDocked = false;
+              });
+            } catch (_e) {
+              this.floatBallRight = snapRight;
+              this.floatBallYRatio = nextRatio;
+              this.floatBallDragDx = 0;
+              this.floatBallDragDy = 0;
+              this.floatBallDocked = false;
+            }
+            this.scheduleFloatBallAutoDock(2400);
+          })
+          .onActionCancel(() => {
             this.floatBallDragDx = 0;
             this.floatBallDragDy = 0;
+            this.scheduleFloatBallAutoDock(2400);
           })
       )
     }
@@ -571,8 +648,22 @@ struct EmulatorWindowPage {
     return this.emuInstanceId.length > 0 ? this.emuInstanceId : 'inst_0';
   }
 
+  private syncPhoneWindowOrientation(wantLandscape: boolean, explicitLock: boolean): void {
+    if (!this.isPhoneFloatingMode()) return;
+    const win: window.Window | undefined = getSlotWindow(0);
+    if (!win) return;
+    const ori: window.Orientation = explicitLock
+      ? (wantLandscape ? window.Orientation.LANDSCAPE : window.Orientation.PORTRAIT)
+      : (wantLandscape ? window.Orientation.AUTO_ROTATION_LANDSCAPE : window.Orientation.AUTO_ROTATION_PORTRAIT);
+    try {
+      win.setPreferredOrientation(ori).catch(() => {});
+    } catch (_e) {
+    }
+  }
+
   private onHostOrientationChanged(): void {
-    if (!this.immersiveFullscreen || !this.followOrientation || !this.wmAgentReady || this.manualRotating) {
+    const canFollow: boolean = this.immersiveFullscreen || this.isPhoneFloatingMode();
+    if (!canFollow || !this.followOrientation || !this.wmAgentReady || this.manualRotating) {
       return;
     }
     const naturalLand: boolean = this.dispW >= this.dispH;
@@ -600,6 +691,11 @@ struct EmulatorWindowPage {
     native.daemonSetDisplay0Rotation(this.targetId(), r);
     if (resizeWindow || prevLandscape !== nextLandscape) {
       this.applyEmulatorAspectLock(true);
+      if (this.isPhoneFloatingMode() && (resizeWindow || this.followOrientation)) {
+        const naturalLand: boolean = this.dispW >= this.dispH;
+        const visualLand: boolean = nextLandscape ? !naturalLand : naturalLand;
+        this.syncPhoneWindowOrientation(visualLand, this.manualRotating);
+      }
     }
   }
 
@@ -641,7 +737,7 @@ struct EmulatorWindowPage {
     } finally {
       setTimeout(() => {
         this.manualRotating = false;
-      }, 250);
+      }, 700);
     }
   }
 
@@ -772,6 +868,7 @@ struct EmulatorWindowPage {
       clearTimeout(this.snapDebounceTimer);
       this.snapDebounceTimer = -1;
     }
+    this.cancelFloatBallAutoDock();
     try {
       this.ctrlVTracker.reset();
       native.clearCtrlVHandler(0);
@@ -1500,7 +1597,7 @@ struct EmulatorWindowPage {
           .onKeyPreIme((ev: KeyEvent): boolean => this.ctrlVTracker.handleKeyEvent(ev, 0, this.targetId()))
           .width(this.surfaceBoxW())
           .height(this.surfaceBoxH())
-          .rotate({ angle: this.surfaceRotateAngle() })
+          .rotate({ angle: this.surfaceRotateAngle(), centerX: '50%', centerY: '50%' })
           .renderFit(RenderFit.RESIZE_FILL)
           .backgroundColor('#000000')
 
@@ -1588,6 +1685,10 @@ struct EmulatorWindowPage {
         if (w > 100 && h > 100) {
           this.stageW = w;
           this.stageH = h;
+          if (this.isPhoneFloatingMode() && !this.floatBallExpanded) {
+            this.floatBallDragDx = 0;
+            this.floatBallDragDy = 0;
+          }
         }
       })
     }

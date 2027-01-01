@@ -16,9 +16,9 @@ import android.net.NetworkInfo;
 import android.net.NetworkProvider;
 import android.net.NetworkScore;
 import android.net.RouteInfo;
-import android.net.wifi.BaseWifiService;
 import android.net.wifi.IActionListener;
 import android.net.wifi.IBooleanListener;
+import android.net.wifi.IWifiManager;
 import android.net.wifi.INetworkRequestMatchCallback;
 import android.net.wifi.IOnWifiActivityEnergyInfoListener;
 import android.net.wifi.IOnWifiDriverCountryCodeChangedListener;
@@ -43,6 +43,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.IBinder;
+import android.os.IInterface;
 import android.os.Parcel;
 import android.os.RemoteException;
 import android.os.SystemClock;
@@ -56,9 +57,12 @@ import com.android.wifi.x.com.android.modules.utils.ParceledListSlice;
 
 import java.io.FileDescriptor;
 import java.io.PrintWriter;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -104,7 +108,7 @@ public final class WifiService extends SystemService {
         }
     }
 
-    private static final class SvboxWifiServiceImpl extends BaseWifiService {
+    private static final class SvboxWifiServiceImpl extends IWifiManager.Stub {
         private static final int NETWORK_ID = 1;
         private static final int RSSI = -45;
         private static final int LINK_SPEED_MBPS = 866;
@@ -122,6 +126,8 @@ public final class WifiService extends SystemService {
         private final Object mLock = new Object();
         private final Set<Integer> mLoggedUnsupported =
                 Collections.newSetFromMap(new ConcurrentHashMap<Integer, Boolean>());
+        private final Map<Integer, String> mTxnNames = new HashMap<Integer, String>();
+        private final Map<Integer, String> mTxnRetTypes = new HashMap<Integer, String>();
         private final CopyOnWriteArrayList<IScanResultsCallback> mScanCallbacks =
                 new CopyOnWriteArrayList<IScanResultsCallback>();
 
@@ -149,6 +155,28 @@ public final class WifiService extends SystemService {
             mThread = thread;
             mHandler = handler;
             loadConfigFromProps();
+            introspectIfaceTransactions();
+        }
+
+        private void introspectIfaceTransactions() {
+            try {
+                Map<String, String> retByMethod = new HashMap<String, String>();
+                for (Method m : IWifiManager.class.getDeclaredMethods()) {
+                    retByMethod.put(m.getName(), m.getReturnType().getName());
+                }
+                for (Field f : IWifiManager.Stub.class.getDeclaredFields()) {
+                    String fn = f.getName();
+                    if (!fn.startsWith("TRANSACTION_")) continue;
+                    f.setAccessible(true);
+                    int code = f.getInt(null);
+                    String mname = fn.substring("TRANSACTION_".length());
+                    mTxnNames.put(Integer.valueOf(code), mname);
+                    String rt = retByMethod.get(mname);
+                    if (rt != null) mTxnRetTypes.put(Integer.valueOf(code), rt);
+                }
+            } catch (Throwable t) {
+                Log.w(TAG, "IWifiManager reflection skipped: " + t);
+            }
         }
 
         private void loadConfigFromProps() {
@@ -886,18 +914,46 @@ public final class WifiService extends SystemService {
         @Override
         public String[] getOemPrivilegedWifiAdminPackages() { return new String[0]; }
 
+        public boolean isFeatureSupported(int feature) {
+            return feature == 0 || feature == 1;
+        }
+
+        @Override
+        public IInterface queryLocalInterface(String descriptor) {
+            // Force in-process callers (e.g. BatteryExternalStatsWorker in system_server) through
+            // onTransact() so new IWifiManager methods added in Android 15/16/17 are caught
+            // gracefully instead of throwing uncaught AbstractMethodError.
+            return null;
+        }
+
         @Override
         public boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
             try {
                 return super.onTransact(code, data, reply, flags);
-            } catch (UnsupportedOperationException e) {
+            } catch (UnsupportedOperationException | AbstractMethodError | NoSuchMethodError e) {
+                String mname = mTxnNames.get(Integer.valueOf(code));
+                String rtype = mTxnRetTypes.get(Integer.valueOf(code));
                 if (mLoggedUnsupported.add(Integer.valueOf(code))) {
-                    Log.w(TAG, "Ignoring unimplemented IWifiManager txn code=" + code);
+                    Log.w(TAG, "Adapting unimplemented IWifiManager txn code=" + code +
+                            " name=" + mname + " ret=" + rtype);
                 }
                 if (reply != null) {
                     reply.writeNoException();
-                    reply.writeInt(0);
-                    reply.writeInt(0);
+                    if (rtype != null && rtype.endsWith("ParceledListSlice")) {
+                        reply.writeInt(1);
+                        if ("getScanResults".equals(mname)) {
+                            new ParceledListSlice<ScanResult>(getScanResults("", null)).writeToParcel(reply, 1);
+                        } else {
+                            new ParceledListSlice<WifiConfiguration>(Collections.<WifiConfiguration>emptyList())
+                                    .writeToParcel(reply, 1);
+                        }
+                    } else if ("java.util.List".equals(rtype) || "java.util.Map".equals(rtype) ||
+                               "[Ljava.lang.String;".equals(rtype)) {
+                        reply.writeInt(0);
+                    } else {
+                        reply.writeInt(0);
+                        reply.writeInt(0);
+                    }
                 }
                 return true;
             }

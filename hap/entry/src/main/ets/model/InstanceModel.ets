@@ -37,8 +37,52 @@ export function normalizeDiskLimitGb(gb: number | undefined): number {
   return 64;
 }
 
+export interface CustomGsiImage {
+  id: string;
+  name: string;
+  androidVersion: string;
+  release: string;
+  sdkInt: number;
+  buildId: string;
+  supports32Bit: boolean;
+  hasGms: boolean;
+  sourceFormat: string;
+  installedMb: number;
+  importedAt: number;
+}
+
+const customGsiLabelMap: Map<string, string> = new Map<string, string>();
+
+export function registerCustomGsiLabels(list: CustomGsiImage[]): void {
+  customGsiLabelMap.clear();
+  for (let i: number = 0; i < list.length; i++) {
+    const item: CustomGsiImage = list[i];
+    if (item.id.length > 0) {
+      customGsiLabelMap.set(item.id, item.name);
+    }
+  }
+}
+
+export function isCustomGsiImageId(id: string | undefined): boolean {
+  if (id === undefined || !id.startsWith('gsi_') || id.length < 5 || id.length > 64) {
+    return false;
+  }
+  for (let i: number = 0; i < id.length; i++) {
+    const ch: number = id.charCodeAt(i);
+    const ok: boolean = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) ||
+      (ch >= 97 && ch <= 122) || ch === 95 || ch === 45 || ch === 46;
+    if (!ok) {
+      return false;
+    }
+  }
+  return id.indexOf('..') < 0;
+}
+
 export function normalizeBaseImageId(id: string | undefined): string {
   if (id === 'redroid14_3264' || id === 'redroid14') {
+    return id;
+  }
+  if (isCustomGsiImageId(id) && id !== undefined) {
     return id;
   }
   // Legacy 'aosp14_play' (unbootable AVD system.img preview) migrates cleanly to standard 'redroid14'.
@@ -48,6 +92,13 @@ export function normalizeBaseImageId(id: string | undefined): string {
 export function formatBaseImageLabel(id: string, lang?: string): string {
   if (id === 'redroid14_3264') return tr('Android 14 兼容版 (32/64位)', 'Android 14 Compat (32/64-bit)', lang);
   if (id === 'aosp14_play') return tr('Android 14 Play 版 (64位)', 'Android 14 Play (64-bit)', lang);
+  if (isCustomGsiImageId(id)) {
+    const customName: string | undefined = customGsiLabelMap.get(id);
+    if (customName !== undefined && customName.length > 0) {
+      return customName;
+    }
+    return `GSI (${id})`;
+  }
   return tr('Android 14 标准版 (64位)', 'Android 14 Standard (64-bit)', lang);
 }
 
@@ -600,9 +651,10 @@ class InstanceManagerStore {
     }
     cpuCores = Math.min(cpuCores, Math.max(1, cap.maxGuestCores));
     memMb = Math.min(memMb, Math.max(1536, cap.maxSingleInstanceMemMb));
+    const verLabel: string = opts.androidVersion.length > 0 ? opts.androidVersion : 'Android 14';
     const baseName: string = opts.namePrefix.trim().length > 0
       ? opts.namePrefix.trim()
-      : (isTablet ? 'Android 14 · 平板设备' : 'Android 14 · 手机设备');
+      : (isTablet ? `${verLabel} · 平板设备` : `${verLabel} · 手机设备`);
 
     const baseImageId: string = normalizeBaseImageId(opts.baseImageId);
     const resolvedGmsMode: string = normalizeGmsMode(opts.gmsMode, false);

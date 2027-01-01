@@ -4483,6 +4483,145 @@ def main() -> None:
         "VkDecoderGlobalState vkQueueWaitIdle hang stage",
     )
 
+    # 31. Rotation/resize scaling fixes:
+    #     - DisplayGl: sync glViewport with actual EGLSurface dimensions on every post
+    #     - DisplaySurfaceVk/DisplayVk: re-assert OH_SCALING_MODE_SCALE_TO_WINDOW_V2 on swapchain recreate
+    #     - SwapChainStateVk: clamp requested extent to [minImageExtent, maxImageExtent] fallback
+    dgl = os.path.join(gfx, "host/gl/DisplayGl.cpp")
+    patch_file(
+        dgl,
+        "    const auto* surfaceGl = static_cast<const DisplaySurfaceGl*>(surface->getImpl());\n\n"
+        "    bool hasDrawLayer = false;",
+        "    const auto* surfaceGl = static_cast<const DisplaySurfaceGl*>(surface->getImpl());\n"
+        "    if (surfaceGl && surfaceGl->mDisplay != EGL_NO_DISPLAY && surfaceGl->mSurface != EGL_NO_SURFACE) {\n"
+        "        EGLint surfW = 0;\n"
+        "        EGLint surfH = 0;\n"
+        "        if (s_egl.eglQuerySurface(surfaceGl->mDisplay, surfaceGl->mSurface, EGL_WIDTH, &surfW) &&\n"
+        "            s_egl.eglQuerySurface(surfaceGl->mDisplay, surfaceGl->mSurface, EGL_HEIGHT, &surfH) &&\n"
+        "            surfW > 0 && surfH > 0 &&\n"
+        "            (surfW != mViewportWidth || surfH != mViewportHeight)) {\n"
+        "            viewport(surfW, surfH);\n"
+        "        }\n"
+        "    }\n\n"
+        "    bool hasDrawLayer = false;",
+        "DisplayGl::post sync glViewport with actual EGLSurface dimensions",
+    )
+    dsvk_h = os.path.join(gfx, "host/vulkan/DisplaySurfaceVk.h")
+    patch_file(
+        dsvk_h,
+        "   VkSurfaceKHR getSurface() const { return mSurface; }\n\n"
+        "  private:\n"
+        "   DisplaySurfaceVk(const VulkanDispatch& vk, VkInstance vkInstance, VkSurfaceKHR vkSurface);\n\n"
+        "   const VulkanDispatch& mVk;\n"
+        "   VkInstance mInstance = VK_NULL_HANDLE;\n"
+        "   VkSurfaceKHR mSurface = VK_NULL_HANDLE;\n"
+        "};",
+        "   VkSurfaceKHR getSurface() const { return mSurface; }\n"
+        "#ifdef __OHOS__\n"
+        "   FBNativeWindowType getNativeWindow() const { return mNativeWindow; }\n"
+        "#endif\n\n"
+        "  private:\n"
+        "   DisplaySurfaceVk(const VulkanDispatch& vk, VkInstance vkInstance, VkSurfaceKHR vkSurface\n"
+        "#ifdef __OHOS__\n"
+        "                    , FBNativeWindowType nativeWindow\n"
+        "#endif\n"
+        "   );\n\n"
+        "   const VulkanDispatch& mVk;\n"
+        "   VkInstance mInstance = VK_NULL_HANDLE;\n"
+        "   VkSurfaceKHR mSurface = VK_NULL_HANDLE;\n"
+        "#ifdef __OHOS__\n"
+        "   FBNativeWindowType mNativeWindow = nullptr;\n"
+        "#endif\n"
+        "};",
+        "DisplaySurfaceVk.h store OHOS FBNativeWindowType",
+    )
+    patch_file(
+        dsvk,
+        "    return std::unique_ptr<DisplaySurfaceVk>(new DisplaySurfaceVk(vk, instance, surface));\n"
+        "}\n\n"
+        "DisplaySurfaceVk::DisplaySurfaceVk(const VulkanDispatch& vk, VkInstance instance,\n"
+        "                                   VkSurfaceKHR surface)\n"
+        "    : mVk(vk), mInstance(instance), mSurface(surface) {}",
+        "#ifdef __OHOS__\n"
+        "    return std::unique_ptr<DisplaySurfaceVk>(new DisplaySurfaceVk(vk, instance, surface, window));\n"
+        "#else\n"
+        "    return std::unique_ptr<DisplaySurfaceVk>(new DisplaySurfaceVk(vk, instance, surface));\n"
+        "#endif\n"
+        "}\n\n"
+        "DisplaySurfaceVk::DisplaySurfaceVk(const VulkanDispatch& vk, VkInstance instance,\n"
+        "                                   VkSurfaceKHR surface\n"
+        "#ifdef __OHOS__\n"
+        "                                   , FBNativeWindowType nativeWindow\n"
+        "#endif\n"
+        ")\n"
+        "    : mVk(vk), mInstance(instance), mSurface(surface)\n"
+        "#ifdef __OHOS__\n"
+        "      , mNativeWindow(nativeWindow)\n"
+        "#endif\n"
+        "{}",
+        "DisplaySurfaceVk.cpp keep nativeWindow pointer on OHOS",
+    )
+    dvk = os.path.join(gfx, "host/vulkan/DisplayVk.cpp")
+    patch_file(
+        dvk,
+        "#ifdef __OHOS__\n#include \"ohos_hang_tracker.h\"\n#endif",
+        "#ifdef __OHOS__\n#include \"ohos_hang_tracker.h\"\n#include <dlfcn.h>\n#include <native_window/external_window.h>\n#endif",
+        "DisplayVk.cpp include external_window.h on OHOS",
+    )
+    patch_file(
+        dvk,
+        "    m_swapChainStateVk =\n"
+        "        SwapChainStateVk::createSwapChainVk(m_vk, m_vkDevice, swapChainCi->mCreateInfo);\n"
+        "    if (m_swapChainStateVk == nullptr) return false;",
+        "    m_swapChainStateVk =\n"
+        "        SwapChainStateVk::createSwapChainVk(m_vk, m_vkDevice, swapChainCi->mCreateInfo);\n"
+        "    if (m_swapChainStateVk == nullptr) return false;\n"
+        "#ifdef __OHOS__\n"
+        "    if (OHNativeWindow* ohWin = surfaceVk->getNativeWindow()) {\n"
+        "        using FnSetScalingModeV2 = int32_t (*)(OHNativeWindow*, OHScalingModeV2);\n"
+        "        static FnSetScalingModeV2 sSetScalingModeV2 = []() -> FnSetScalingModeV2 {\n"
+        "            void* h = dlopen(\"libnative_window.so\", RTLD_LAZY | RTLD_LOCAL);\n"
+        "            return reinterpret_cast<FnSetScalingModeV2>(\n"
+        "                dlsym(h ? h : RTLD_DEFAULT, \"OH_NativeWindow_NativeWindowSetScalingModeV2\"));\n"
+        "        }();\n"
+        "        if (sSetScalingModeV2) {\n"
+        "            sSetScalingModeV2(ohWin, OH_SCALING_MODE_SCALE_TO_WINDOW_V2);\n"
+        "        }\n"
+        "    }\n"
+        "#endif",
+        "DisplayVk::recreateSwapchain enforce OH_SCALING_MODE_SCALE_TO_WINDOW_V2",
+    )
+    patch_file(
+        scvk,
+        "    } else if (width >= surfaceCaps.minImageExtent.width &&\n"
+        "               width <= surfaceCaps.maxImageExtent.width &&\n"
+        "               height >= surfaceCaps.minImageExtent.height &&\n"
+        "               height <= surfaceCaps.maxImageExtent.height) {\n"
+        "        maybeExtent = VkExtent2D({width, height});\n"
+        "    }",
+        "    } else if (width >= surfaceCaps.minImageExtent.width &&\n"
+        "               width <= surfaceCaps.maxImageExtent.width &&\n"
+        "               height >= surfaceCaps.minImageExtent.height &&\n"
+        "               height <= surfaceCaps.maxImageExtent.height) {\n"
+        "        maybeExtent = VkExtent2D({width, height});\n"
+        "    } else if (surfaceCaps.minImageExtent.width > 0 && surfaceCaps.minImageExtent.height > 0 &&\n"
+        "               surfaceCaps.maxImageExtent.width >= surfaceCaps.minImageExtent.width &&\n"
+        "               surfaceCaps.maxImageExtent.height >= surfaceCaps.minImageExtent.height) {\n"
+        "        uint32_t clampedW = width < surfaceCaps.minImageExtent.width\n"
+        "                                ? surfaceCaps.minImageExtent.width\n"
+        "                                : (width > surfaceCaps.maxImageExtent.width\n"
+        "                                       ? surfaceCaps.maxImageExtent.width\n"
+        "                                       : width);\n"
+        "        uint32_t clampedH = height < surfaceCaps.minImageExtent.height\n"
+        "                                ? surfaceCaps.minImageExtent.height\n"
+        "                                : (height > surfaceCaps.maxImageExtent.height\n"
+        "                                       ? surfaceCaps.maxImageExtent.height\n"
+        "                                       : height);\n"
+        "        maybeExtent = VkExtent2D({clampedW, clampedH});\n"
+        "    }",
+        "SwapChainStateVk clamp extent fallback on rotation transitions",
+    )
+
 
 if __name__ == "__main__":
     main()

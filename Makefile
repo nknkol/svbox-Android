@@ -2,7 +2,7 @@ SVBOX_DIR ?= /storage/Users/currentUser/Workspace/svbox
 CC ?= clang
 CFLAGS ?= -O2 -Wall -Wextra
 
-all: binderd/svbox-binderd propd/svbox-propd netd/svbox-netd audio_hal/audio.primary.svbox.so audio_hal/audio.primary.svbox.32.so audio_hal/svbox-audio-service camera_stub/svbox-cameraserver sensors_hal/svbox-sensors-service codec2_hal/svbox-codec2-service camera_hal/svbox-camera-service
+all: binderd/svbox-binderd propd/svbox-propd netd/svbox-netd audio_hal/audio.primary.svbox.so audio_hal/audio.primary.svbox.32.so audio_hal/svbox-audio-service camera_stub/svbox-cameraserver sensors_hal/svbox-sensors-service codec2_hal/svbox-codec2-service camera_hal/svbox-camera-service graphics_hal/mapper.ranchu.so graphics_hal/mapper.ranchu.32.so graphics_hal/svbox-allocator-service graphics_hal/svbox-composer-service graphics_hal/svbox-keymint-service graphics_hal/vendor_libcutils.so graphics_hal/vendor_libcutils.32.so graphics_hal/vendor_libutils.so graphics_hal/vendor_libutils.32.so
 
 binderd/svbox-binderd: binderd/svbox_binderd.c $(SVBOX_DIR)/src/payload/include/vdev_proto.h
 	$(CC) $(CFLAGS) -I$(SVBOX_DIR)/src/payload/include -o $@ $<
@@ -60,6 +60,114 @@ camera_hal/svbox-camera-service: camera_hal/svbox_camera_service.cpp ohos_bridge
 		-Iohos_bridge/include -c camera_hal/svbox_camera_service.cpp -o "$$TD/svbox_camera_service.o" && \
 	"$$CLT/sdk/default/openharmony/native/llvm/bin/ld.lld" -pie --dynamic-linker=/system/bin/linker64 \
 		-z now -z relro --entry=_start -L"$$TD" "$$TD/svbox_camera_service.o" -lc -ldl -o $@; \
+	RC=$$?; rm -rf "$$TD"; exit $$RC
+
+graphics_hal/mapper.ranchu.so: graphics_hal/mapper_ranchu.cpp graphics_hal/svbox_cb_meta.h
+	@CLT=/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0; \
+	TD=$$(mktemp -d); \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/clang++" --target=aarch64-linux-android34 \
+		-std=c++17 -O2 -fPIC -fno-exceptions -fno-rtti -fno-stack-protector \
+		-mno-outline-atomics -fno-builtin -nostdlib -Wall -Wextra \
+		-c graphics_hal/mapper_ranchu.cpp -o "$$TD/mapper_ranchu.o" && \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/ld.lld" -shared -soname mapper.ranchu.so \
+		-z now -z relro -Lgpu/ndk_sysroot/sysroot/usr/lib/aarch64-linux-android/33 \
+		"$$TD/mapper_ranchu.o" -lc -ldl -o $@; \
+	RC=$$?; rm -rf "$$TD"; exit $$RC
+
+graphics_hal/mapper.ranchu.32.so: graphics_hal/mapper_ranchu.cpp graphics_hal/svbox_cb_meta.h
+	@CLT=/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0; \
+	TD=$$(mktemp -d); \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/clang++" --target=armv7a-linux-androideabi34 \
+		-mfloat-abi=softfp -mfpu=neon -std=c++17 -O2 -fPIC -fno-exceptions -fno-rtti \
+		-fno-stack-protector -fno-builtin -nostdlib -Wall -Wextra \
+		-c graphics_hal/mapper_ranchu.cpp -o "$$TD/mapper_ranchu32.o" && \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/ld.lld" -shared -soname mapper.ranchu.so \
+		-z now -z relro -Lrootfs14_3264/system/apex/com.android.runtime/lib/bionic \
+		"$$TD/mapper_ranchu32.o" -lc -ldl -o $@; \
+	RC=$$?; rm -rf "$$TD"; exit $$RC
+
+graphics_hal/svbox-allocator-service: graphics_hal/svbox_allocator_service.cpp graphics_hal/svbox_cb_meta.h
+	@CLT=/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0; \
+	TD=$$(mktemp -d); \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/clang++" --target=aarch64-linux-android34 \
+		-std=c++17 -O2 -fPIE -fno-exceptions -fno-rtti -fno-stack-protector \
+		-mno-outline-atomics -fno-builtin -nostdlib -Wall -Wextra \
+		-c graphics_hal/svbox_allocator_service.cpp -o "$$TD/svbox_allocator_service.o" && \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/ld.lld" -pie --dynamic-linker=/system/bin/linker64 \
+		-z now -z relro --entry=_start -Lgpu/ndk_sysroot/sysroot/usr/lib/aarch64-linux-android/33 \
+		"$$TD/svbox_allocator_service.o" -lc -ldl -o $@; \
+	RC=$$?; rm -rf "$$TD"; exit $$RC
+
+graphics_hal/svbox-composer-service: graphics_hal/svbox_composer_service.cpp graphics_hal/svbox_cb_meta.h
+	@CLT=/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0; \
+	TD=$$(mktemp -d); \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/clang++" --target=aarch64-linux-android34 \
+		-std=c++17 -O2 -fPIE -fno-exceptions -fno-rtti -fno-stack-protector \
+		-mno-outline-atomics -fno-builtin -nostdlib -Wall -Wextra \
+		-c graphics_hal/svbox_composer_service.cpp -o "$$TD/svbox_composer_service.o" && \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/ld.lld" -pie --dynamic-linker=/system/bin/linker64 \
+		-z now -z relro --entry=_start -Lgpu/ndk_sysroot/sysroot/usr/lib/aarch64-linux-android/33 \
+		"$$TD/svbox_composer_service.o" -lc -ldl -o $@; \
+	RC=$$?; rm -rf "$$TD"; exit $$RC
+
+graphics_hal/svbox-keymint-service: graphics_hal/svbox_keymint_service.cpp
+	@CLT=/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0; \
+	TD=$$(mktemp -d); \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/clang++" --target=aarch64-linux-android34 \
+		-std=c++17 -O2 -fPIE -fno-exceptions -fno-rtti -fno-stack-protector \
+		-mno-outline-atomics -fno-builtin -nostdlib -Wall -Wextra \
+		-c graphics_hal/svbox_keymint_service.cpp -o "$$TD/svbox_keymint_service.o" && \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/ld.lld" -pie --dynamic-linker=/system/bin/linker64 \
+		-z now -z relro --entry=_start -Lgpu/ndk_sysroot/sysroot/usr/lib/aarch64-linux-android/33 \
+		"$$TD/svbox_keymint_service.o" -lc -ldl -o $@; \
+	RC=$$?; rm -rf "$$TD"; exit $$RC
+
+graphics_hal/vendor_libcutils.so: graphics_hal/svbox_vendor_cutils.c
+	@CLT=/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0; \
+	TD=$$(mktemp -d); \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/clang" --target=aarch64-linux-android33 \
+		--sysroot=gpu/ndk_sysroot/sysroot -O2 -fPIC -fno-stack-protector \
+		-mno-outline-atomics -Wall -Wextra \
+		-c graphics_hal/svbox_vendor_cutils.c -o "$$TD/vcutils64.o" && \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/ld.lld" -shared -soname libcutils.so \
+		-z now -z relro -Lgpu/ndk_sysroot/sysroot/usr/lib/aarch64-linux-android/33 \
+		"$$TD/vcutils64.o" -lc -o $@; \
+	RC=$$?; rm -rf "$$TD"; exit $$RC
+
+graphics_hal/vendor_libcutils.32.so: graphics_hal/svbox_vendor_cutils.c
+	@CLT=/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0; \
+	TD=$$(mktemp -d); \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/clang" --target=armv7a-linux-androideabi33 \
+		--sysroot=gpu/ndk_sysroot/sysroot -mfloat-abi=softfp -mfpu=neon -O2 -fPIC \
+		-fno-stack-protector -Wall -Wextra \
+		-c graphics_hal/svbox_vendor_cutils.c -o "$$TD/vcutils32.o" && \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/ld.lld" -shared -soname libcutils.so \
+		-z now -z relro -Lrootfs14_3264/system/apex/com.android.runtime/lib/bionic \
+		"$$TD/vcutils32.o" -lc -o $@; \
+	RC=$$?; rm -rf "$$TD"; exit $$RC
+
+graphics_hal/vendor_libutils.so: graphics_hal/svbox_vendor_utils.c
+	@CLT=/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0; \
+	TD=$$(mktemp -d); \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/clang" --target=aarch64-linux-android33 \
+		--sysroot=gpu/ndk_sysroot/sysroot -O2 -fPIC -fno-stack-protector \
+		-mno-outline-atomics -Wall -Wextra \
+		-c graphics_hal/svbox_vendor_utils.c -o "$$TD/vutils64.o" && \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/ld.lld" -shared -soname libutils.so \
+		-z now -z relro -Lgpu/ndk_sysroot/sysroot/usr/lib/aarch64-linux-android/33 \
+		"$$TD/vutils64.o" -lc -o $@; \
+	RC=$$?; rm -rf "$$TD"; exit $$RC
+
+graphics_hal/vendor_libutils.32.so: graphics_hal/svbox_vendor_utils.c
+	@CLT=/data/service/hnp/hmos-clt.org/hmos-clt_1.0.0; \
+	TD=$$(mktemp -d); \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/clang" --target=armv7a-linux-androideabi33 \
+		--sysroot=gpu/ndk_sysroot/sysroot -mfloat-abi=softfp -mfpu=neon -O2 -fPIC \
+		-fno-stack-protector -Wall -Wextra \
+		-c graphics_hal/svbox_vendor_utils.c -o "$$TD/vutils32.o" && \
+	"$$CLT/sdk/default/openharmony/native/llvm/bin/ld.lld" -shared -soname libutils.so \
+		-z now -z relro -Lrootfs14_3264/system/apex/com.android.runtime/lib/bionic \
+		"$$TD/vutils32.o" -lc -o $@; \
 	RC=$$?; rm -rf "$$TD"; exit $$RC
 
 stage-assets: all

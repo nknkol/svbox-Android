@@ -7,6 +7,9 @@ import android.net.wifi.IWifiScannerListener;
 import android.net.wifi.ScanResult;
 import android.net.wifi.WifiScanner;
 import android.os.Bundle;
+import android.os.IInterface;
+import android.os.Parcel;
+import android.os.RemoteException;
 import android.os.WorkSource;
 import android.util.Log;
 import com.android.server.SystemService;
@@ -79,6 +82,24 @@ public final class WifiScanningService extends SystemService {
             @Override
             public boolean setScanningEnabled(boolean enable, int tid, String packageName) {
                 return true;
+            }
+
+            @Override
+            public IInterface queryLocalInterface(String descriptor) {
+                return null;
+            }
+
+            @Override
+            public boolean onTransact(int code, Parcel data, Parcel reply, int flags) throws RemoteException {
+                try {
+                    return super.onTransact(code, data, reply, flags);
+                } catch (UnsupportedOperationException | AbstractMethodError | NoSuchMethodError e) {
+                    if (reply != null) {
+                        reply.writeNoException();
+                        reply.writeInt(0);
+                    }
+                    return true;
+                }
             }
         });
     }

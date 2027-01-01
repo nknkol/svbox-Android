@@ -15,7 +15,13 @@ import {
 } from '../common/ImageManager';
 import { getAppLang, tr } from '../common/I18n';
 import { ENABLE_PHONE_FORT_UI, getHostCapability, isPhoneStandaloneOnlyMode, supportsFreeformAppWindow } from '../common/DeviceProfile';
-import { CreateInstanceOptions, DISK_SIZE_OPTIONS_GB, formatDiskSize } from '../model/InstanceModel';
+import {
+  CreateInstanceOptions,
+  CustomGsiImage,
+  DISK_SIZE_OPTIONS_GB,
+  formatDiskSize,
+  isCustomGsiImageId
+} from '../model/InstanceModel';
 
 @Component
 struct CreateSegmentChip {
@@ -329,6 +335,7 @@ export struct CreateInstanceSheet {
   @State private statusAospPlay: ImageItemStatus = emptyImageStatus('aosp14_play', false);
   @State private statusGmsFull: ImageItemStatus = emptyImageStatus('gms_full', false);
   @State private statusMicrog: ImageItemStatus = emptyImageStatus('gms_microg', false);
+  @State private customGsis: CustomGsiImage[] = [];
   @State private probingImages: boolean = false;
   @State private activeDownloadId: string = '';
   @State private downloadPercent: number = 0;
@@ -390,13 +397,23 @@ export struct CreateInstanceSheet {
   private handleConfirmCreate(): void {
     if (this.activeDownloadId.length > 0) return;
     const effectiveBaseId: string = this.isPhoneHspMode ? 'redroid14' : this.baseImageId;
+    let resolvedAndroidVer: string = 'Android 14';
     if (!this.isPhoneHspMode) {
-      const selectedImg: ImageItemStatus = this.getStatusForItem(effectiveBaseId);
-      if (!selectedImg.installed) {
-        this.onToast(selectedImg.hasArchive
-          ? tr('所选系统镜像尚未解压，请先点击卡片上的「解压本地安装包」', 'Selected image is not extracted yet. Tap "Extract Local Package" on the card first', this.appLang)
-          : tr('所选系统镜像尚未下载，请先点击卡片上的「下载并安装」', 'Selected image is not downloaded yet. Tap "Download & Install" on the card first', this.appLang));
-        return;
+      if (isCustomGsiImageId(effectiveBaseId)) {
+        const gsi: CustomGsiImage | null = imageManager.getCustomGsiImage(this.filesDir, effectiveBaseId);
+        if (gsi === null || !imageManager.isBaseImageInstalledSync(effectiveBaseId, this.filesDir, this.androidDir)) {
+          this.onToast(tr('所选自定义 GSI 镜像不存在或已移除，请重新选择', 'Selected custom GSI image is unavailable. Choose another image.', this.appLang));
+          return;
+        }
+        resolvedAndroidVer = gsi.androidVersion.length > 0 ? gsi.androidVersion : `Android ${gsi.release}`;
+      } else {
+        const selectedImg: ImageItemStatus = this.getStatusForItem(effectiveBaseId);
+        if (!selectedImg.installed) {
+          this.onToast(selectedImg.hasArchive
+            ? tr('所选系统镜像尚未解压，请先点击卡片上的「解压本地安装包」', 'Selected image is not extracted yet. Tap "Extract Local Package" on the card first', this.appLang)
+            : tr('所选系统镜像尚未下载，请先点击卡片上的「下载并安装」', 'Selected image is not downloaded yet. Tap "Download & Install" on the card first', this.appLang));
+          return;
+        }
       }
     }
     if (this.gmsMode === 'full' && !this.statusGmsFull.installed) {
@@ -409,7 +426,7 @@ export struct CreateInstanceSheet {
     }
     this.onConfirm({
       deviceType: this.deviceType,
-      androidVersion: 'Android 14',
+      androidVersion: resolvedAndroidVer,
       baseImageId: effectiveBaseId,
       gmsMode: this.gmsMode,
       count: this.count,
@@ -440,6 +457,7 @@ export struct CreateInstanceSheet {
         else if (item.id === 'gms_full') this.statusGmsFull = item;
         else if (item.id === 'gms_microg') this.statusMicrog = item;
       }
+      this.customGsis = imageManager.listCustomGsiImages(this.filesDir);
     } catch (_e) {
     } finally {
       this.probingImages = false;
@@ -980,6 +998,80 @@ export struct CreateInstanceSheet {
                 onDeleteArchive: () => { this.handleDeleteArchive('redroid14_3264'); },
                 onDeleteInstalled: () => { this.handleDeleteInstalled('redroid14_3264'); },
               })
+
+              if (this.customGsis.length > 0) {
+                Text(tr('已导入的自定义 GSI 镜像', 'Imported Custom GSI Images', this.appLang))
+                  .fontSize(FontSize.CAPTION)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor($r('sys.color.font_secondary'))
+                  .padding({ top: Spacing.XS })
+
+                ForEach(this.customGsis, (gsi: CustomGsiImage): void => {
+                  Row({ space: Spacing.SM }) {
+                    Column({ space: 4 }) {
+                      Flex({
+                        wrap: FlexWrap.Wrap,
+                        alignItems: ItemAlign.Center,
+                        space: { main: { value: Spacing.XS, unit: LengthUnit.VP }, cross: { value: Spacing.XS, unit: LengthUnit.VP } }
+                      }) {
+                        Text(gsi.name)
+                          .fontSize(FontSize.BODY_MD)
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(this.baseImageId === gsi.id ? $r('sys.color.font_emphasize') : $r('sys.color.font_primary'))
+                        Text(`API ${gsi.sdkInt}`)
+                          .fontSize(FontSize.MICRO)
+                          .fontColor($r('sys.color.font_emphasize'))
+                          .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                          .borderRadius(Radius.BADGE)
+                          .backgroundColor($r('sys.color.comp_emphasize_tertiary'))
+                        Text(gsi.supports32Bit ? tr('32/64 位', '32/64-bit', this.appLang) : tr('64 位', '64-bit', this.appLang))
+                          .fontSize(FontSize.MICRO)
+                          .fontColor($r('sys.color.font_secondary'))
+                          .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                          .borderRadius(Radius.BADGE)
+                          .backgroundColor($r('sys.color.comp_background_tertiary'))
+                        Text(gsi.installedMb > 0.05
+                          ? `${tr('已就绪', 'Ready', this.appLang)} · ${formatDiskSize(gsi.installedMb, this.appLang)}`
+                          : tr('已就绪', 'Ready', this.appLang))
+                          .fontSize(FontSize.MICRO)
+                          .fontColor($r('sys.color.confirm'))
+                          .padding({ left: 6, right: 6, top: 1, bottom: 1 })
+                          .borderRadius(Radius.BADGE)
+                          .backgroundColor($r('sys.color.comp_background_tertiary'))
+                      }
+                      Text(`Treble GSI · Build ${gsi.buildId}${gsi.hasGms ? ' · GMS' : ''}`)
+                        .fontSize(FontSize.MICRO)
+                        .fontColor($r('sys.color.font_tertiary'))
+                        .lineHeight(16)
+                    }
+                    .alignItems(HorizontalAlign.Start)
+                    .layoutWeight(1)
+
+                    if (this.baseImageId === gsi.id) {
+                      SymbolGlyph($r('sys.symbol.checkmark_circle_fill'))
+                        .fontSize(IconSize.SM)
+                        .fontColor([$r('sys.color.icon_emphasize')])
+                    }
+                  }
+                  .width('100%')
+                  .padding(Spacing.MD)
+                  .borderRadius(Radius.CARD)
+                  .backgroundColor(this.baseImageId === gsi.id
+                    ? $r('sys.color.comp_emphasize_tertiary')
+                    : $r('sys.color.comp_background_primary'))
+                  .border({
+                    width: this.baseImageId === gsi.id ? 1.5 : 0.6,
+                    color: this.baseImageId === gsi.id ? $r('sys.color.brand') : $r('sys.color.comp_divider')
+                  })
+                  .animation({ duration: Motion.DUR_SHORT, curve: Motion.SPRING_SNAPPY })
+                  .hoverEffect(HoverEffect.Highlight)
+                  .onClick((): void => {
+                    this.animateSelection((): void => {
+                      this.baseImageId = gsi.id;
+                    });
+                  })
+                }, (gsi: CustomGsiImage): string => `${gsi.id}_${this.baseImageId === gsi.id ? 1 : 0}`)
+              }
             }
 
             Text(tr('Google 服务扩展包（默认关闭 · 可按需启用）', 'Google Services Add-on (Off by Default)', this.appLang))

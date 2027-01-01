@@ -10,6 +10,8 @@ def main() -> None:
     repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     svbox_bin = sys.argv[1] if len(sys.argv) > 1 else "/storage/Users/currentUser/Workspace/svbox/build/svbox"
     svbox_net_bin = os.path.join(os.path.dirname(os.path.abspath(svbox_bin)), "svbox-net")
+    svbox_pty_bin = os.path.join(os.path.dirname(os.path.abspath(svbox_bin)), "svbox-pty")
+    has_svbox_pty = os.path.exists(svbox_pty_bin)
     out_path = os.path.join(repo, "hap", "hnp", "arm64-v8a", "svbox.hnp")
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
 
@@ -27,7 +29,8 @@ def main() -> None:
                 {"source": "bin/svbox-binderd", "target": "svbox-binderd"},
                 {"source": "bin/svbox-propd", "target": "svbox-propd"},
                 {"source": "bin/svbox-netd", "target": "svbox-netd"},
-            ] + ([{"source": "bin/qemu-arm", "target": "qemu-arm"}] if has_qemu_arm else [])
+            ] + ([{"source": "bin/svbox-pty", "target": "svbox-pty"}] if has_svbox_pty else [])
+              + ([{"source": "bin/qemu-arm", "target": "qemu-arm"}] if has_qemu_arm else [])
         },
     }
 
@@ -46,6 +49,8 @@ def main() -> None:
         (os.path.join(repo, "wm_agent", "svbox-wm-agent.jar"), "svbox_0.1.0/bin/svbox-wm-agent.jar"),
         (os.path.join(repo, "ime_bridge", "SvboxHostIme.apk"), "svbox_0.1.0/bin/SvboxHostIme.apk"),
     ]
+    if has_svbox_pty:
+        bins.append((svbox_pty_bin, "svbox_0.1.0/bin/svbox-pty"))
     if has_qemu_arm:
         bins.append((qemu_arm_bin, "svbox_0.1.0/bin/qemu-arm"))
 
@@ -148,7 +153,9 @@ def main() -> None:
             print(f"Bundled {len(guest_gpu_files)} ARM32 gfxstream guest libs into HNP")
         else:
             print("Info: gpu/build_guest32/out/lib not found; skipping 32-bit gpu_guest libs")
-        if has_qemu_arm:
+        if has_svbox_pty:
+        bins.append((svbox_pty_bin, "svbox_0.1.0/bin/svbox-pty"))
+    if has_qemu_arm:
             print(f"Bundled static-PIE qemu-arm ({os.path.getsize(qemu_arm_bin)} bytes) into HNP")
 
     print(f"Built {out_path} ({os.path.getsize(out_path)} bytes)")

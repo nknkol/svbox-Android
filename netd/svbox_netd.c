@@ -47,6 +47,24 @@
 #define NODE_VOLD               0x100bull
 #define NODE_STATSD             0x100cull
 #define NODE_MDNS               0x100dull
+/* Optional zero-VNDK VINTF AIDL vendor HALs (--enable-vendor-hals, for pure GSIs) */
+#define NODE_POWER              0x1010ull
+#define NODE_HEALTH             0x1011ull
+#define NODE_THERMAL            0x1012ull
+#define NODE_GATEKEEPER         0x1013ull
+#define NODE_APEXSERVICE        0x1014ull
+#define NODE_DNSRESOLVER_UNSTABLE 0x1015ull
+
+/* Android 15+ IApexService transaction codes (verified from framework.jar) */
+#define APEX_TX_GET_SESSIONS           4u
+#define APEX_TX_GET_STAGED_SESSION     5u
+#define APEX_TX_GET_STAGED_APEX_INFOS  6u
+#define APEX_TX_GET_ACTIVE_PACKAGES    7u
+#define APEX_TX_GET_ALL_PACKAGES       8u
+#define APEX_TX_GET_ACTIVE_PACKAGE     17u
+#define APEX_TX_RESUME_REVERT          19u
+#define APEX_TX_RECOLLECT_DATA         20u
+#define APEX_TX_MARK_BOOT_COMPLETED    21u
 
 /* Android 14 IVold transaction codes (verified from framework.jar classes3.dex) */
 #define VOLD_TX_SET_LISTENER               1u
@@ -135,9 +153,10 @@
 #define TX_NETWORK_REMOVE_UID_RANGES_PARCEL 107u
 #define TX_SET_NETWORK_ALLOWLIST          109u
 
-/* Android 11 IDnsResolver transaction codes */
+/* Android 11+ IDnsResolver transaction codes */
 #define DNS_TX_IS_ALIVE                   1u
 #define DNS_TX_SET_RESOLVER_CONFIG        3u
+#define DNS_TX_GET_UNSTABLE_INTERFACE     17u
 
 /* Android 11 INetdUnsolicitedEventListener transaction codes */
 #define UNSOL_ON_IFACE_ADDR_UPDATED       4u
@@ -173,6 +192,10 @@ static uint32_t g_vold_listener = 0;
 static int      g_vold_has_listener = 0;
 static uint32_t g_vold_created_users_mask = 0;
 static uint32_t g_vold_unlocked_users_mask = 1u; /* User 0 unlocked */
+
+/* Optional IHealth callback handle (registered by healthd/BatteryService on GSIs) */
+static uint32_t g_health_cb_handle = 0;
+static int      g_health_has_cb = 0;
 
 static int32_t g_default_netid = 100;
 static int32_t g_phys_netid = 100;
@@ -639,29 +662,66 @@ static void acquire_handle(uint32_t handle)
 /* ---- Parcel Writer & Reader ---- */
 
 struct parcel {
-    uint8_t  buf[4096];
+    uint8_t  inline_buf[4096];
+    uint8_t *buf;
+    size_t   cap;
     size_t   len;
     uint64_t offs[8];
     size_t   noffs;
 };
 
+static void p_init(struct parcel *p)
+{
+    p->buf = p->inline_buf;
+    p->cap = sizeof(p->inline_buf);
+    p->len = 0;
+    p->noffs = 0;
+}
+
+static void p_free(struct parcel *p)
+{
+    if (p->buf && p->buf != p->inline_buf) {
+        free(p->buf);
+    }
+    p->buf = p->inline_buf;
+    p->cap = sizeof(p->inline_buf);
+    p->len = 0;
+    p->noffs = 0;
+}
+
+static int p_reserve(struct parcel *p, size_t extra)
+{
+    if (!p->buf) p_init(p);
+    if (p->len + extra <= p->cap) return 0;
+    size_t ncap = p->cap ? p->cap * 2 : 8192;
+    while (ncap < p->len + extra) ncap *= 2;
+    if (ncap > 512 * 1024) return -1;
+    uint8_t *nb = (uint8_t *)malloc(ncap);
+    if (!nb) return -1;
+    if (p->len > 0) memcpy(nb, p->buf, p->len);
+    if (p->buf != p->inline_buf) free(p->buf);
+    p->buf = nb;
+    p->cap = ncap;
+    return 0;
+}
+
 static void p_i32(struct parcel *p, int32_t v)
 {
-    if (p->len + 4 > sizeof(p->buf)) return;
+    if (p_reserve(p, 4) < 0) return;
     memcpy(p->buf + p->len, &v, 4);
     p->len += 4;
 }
 
 static void p_u32(struct parcel *p, uint32_t v)
 {
-    if (p->len + 4 > sizeof(p->buf)) return;
+    if (p_reserve(p, 4) < 0) return;
     memcpy(p->buf + p->len, &v, 4);
     p->len += 4;
 }
 
 static void p_i64(struct parcel *p, int64_t v)
 {
-    if (p->len + 8 > sizeof(p->buf)) return;
+    if (p_reserve(p, 8) < 0) return;
     memcpy(p->buf + p->len, &v, 8);
     p->len += 8;
 }
@@ -670,7 +730,7 @@ static void p_str16(struct parcel *p, const char *s)
 {
     if (!s) { p_i32(p, -1); return; }
     int32_t n = (int32_t)strlen(s);
-    if (p->len + 4 + (size_t)(n + 1) * 2 + 4 > sizeof(p->buf)) return;
+    if (p_reserve(p, 4 + (size_t)(n + 1) * 2 + 4) < 0) return;
     p_i32(p, n);
     for (int32_t i = 0; i <= n; i++) {
         uint16_t ch = (uint16_t)(unsigned char)s[i];
@@ -688,8 +748,21 @@ static void p_iface_token(struct parcel *p, const char *iface)
     p_str16(p, iface);
 }
 
+static void p_bytes(struct parcel *p, const uint8_t *data, int32_t n)
+{
+    if (!data || n < 0) { p_i32(p, -1); return; }
+    if (p_reserve(p, 4 + (size_t)n + 4) < 0) return;
+    p_i32(p, n);
+    if (n > 0) {
+        memcpy(p->buf + p->len, data, (size_t)n);
+        p->len += (size_t)n;
+    }
+    while (p->len & 3) p->buf[p->len++] = 0;
+}
+
 static void p_binder_stab(struct parcel *p, uint64_t node_ptr, uint64_t cookie, int32_t stability)
 {
+    if (p_reserve(p, sizeof(struct sv_flat_binder_object) + 4) < 0) return;
     p->offs[p->noffs++] = p->len;
     struct sv_flat_binder_object obj;
     memset(&obj, 0, sizeof(obj));
@@ -704,8 +777,46 @@ static void p_binder_stab(struct parcel *p, uint64_t node_ptr, uint64_t cookie, 
 
 static void p_binder(struct parcel *p, uint64_t node_ptr, uint64_t cookie)
 {
-    p_binder_stab(p, node_ptr, cookie,
-                  (node_ptr == NODE_SYSTEM_SUSPEND || node_ptr == NODE_WAKELOCK) ? 0x3f : 0x0c);
+    int is_vintf = (node_ptr == NODE_SYSTEM_SUSPEND || node_ptr == NODE_WAKELOCK ||
+                    node_ptr == NODE_POWER || node_ptr == NODE_HEALTH ||
+                    node_ptr == NODE_THERMAL || node_ptr == NODE_GATEKEEPER);
+    p_binder_stab(p, node_ptr, cookie, is_vintf ? 0x3f : 0x0c);
+}
+
+/* Writes android.hardware.health.HealthInfo V2 (with leading non-null flag). */
+static void write_health_info_parcel(struct parcel *p)
+{
+    p_i32(p, 1); /* non-null HealthInfo */
+    size_t sz_pos = p->len;
+    p_i32(p, 0); /* parcelable size placeholder */
+    p_i32(p, 1); /* chargerAcOnline = true */
+    p_i32(p, 0); /* chargerUsbOnline = false */
+    p_i32(p, 0); /* chargerWirelessOnline = false */
+    p_i32(p, 0); /* chargerDockOnline = false */
+    p_i32(p, 2000000); /* maxChargingCurrentMicroamps */
+    p_i32(p, 5000000); /* maxChargingVoltageMicrovolts */
+    p_i32(p, 5); /* batteryStatus = FULL (5) */
+    p_i32(p, 2); /* batteryHealth = GOOD (2) */
+    p_i32(p, 1); /* batteryPresent = true */
+    p_i32(p, 100); /* batteryLevel = 100% */
+    p_i32(p, 4200); /* batteryVoltageMillivolts */
+    p_i32(p, 280); /* batteryTemperatureTenthsCelsius = 28.0C */
+    p_i32(p, 0); /* batteryCurrentMicroamps */
+    p_i32(p, 1); /* batteryCycleCount */
+    p_i32(p, 4000000); /* batteryFullChargeUah */
+    p_i32(p, 4000000); /* batteryChargeCounterUah */
+    p_str16(p, "Li-ion"); /* batteryTechnology */
+    p_i32(p, 0); /* batteryCurrentAverageMicroamps */
+    p_i32(p, 0); /* diskStats[] empty */
+    p_i32(p, 0); /* storageInfos[] empty */
+    p_i32(p, 5); /* batteryCapacityLevel = FULL (5) */
+    p_i64(p, -1); /* batteryChargeTimeToFullNowSeconds = UNSUPPORTED */
+    p_i32(p, 4000000); /* batteryFullChargeDesignCapacityUah */
+    p_i32(p, 1); /* chargingState = NORMAL (1) */
+    p_i32(p, 1); /* chargingPolicy = DEFAULT (1) */
+    p_i32(p, 0); /* @nullable batteryHealthData = null */
+    int32_t psize = (int32_t)(p->len - sz_pos);
+    memcpy(p->buf + sz_pos, &psize, 4);
 }
 
 struct preader {
@@ -1061,10 +1172,95 @@ static void write_iface_cfg_parcel(struct parcel *reply, const struct sv_net_ifa
     memcpy(reply->buf + sz_pos, &psize, 4);
 }
 
+static uint32_t g_sm_add_code = 3;
+
+static int probe_sm_check_service(uint32_t code)
+{
+    struct parcel p;
+    p_init(&p);
+    p_iface_token(&p, "android.os.IServiceManager");
+    p_str16(&p, "manager");
+
+    uint8_t packed[4 + sizeof(struct sv_binder_transaction_data) + 512];
+    size_t plen = 0;
+    uint32_t cmd = SV_BC_TRANSACTION;
+    struct sv_binder_transaction_data tr;
+    memset(&tr, 0, sizeof(tr));
+    tr.target.handle = 0;
+    tr.code = code;
+    tr.flags = SV_TF_ACCEPT_FDS;
+    tr.data_size = p.len;
+    tr.offsets_size = 0;
+    memcpy(packed + plen, &cmd, 4); plen += 4;
+    memcpy(packed + plen, &tr, sizeof(tr)); plen += sizeof(tr);
+    memcpy(packed + plen, p.buf, p.len); plen += p.len;
+
+    uint8_t rbuf[512];
+    size_t rcons = 0;
+    if (binder_wr(packed, plen, 4 + sizeof(tr), rbuf, sizeof(rbuf), &rcons) < 0)
+        return -1;
+    for (int tries = 0; tries < 8; tries++) {
+        size_t pos = 0;
+        while (pos + 4 <= rcons) {
+            uint32_t bcmd = 0;
+            memcpy(&bcmd, rbuf + pos, 4); pos += 4;
+            if (bcmd == SV_BR_NOOP || bcmd == SV_BR_TRANSACTION_COMPLETE || bcmd == SV_BR_SPAWN_LOOPER) continue;
+            else if (bcmd == SV_BR_DEAD_REPLY || bcmd == SV_BR_FAILED_REPLY) return -1;
+            else if (bcmd == SV_BR_INCREFS || bcmd == SV_BR_ACQUIRE || bcmd == SV_BR_RELEASE || bcmd == SV_BR_DECREFS) pos += 16;
+            else if (bcmd == SV_BR_REPLY) {
+                struct sv_binder_transaction_data rtr;
+                memcpy(&rtr, rbuf + pos, sizeof(rtr)); pos += sizeof(rtr);
+                int has_binder = 0;
+                if (rtr.data.ptr.buffer && rtr.data_size >= 4) {
+                    int32_t exc = -1;
+                    memcpy(&exc, (const void *)(uintptr_t)rtr.data.ptr.buffer, 4);
+                    if (exc == 0 && rtr.offsets_size >= sizeof(uint64_t))
+                        has_binder = 1;
+                }
+                free_buffer(rtr.data.ptr.buffer);
+                return has_binder;
+            } else break;
+        }
+        if (binder_wr(NULL, 0, 0, rbuf, sizeof(rbuf), &rcons) < 0) return -1;
+    }
+    return -1;
+}
+
+static void detect_sm_add_service_code(void)
+{
+    /* Android 11-14: getService=1, checkService=2, addService=3.
+     * Android 15:    getService=1, getService2=2, checkService=3, addService=4.
+     * Android 16+:   getService=1, getService2=2, checkService=3, checkService2=4, addService=5.
+     * Probe consecutive lookup codes (2..8) with ("manager"); the first code that stops
+     * returning a binder object is addService. */
+    for (int i = 0; i < 30; i++) {
+        uint32_t last_ok = 0;
+        for (uint32_t c = 2; c <= 8; c++) {
+            int r = probe_sm_check_service(c);
+            if (r == 1) {
+                last_ok = c;
+            } else if (last_ok != 0) {
+                break;
+            } else if (r < 0) {
+                break; /* servicemanager not ready yet */
+            }
+        }
+        if (last_ok >= 2) {
+            g_sm_add_code = last_ok + 1;
+            fprintf(stderr, "[svbox-netd] detected IServiceManager addService=%u (last lookup code=%u)\n",
+                    g_sm_add_code, last_ok);
+            fflush(stderr);
+            return;
+        }
+        usleep(100000);
+    }
+    g_sm_add_code = 3;
+}
+
 static int add_service(const char *name, uint64_t node_ptr)
 {
     struct parcel p;
-    memset(&p, 0, sizeof(p));
+    p_init(&p);
     p_iface_token(&p, "android.os.IServiceManager");
     p_str16(&p, name);
     p_binder(&p, node_ptr, node_ptr);
@@ -1078,7 +1274,7 @@ static int add_service(const char *name, uint64_t node_ptr)
     struct sv_binder_transaction_data tr;
     memset(&tr, 0, sizeof(tr));
     tr.target.handle = 0;
-    tr.code = 3;
+    tr.code = g_sm_add_code;
     tr.flags = SV_TF_ACCEPT_FDS;
     tr.data_size = p.len;
     tr.offsets_size = offs_bytes;
@@ -1107,8 +1303,16 @@ static int add_service(const char *name, uint64_t node_ptr)
             else if (bcmd == SV_BR_REPLY) {
                 struct sv_binder_transaction_data rtr;
                 memcpy(&rtr, rbuf + pos, sizeof(rtr)); pos += sizeof(rtr);
-                got_reply = 1;
+                int32_t exc = 0;
+                if (rtr.data.ptr.buffer && rtr.data_size >= 4) {
+                    memcpy(&exc, (const void *)(uintptr_t)rtr.data.ptr.buffer, 4);
+                }
                 free_buffer(rtr.data.ptr.buffer);
+                if (exc != 0) {
+                    failed_reply = 1;
+                } else {
+                    got_reply = 1;
+                }
             } else break;
         }
         if (got_reply) return 0;
@@ -1130,10 +1334,89 @@ static int add_service_retry(const char *name, uint64_t node_ptr, int max_tries)
     return -1;
 }
 
+/* ---- Android 15+ IApexService (apex-info-list.xml backed) ---- */
+#define MAX_APEX_ENTRIES 128
+struct apex_entry {
+    char    module_name[128];
+    char    module_path[256];
+    char    preinstalled_path[256];
+    int64_t version_code;
+    char    version_name[64];
+    int32_t is_factory;
+    int32_t is_active;
+    int32_t has_classpath_jars;
+};
+static struct apex_entry g_apex_entries[MAX_APEX_ENTRIES];
+static int g_apex_count = 0;
+
+static int xml_get_attr(const char *line, const char *attr, char *out, size_t cap)
+{
+    char pat[64];
+    snprintf(pat, sizeof(pat), "%s=\"", attr);
+    const char *p = strstr(line, pat);
+    if (!p) return -1;
+    p += strlen(pat);
+    const char *e = strchr(p, '"');
+    if (!e) return -1;
+    size_t n = (size_t)(e - p);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return 0;
+}
+
+static void load_apex_info_list_xml(const char *xml_path)
+{
+    g_apex_count = 0;
+    if (!xml_path || !xml_path[0]) return;
+    FILE *fp = fopen(xml_path, "r");
+    if (!fp) return;
+    char line[1024];
+    while (fgets(line, sizeof(line), fp) && g_apex_count < MAX_APEX_ENTRIES) {
+        if (!strstr(line, "<apex-info ")) continue;
+        struct apex_entry *e = &g_apex_entries[g_apex_count];
+        memset(e, 0, sizeof(*e));
+        if (xml_get_attr(line, "moduleName", e->module_name, sizeof(e->module_name)) < 0) continue;
+        if (xml_get_attr(line, "modulePath", e->module_path, sizeof(e->module_path)) < 0)
+            snprintf(e->module_path, sizeof(e->module_path), "/system/apex/%s", e->module_name);
+        if (xml_get_attr(line, "preinstalledModulePath", e->preinstalled_path, sizeof(e->preinstalled_path)) < 0)
+            strncpy(e->preinstalled_path, e->module_path, sizeof(e->preinstalled_path) - 1);
+        char vbuf[64] = {0};
+        e->version_code = (xml_get_attr(line, "versionCode", vbuf, sizeof(vbuf)) == 0) ? strtoll(vbuf, NULL, 10) : 350000000LL;
+        if (xml_get_attr(line, "versionName", e->version_name, sizeof(e->version_name)) < 0)
+            strncpy(e->version_name, "15", sizeof(e->version_name) - 1);
+        char bbuf[16] = {0};
+        e->is_factory = (xml_get_attr(line, "isFactory", bbuf, sizeof(bbuf)) == 0 && strcmp(bbuf, "false") == 0) ? 0 : 1;
+        e->is_active = (xml_get_attr(line, "isActive", bbuf, sizeof(bbuf)) == 0 && strcmp(bbuf, "false") == 0) ? 0 : 1;
+        e->has_classpath_jars = (xml_get_attr(line, "hasClassPathJars", bbuf, sizeof(bbuf)) == 0 && strcmp(bbuf, "true") == 0) ? 1 : 0;
+        g_apex_count++;
+    }
+    fclose(fp);
+}
+
+static void write_apex_info_parcel(struct parcel *p, const struct apex_entry *e)
+{
+    p_i32(p, 1); /* non-null ApexInfo parcelable */
+    size_t sz_pos = p->len;
+    p_i32(p, 0); /* parcelable size placeholder */
+    p_str16(p, e->module_name);
+    p_str16(p, e->module_path);
+    p_str16(p, e->preinstalled_path);
+    p_i64(p, e->version_code);
+    p_str16(p, e->version_name);
+    p_i32(p, e->is_factory);
+    p_i32(p, e->is_active);
+    p_i32(p, e->has_classpath_jars);
+    p_i32(p, 0); /* activeApexChanged = false */
+    p_i32(p, 0); /* partition = SYSTEM (writeByte writes int32 on Android Parcel) */
+    int32_t psz = (int32_t)(p->len - sz_pos);
+    memcpy(p->buf + sz_pos, &psz, 4);
+}
+
 static void handle_transaction(const struct sv_binder_transaction_data *tr)
 {
     struct parcel reply;
-    memset(&reply, 0, sizeof(reply));
+    p_init(&reply);
 
     const uint64_t node = tr->target.ptr;
     const uint32_t code = tr->code;
@@ -1152,6 +1435,7 @@ static void handle_transaction(const struct sv_binder_transaction_data *tr)
     int post_vold_destroy_uid = -1;
     int post_vold_mount = 0; /* 1=mount, -1=unmount */
     char post_vold_id[64] = {0};
+    int post_health_notify = 0;
 
     if (code == PING_TRANSACTION) {
         /* empty */
@@ -1168,10 +1452,19 @@ static void handle_transaction(const struct sv_binder_transaction_data *tr)
         else if (node == NODE_VOLD) p_str16(&reply, "android.os.IVold");
         else if (node == NODE_STATSD) p_str16(&reply, "android.os.IStatsd");
         else if (node == NODE_MDNS) p_str16(&reply, "android.net.mdns.aidl.IMDns");
+        else if (node == NODE_POWER) p_str16(&reply, "android.hardware.power.IPower");
+        else if (node == NODE_HEALTH) p_str16(&reply, "android.hardware.health.IHealth");
+        else if (node == NODE_THERMAL) p_str16(&reply, "android.hardware.thermal.IThermal");
+        else if (node == NODE_GATEKEEPER) p_str16(&reply, "android.hardware.gatekeeper.IGatekeeper");
+        else if (node == NODE_APEXSERVICE) p_str16(&reply, "android.apex.IApexService");
+        else if (node == NODE_DNSRESOLVER_UNSTABLE) p_str16(&reply, "android.net.resolv.unstable.descriptor.IDnsResolverUnstable");
         else p_str16(&reply, "android.net.INetd");
     } else if (code == GET_INTERFACE_VERSION) {
         p_i32(&reply, 0);
-        p_i32(&reply, node == NODE_DNSRESOLVER ? 9 :
+        if (node == NODE_POWER) p_i32(&reply, 4);
+        else if (node == NODE_HEALTH) p_i32(&reply, 2);
+        else if (node == NODE_THERMAL || node == NODE_GATEKEEPER) p_i32(&reply, 1);
+        else p_i32(&reply, node == NODE_DNSRESOLVER ? 9 :
                       ((node == NODE_OEMNETD || node == NODE_SYSTEM_SUSPEND || node == NODE_WAKELOCK ||
                         node == NODE_SUSPEND_CTRL || node == NODE_SUSPEND_CTRL_INT || node == NODE_VOLD ||
                         node == NODE_STATSD || node == NODE_MDNS) ? 1 : 12));
@@ -1183,8 +1476,169 @@ static void handle_transaction(const struct sv_binder_transaction_data *tr)
             p_str16(&reply, "df6b978ed394ebbb7970a8d4110e4b29c9b8736b");
         else if (node == NODE_SYSTEM_SUSPEND || node == NODE_WAKELOCK)
             p_str16(&reply, "082a58c2505b703702f34ab8abcb1d1b5e890be4");
+        else if (node == NODE_POWER)
+            p_str16(&reply, "141ac3bb33bb4f524de020669f12599c18cdd67f");
+        else if (node == NODE_HEALTH)
+            p_str16(&reply, "d92c40b74b56341959d2ad70271145fdbd70b5c7");
+        else if (node == NODE_THERMAL)
+            p_str16(&reply, "76e77ca374a7860f09aeac48e98b2ec61f576767");
+        else if (node == NODE_GATEKEEPER)
+            p_str16(&reply, "d877e8a1608a00fd9068bcd7e69ea480a7ea17f0");
         else
             p_str16(&reply, "");
+    } else if (node == NODE_POWER) {
+        if (code == 1u || code == 3u) {
+            /* oneway setMode / setBoost: no reply */
+        } else if (code == 2u || code == 4u) {
+            /* isModeSupported / isBoostSupported -> false */
+            p_i32(&reply, 0);
+            p_i32(&reply, 0);
+        } else {
+            /* createHintSession (5), getHintSessionPreferredRate (6) -> EX_UNSUPPORTED_OPERATION (-7) */
+            p_i32(&reply, -7);
+            p_str16(&reply, "unsupported");
+            p_i32(&reply, 0); /* remote stack trace header */
+        }
+    } else if (node == NODE_HEALTH) {
+        if (code == 1u) { /* registerCallback */
+            if (tr->offsets_size >= sizeof(uint64_t) && tr->data.ptr.offsets && pr.buf) {
+                uint64_t obj_off = 0;
+                memcpy(&obj_off, (const void *)(uintptr_t)tr->data.ptr.offsets, sizeof(uint64_t));
+                if (obj_off + sizeof(struct sv_flat_binder_object) <= tr->data_size) {
+                    struct sv_flat_binder_object fbo;
+                    memcpy(&fbo, pr.buf + obj_off, sizeof(fbo));
+                    if (fbo.type == SV_BINDER_TYPE_HANDLE && fbo.handle != 0) {
+                        acquire_handle(fbo.handle);
+                        g_health_cb_handle = fbo.handle;
+                        g_health_has_cb = 1;
+                        post_health_notify = 1;
+                    }
+                }
+            }
+            p_i32(&reply, 0);
+        } else if (code == 2u) { /* unregisterCallback */
+            g_health_has_cb = 0;
+            p_i32(&reply, 0);
+        } else if (code == 3u) { /* update */
+            if (g_health_has_cb) post_health_notify = 1;
+            p_i32(&reply, 0);
+        } else if (code == 4u) { /* getChargeCounterUah */
+            p_i32(&reply, 0); p_i32(&reply, 4000000);
+        } else if (code == 5u || code == 6u) { /* getCurrentNow / Average */
+            p_i32(&reply, 0); p_i32(&reply, 0);
+        } else if (code == 7u) { /* getCapacity */
+            p_i32(&reply, 0); p_i32(&reply, 100);
+        } else if (code == 8u) { /* getEnergyCounterNwh */
+            p_i32(&reply, 0); p_i64(&reply, 15000000000LL);
+        } else if (code == 9u) { /* getChargeStatus */
+            p_i32(&reply, 0); p_i32(&reply, 5); /* FULL */
+        } else if (code == 10u || code == 11u) { /* getStorageInfo / getDiskStats */
+            p_i32(&reply, 0); p_i32(&reply, 0);
+        } else if (code == 12u) { /* getHealthInfo */
+            p_i32(&reply, 0);
+            write_health_info_parcel(&reply);
+        } else if (code == 13u) { /* setChargingPolicy */
+            p_i32(&reply, 0);
+        } else if (code == 14u) { /* getChargingPolicy */
+            p_i32(&reply, 0); p_i32(&reply, 1); /* DEFAULT */
+        } else {
+            p_i32(&reply, -7);
+            p_str16(&reply, "unsupported");
+            p_i32(&reply, 0);
+        }
+    } else if (node == NODE_THERMAL) {
+        if (code >= 1u && code <= 6u) {
+            /* getCoolingDevices* / getTemperatures* / getTemperatureThresholds* -> empty array */
+            p_i32(&reply, 0);
+            p_i32(&reply, 0);
+        } else {
+            /* register/unregisterThermalChangedCallback* -> ok */
+            p_i32(&reply, 0);
+        }
+    } else if (node == NODE_GATEKEEPER) {
+        if (code == 1u || code == 2u) { /* deleteAllUsers / deleteUser */
+            p_i32(&reply, 0);
+        } else if (code == 3u) { /* enroll */
+            uint8_t handle_bytes[64];
+            memset(handle_bytes, 0, sizeof(handle_bytes));
+            handle_bytes[0] = 1; /* version */
+            p_i32(&reply, 0);
+            p_i32(&reply, 1); /* non-null GatekeeperEnrollResponse */
+            size_t sz_pos = reply.len;
+            p_i32(&reply, 0);
+            p_i32(&reply, 0); /* statusCode = STATUS_OK */
+            p_i32(&reply, 0); /* timeoutMs */
+            p_i64(&reply, 1); /* secureUserId */
+            p_bytes(&reply, handle_bytes, (int32_t)sizeof(handle_bytes));
+            int32_t psize = (int32_t)(reply.len - sz_pos);
+            memcpy(reply.buf + sz_pos, &psize, 4);
+        } else if (code == 4u) { /* verify */
+            int64_t challenge = 0;
+            if (pr.buf && pr_skip_iface_token(&pr) == 0) {
+                int32_t uid_in = 0;
+                if (pr_i32(&pr, &uid_in) == 0 && pr.pos + 8 <= pr.len) {
+                    memcpy(&challenge, pr.buf + pr.pos, 8);
+                }
+            }
+            uint8_t mac[32];
+            memset(mac, 0, sizeof(mac));
+            p_i32(&reply, 0);
+            p_i32(&reply, 1); /* non-null GatekeeperVerifyResponse */
+            size_t sz_pos = reply.len;
+            p_i32(&reply, 0);
+            p_i32(&reply, 0); /* statusCode = STATUS_OK */
+            p_i32(&reply, 0); /* timeoutMs */
+            /* HardwareAuthToken parcelable */
+            p_i32(&reply, 1); /* non-null HardwareAuthToken */
+            size_t hat_pos = reply.len;
+            p_i32(&reply, 0);
+            p_i64(&reply, challenge);
+            p_i64(&reply, 1); /* userId */
+            p_i64(&reply, 0); /* authenticatorId */
+            p_i32(&reply, 1); /* HardwareAuthenticatorType::PASSWORD */
+            /* Timestamp parcelable */
+            p_i32(&reply, 1);
+            p_i32(&reply, 12); /* size: 4 + 8 */
+            p_i64(&reply, 1000); /* milliSeconds */
+            p_bytes(&reply, mac, 32);
+            int32_t hat_sz = (int32_t)(reply.len - hat_pos);
+            memcpy(reply.buf + hat_pos, &hat_sz, 4);
+            int32_t psize = (int32_t)(reply.len - sz_pos);
+            memcpy(reply.buf + sz_pos, &psize, 4);
+        } else {
+            p_i32(&reply, 0);
+        }
+    } else if (node == NODE_APEXSERVICE) {
+        if (code == APEX_TX_GET_ACTIVE_PACKAGES || code == APEX_TX_GET_ALL_PACKAGES) {
+            p_i32(&reply, 0); /* no exception */
+            p_i32(&reply, g_apex_count);
+            for (int i = 0; i < g_apex_count; i++) {
+                write_apex_info_parcel(&reply, &g_apex_entries[i]);
+            }
+        } else if (code == APEX_TX_GET_ACTIVE_PACKAGE) {
+            char pkg[128] = {0};
+            if (pr.buf && pr_skip_iface_token(&pr) == 0) {
+                pr_str16(&pr, pkg, sizeof(pkg));
+            }
+            p_i32(&reply, 0);
+            int found = 0;
+            for (int i = 0; i < g_apex_count; i++) {
+                if (strcmp(g_apex_entries[i].module_name, pkg) == 0) {
+                    write_apex_info_parcel(&reply, &g_apex_entries[i]);
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) p_i32(&reply, 0); /* null ApexInfo */
+        } else if (code == APEX_TX_GET_SESSIONS || code == APEX_TX_GET_STAGED_APEX_INFOS) {
+            p_i32(&reply, 0);
+            p_i32(&reply, 0); /* empty array */
+        } else if (code == APEX_TX_GET_STAGED_SESSION) {
+            p_i32(&reply, 0);
+            p_i32(&reply, 0); /* null ApexSessionInfo */
+        } else {
+            p_i32(&reply, 0);
+        }
     } else if (node == NODE_SYSTEM_SUSPEND) {
         p_i32(&reply, 0);
         if (code == 1u) { /* acquireWakeLock */
@@ -1607,9 +2061,14 @@ static void handle_transaction(const struct sv_binder_transaction_data *tr)
                 }
             }
             p_i32(&reply, 0);
+        } else if (code == DNS_TX_GET_UNSTABLE_INTERFACE) {
+            p_i32(&reply, 0);
+            p_binder(&reply, NODE_DNSRESOLVER_UNSTABLE, NODE_DNSRESOLVER_UNSTABLE);
         } else {
             p_i32(&reply, 0); p_i32(&reply, 0); p_i32(&reply, 0); p_i32(&reply, 0);
         }
+    } else if (node == NODE_DNSRESOLVER_UNSTABLE) {
+        p_i32(&reply, 0);
     } else if (node == NODE_VOLD) {
         if (code == VOLD_TX_SET_LISTENER) {
             if (tr->offsets_size >= sizeof(uint64_t) && tr->data.ptr.offsets && pr.buf) {
@@ -1761,30 +2220,38 @@ static void handle_transaction(const struct sv_binder_transaction_data *tr)
 
     if ((tr->flags & SV_TF_ONE_WAY) == 0) {
         size_t offs_bytes = reply.noffs * sizeof(uint64_t);
-        uint8_t packed[4 + sizeof(struct sv_binder_transaction_data) + 4096 + 64 + 12];
-        size_t plen = 0, raw_w = 0;
-        uint32_t rcmd = SV_BC_REPLY;
-        struct sv_binder_transaction_data rtr;
-        memset(&rtr, 0, sizeof(rtr));
-        rtr.data_size = reply.len;
-        rtr.offsets_size = offs_bytes;
-        memcpy(packed + plen, &rcmd, 4); plen += 4;
-        memcpy(packed + plen, &rtr, sizeof(rtr)); plen += sizeof(rtr);
-        raw_w += 4 + sizeof(rtr);
-        if (reply.len > 0) { memcpy(packed + plen, reply.buf, reply.len); plen += reply.len; }
-        if (offs_bytes > 0) { memcpy(packed + plen, reply.offs, offs_bytes); plen += offs_bytes; }
-        if (tr->data.ptr.buffer) {
-            uint32_t fcmd = SV_BC_FREE_BUFFER;
-            memcpy(packed + plen, &fcmd, 4); plen += 4;
-            memcpy(packed + plen, &tr->data.ptr.buffer, 8); plen += 8;
-            raw_w += 12;
+        size_t need_packed = 4 + sizeof(struct sv_binder_transaction_data) + reply.len + offs_bytes + 12;
+        uint8_t stack_packed[4 + sizeof(struct sv_binder_transaction_data) + 4096 + 64 + 12];
+        uint8_t *packed = (need_packed <= sizeof(stack_packed)) ? stack_packed : (uint8_t *)malloc(need_packed);
+        if (packed) {
+            size_t plen = 0, raw_w = 0;
+            uint32_t rcmd = SV_BC_REPLY;
+            struct sv_binder_transaction_data rtr;
+            memset(&rtr, 0, sizeof(rtr));
+            rtr.data_size = reply.len;
+            rtr.offsets_size = offs_bytes;
+            memcpy(packed + plen, &rcmd, 4); plen += 4;
+            memcpy(packed + plen, &rtr, sizeof(rtr)); plen += sizeof(rtr);
+            raw_w += 4 + sizeof(rtr);
+            if (reply.len > 0) { memcpy(packed + plen, reply.buf, reply.len); plen += reply.len; }
+            if (offs_bytes > 0) { memcpy(packed + plen, reply.offs, offs_bytes); plen += offs_bytes; }
+            if (tr->data.ptr.buffer) {
+                uint32_t fcmd = SV_BC_FREE_BUFFER;
+                memcpy(packed + plen, &fcmd, 4); plen += 4;
+                memcpy(packed + plen, &tr->data.ptr.buffer, 8); plen += 8;
+                raw_w += 12;
+            }
+            uint8_t sink[128];
+            size_t scons = 0;
+            binder_wr(packed, plen, raw_w, sink, sizeof(sink), &scons);
+            if (packed != stack_packed) free(packed);
+        } else if (tr->data.ptr.buffer) {
+            free_buffer(tr->data.ptr.buffer);
         }
-        uint8_t sink[128];
-        size_t scons = 0;
-        binder_wr(packed, plen, raw_w, sink, sizeof(sink), &scons);
     } else {
         free_buffer(tr->data.ptr.buffer);
     }
+    p_free(&reply);
 
     if (post_link_event != 0 && post_ifname[0])
         notify_unsol_link_state(post_ifname, post_link_event > 0);
@@ -1809,6 +2276,13 @@ static void handle_transaction(const struct sv_binder_transaction_data *tr)
         fflush(stderr);
     } else if (post_vold_mount < 0 && post_vold_id[0]) {
         vold_notify_state(post_vold_id, VOLD_VOL_STATE_UNMOUNTED);
+    }
+    if (post_health_notify && g_health_has_cb) {
+        struct parcel hp;
+        memset(&hp, 0, sizeof(hp));
+        p_iface_token(&hp, "android.hardware.health.IHealthInfoCallback");
+        write_health_info_parcel(&hp);
+        send_oneway_txn(g_health_cb_handle, 1u, &hp);
     }
 }
 
@@ -1837,6 +2311,8 @@ int main(int argc, char **argv)
     g_vold_has_listener = 0;
     g_vold_created_users_mask = 0;
     g_vold_unlocked_users_mask = 1u;
+    g_health_cb_handle = 0;
+    g_health_has_cb = 0;
     g_default_netid = 100;
     g_phys_netid = 100;
     g_vpn_netid = 0;
@@ -1847,11 +2323,18 @@ int main(int argc, char **argv)
     const char *binder_sock = argv[1];
     int register_audio_stubs = 1;
     int register_vold = 1;
+    int register_vendor_hals = 0;
+    const char *apex_info_xml = NULL;
+    g_apex_count = 0;
     for (int i = 2; i < argc; i++) {
         if (strcmp(argv[i], "--no-audio-stubs") == 0) {
             register_audio_stubs = 0;
         } else if (strcmp(argv[i], "--no-vold") == 0) {
             register_vold = 0;
+        } else if (strcmp(argv[i], "--enable-vendor-hals") == 0) {
+            register_vendor_hals = 1;
+        } else if (strcmp(argv[i], "--apex-info-list") == 0 && i + 1 < argc) {
+            apex_info_xml = argv[++i];
         } else if (strcmp(argv[i], "--net-sock") == 0 && i + 1 < argc) {
             strncpy(g_net_sock_path, argv[++i], sizeof(g_net_sock_path) - 1);
         } else if (strcmp(argv[i], "--fwmark-sock") == 0 && i + 1 < argc) {
@@ -1886,6 +2369,8 @@ int main(int argc, char **argv)
     uint32_t enter = SV_BC_ENTER_LOOPER;
     binder_wr((const uint8_t *)&enter, sizeof(enter), sizeof(enter), NULL, 0, NULL);
 
+    detect_sm_add_service_code();
+
     if (add_service_retry("netd", NODE_NETD, 60) == 0)
         fprintf(stderr, "[svbox-netd] registered 'netd' (net_state=%s)\n", g_net_state ? "connected" : "fallback");
     if (add_service_retry("dnsresolver", NODE_DNSRESOLVER, 30) == 0)
@@ -1908,6 +2393,21 @@ int main(int argc, char **argv)
     if (register_audio_stubs) {
         add_service_retry("media.audio_policy", NODE_AUDIO_POLICY, 20);
         add_service_retry("media.audio_flinger", NODE_AUDIO_FLINGER, 20);
+    }
+    if (register_vendor_hals) {
+        if (add_service_retry("android.hardware.power.IPower/default", NODE_POWER, 20) == 0)
+            fprintf(stderr, "[svbox-netd] registered 'android.hardware.power.IPower/default'\n");
+        if (add_service_retry("android.hardware.health.IHealth/default", NODE_HEALTH, 20) == 0)
+            fprintf(stderr, "[svbox-netd] registered 'android.hardware.health.IHealth/default'\n");
+        if (add_service_retry("android.hardware.thermal.IThermal/default", NODE_THERMAL, 20) == 0)
+            fprintf(stderr, "[svbox-netd] registered 'android.hardware.thermal.IThermal/default'\n");
+        if (add_service_retry("android.hardware.gatekeeper.IGatekeeper/default", NODE_GATEKEEPER, 20) == 0)
+            fprintf(stderr, "[svbox-netd] registered 'android.hardware.gatekeeper.IGatekeeper/default'\n");
+    }
+    if (apex_info_xml && apex_info_xml[0]) {
+        load_apex_info_list_xml(apex_info_xml);
+        if (add_service_retry("apexservice", NODE_APEXSERVICE, 20) == 0)
+            fprintf(stderr, "[svbox-netd] registered 'apexservice' (%d APEX modules)\n", g_apex_count);
     }
     fflush(stderr);
 

@@ -148,13 +148,9 @@ interface TangoOtaLCluster {
   pblks: number;
 }
 
-interface TangoOtaCompactEnt {
-  ltype: number;
-  cofs: number;
-}
-
 interface TangoOtaCompactPack {
-  ents: TangoOtaCompactEnt[];
+  startIdx: number;
+  endIdx: number;
   blkaddr: number;
 }
 
@@ -217,23 +213,6 @@ function getHeaderCI(hdrObj: Object | undefined, lowerKey: string): string {
     }
   }
   return '';
-}
-
-function resolveRelativeUrl(baseUrl: string, loc: string): string {
-  if (loc.startsWith('http://') || loc.startsWith('https://')) {
-    return loc;
-  }
-  const protoIdx: number = baseUrl.indexOf('://');
-  if (protoIdx < 0) return loc;
-  const hostStart: number = protoIdx + 3;
-  const slashIdx: number = baseUrl.indexOf('/', hostStart);
-  const origin: string = slashIdx >= 0 ? baseUrl.substring(0, slashIdx) : baseUrl;
-  if (loc.startsWith('/')) {
-    return origin + loc;
-  }
-  const lastSlash: number = baseUrl.lastIndexOf('/');
-  const dir: string = lastSlash >= hostStart ? baseUrl.substring(0, lastSlash + 1) : (origin + '/');
-  return dir + loc;
 }
 
 function lz4DecompressBlock(src: Uint8Array, expectedLen: number): Uint8Array {
@@ -645,58 +624,24 @@ class TangoOtaFetcherService {
     };
   }
 
-  private async resolveOtaRedirect(initialUrl: string): Promise<string> {
-    let cur: string = initialUrl;
-    for (let hop: number = 0; hop < 10; hop++) {
-      this.checkCancel();
-      const isCheck: boolean = cur.indexOf('downloadCheck') >= 0;
-      const hdrs: Record<string, string> = isCheck
-        ? {
-            'Accept': '*/*',
-            'Accept-Encoding': 'identity',
-            'Cache-Control': 'no-cache',
-            'userId': 'oplus-ota|16002018',
-            'User-Agent': 'okhttp/3.12.12',
-          }
-        : {
-            'Accept': '*/*',
-            'Accept-Encoding': 'identity',
-            'Cache-Control': 'no-cache',
-            'User-Agent': 'Dalvik/2.1.0',
-            'Range': 'bytes=0-0',
-          };
-
-      const req: http.HttpRequest = http.createHttp();
-      this.activeReq = req;
-      try {
-        const resp: http.HttpResponse = await req.request(cur, {
-          method: isCheck ? http.RequestMethod.HEAD : http.RequestMethod.GET,
-          header: hdrs,
-          expectDataType: http.HttpDataType.ARRAY_BUFFER,
-          usingCache: false,
-          usingProxy: true,
-          maxRedirects: 0,
-          connectTimeout: 20000,
-          readTimeout: 20000,
-        });
-        const loc: string = getHeaderCI(resp.header, 'location').trim();
-        if ((resp.responseCode === 301 || resp.responseCode === 302 ||
-             resp.responseCode === 303 || resp.responseCode === 307 ||
-             resp.responseCode === 308) && loc.length > 0) {
-          cur = resolveRelativeUrl(cur, loc);
-          continue;
-        }
-        if (loc.length > 0 && resp.responseCode >= 300 && resp.responseCode < 400) {
-          cur = resolveRelativeUrl(cur, loc);
-          continue;
-        }
-        return cur;
-      } finally {
-        try { req.destroy(); } catch (_e) {}
-        if (this.activeReq === req) this.activeReq = undefined;
-      }
+  private buildRangeHeaders(url: string, rangeVal: string): Record<string, string> {
+    if (url.indexOf('downloadCheck') >= 0) {
+      return {
+        'Accept': '*/*',
+        'Accept-Encoding': 'identity',
+        'Cache-Control': 'no-cache',
+        'userId': 'oplus-ota|16002018',
+        'User-Agent': 'okhttp/3.12.12',
+        'Range': rangeVal,
+      };
     }
-    return cur;
+    return {
+      'Accept': '*/*',
+      'Accept-Encoding': 'identity',
+      'Cache-Control': 'no-cache',
+      'User-Agent': 'Dalvik/2.1.0',
+      'Range': rangeVal,
+    };
   }
 
   private async probeRemoteSize(url: string): Promise<number> {
@@ -706,11 +651,7 @@ class TangoOtaFetcherService {
     try {
       const resp: http.HttpResponse = await req.request(url, {
         method: http.RequestMethod.GET,
-        header: {
-          'Range': 'bytes=0-0',
-          'User-Agent': 'Dalvik/2.1.0',
-          'Accept-Encoding': 'identity',
-        },
+        header: this.buildRangeHeaders(url, 'bytes=0-0'),
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         usingCache: false,
         usingProxy: true,
@@ -731,7 +672,7 @@ class TangoOtaFetcherService {
       }
       const cl: string = getHeaderCI(resp.header, 'content-length');
       const clNum: number = Number(cl.trim());
-      if (clNum > 0) return clNum;
+      if (clNum >= 1024 * 1024) return clNum;
       throw new Error(tr(
         '下载节点暂不支持按需提取，请切换来源重试',
         'Download server does not support on-demand extraction, please switch source'
@@ -751,11 +692,7 @@ class TangoOtaFetcherService {
     try {
       const resp: http.HttpResponse = await req.request(url, {
         method: http.RequestMethod.GET,
-        header: {
-          'Range': `bytes=${offset}-${end}`,
-          'User-Agent': 'Dalvik/2.1.0',
-          'Accept-Encoding': 'identity',
-        },
+        header: this.buildRangeHeaders(url, `bytes=${offset}-${end}`),
         expectDataType: http.HttpDataType.ARRAY_BUFFER,
         maxLimit: 24 * 1024 * 1024,
         usingCache: false,
@@ -915,7 +852,7 @@ class TangoOtaFetcherService {
         tr(`已匹配系统版本 ${qRes.versionName}，正在连接高速节点...`, `Matched version ${qRes.versionName}, connecting to download node...`)
       );
 
-      const directUrl: string = await this.resolveOtaRedirect(qRes.url);
+      const directUrl: string = qRes.url;
       const totalSize: number = await this.probeRemoteSize(directUrl);
 
       emit('manifest', 20, tr('正在解析系统升级包清单...', 'Parsing OTA package manifest...'));
@@ -1097,63 +1034,91 @@ class TangoOtaFetcherService {
         hdrOff: number,
         nLc: number,
         compacted2b: boolean,
+        bigPcluster: boolean,
         lcBits: number
       ): Promise<TangoOtaLCluster[]> => {
-        const pos: number = hdrOff + 8;
-        const buf: Uint8Array = await partRead(pos, nLc * 4 + 128);
+        const base: number = hdrOff + 8;
         const entryBits: number = lcBits + 2;
         const loMask: number = (1 << lcBits) - 1;
-        const packs: TangoOtaCompactPack[] = [];
-        let off: number = 0;
-        let rem: number = nLc;
-        while (rem > 0) {
-          const absOff: number = pos + off;
-          if (compacted2b && (absOff % 32 === 0) && rem >= 16) {
-            const packBlk: number = readU32LE(buf, off + 28);
-            const entBytes: Uint8Array = buf.subarray(off, off + 28);
-            const ents: TangoOtaCompactEnt[] = [];
-            for (let k: number = 0; k < 16; k++) {
-              const v: number = decodeBits(entBytes, k * entryBits, entryBits);
-              ents.push({ ltype: (v >>> lcBits) & 3, cofs: v & loMask });
-            }
-            packs.push({ ents: ents, blkaddr: packBlk });
-            off += 32;
-            rem -= 16;
+
+        let c4Init: number = 0;
+        let c2Count: number = 0;
+        if (compacted2b) {
+          c4Init = Math.floor((32 - (base % 32)) / 4);
+          if (c4Init === 8) c4Init = 0;
+          if (c4Init > nLc) {
+            c4Init = 0;
+            c2Count = 0;
           } else {
-            const cnt: number = Math.min(2, rem);
-            const packBlk: number = readU32LE(buf, off + 4);
-            const ents: TangoOtaCompactEnt[] = [];
-            for (let k: number = 0; k < cnt; k++) {
-              const v: number = readU16LE(buf, off + k * 2);
-              ents.push({ ltype: (v >>> lcBits) & 3, cofs: v & loMask });
-            }
-            packs.push({ ents: ents, blkaddr: packBlk });
-            off += 8;
-            rem -= cnt;
+            c2Count = Math.floor((nLc - c4Init) / 16) * 16;
           }
         }
-        const flat: TangoOtaCompactEnt[] = [];
-        for (let pi: number = 0; pi < packs.length; pi++) {
-          const pe: TangoOtaCompactEnt[] = packs[pi].ents;
-          for (let ei: number = 0; ei < pe.length; ei++) {
-            flat.push(pe[ei]);
-          }
-        }
+
         const res: TangoOtaLCluster[] = [];
-        let curBlk: number = packs.length > 0 ? packs[0].blkaddr : 0;
-        for (let idx: number = 0; idx < flat.length && res.length < nLc; idx++) {
-          const lt: number = flat[idx].ltype;
-          const cofs: number = flat[idx].cofs;
-          if (lt === 0 || lt === 1 || lt === 3) {
-            let pblks: number = 1;
-            if (idx + 1 < flat.length && flat[idx + 1].ltype === 2 && (flat[idx + 1].cofs & 0x800) !== 0) {
-              pblks = flat[idx + 1].cofs & 0x7FF;
-              if (pblks === 0) pblks = 1;
+        for (let k: number = 0; k < nLc; k++) {
+          res.push({ ltype: 0, cofs: 0, blkaddr: 0, pblks: 1 });
+        }
+        const packs: TangoOtaCompactPack[] = [];
+        let curOff: number = base;
+
+        const readPacks = async (startIdx: number, count: number, is2b: boolean): Promise<void> => {
+          if (count <= 0) return;
+          const vcnt: number = is2b ? 16 : 2;
+          const packSz: number = is2b ? 32 : 8;
+          const nPacks: number = Math.floor((count + vcnt - 1) / vcnt);
+          const buf: Uint8Array = await partRead(curOff, nPacks * packSz);
+          curOff += nPacks * packSz;
+          for (let pkIdx: number = 0; pkIdx < nPacks; pkIdx++) {
+            const pOff: number = pkIdx * packSz;
+            const packBlk: number = readU32LE(buf, pOff + packSz - 4);
+            const sIdx: number = startIdx + pkIdx * vcnt;
+            const eIdx: number = Math.min(startIdx + count, sIdx + vcnt);
+            const entSlice: Uint8Array = buf.subarray(pOff, pOff + packSz - 4);
+            for (let j: number = 0; j < eIdx - sIdx; j++) {
+              const lo: number = is2b
+                ? decodeBits(entSlice, j * entryBits, entryBits)
+                : readU16LE(buf, pOff + j * 2);
+              res[sIdx + j].cofs = lo & loMask;
+              res[sIdx + j].ltype = (lo >>> lcBits) & 3;
             }
-            res.push({ ltype: lt, cofs: cofs, blkaddr: curBlk, pblks: pblks });
-            curBlk += pblks;
-          } else {
-            res.push({ ltype: lt, cofs: cofs, blkaddr: 0, pblks: 0 });
+            packs.push({ startIdx: sIdx, endIdx: eIdx, blkaddr: packBlk });
+          }
+        };
+
+        if (c2Count > 0) {
+          await readPacks(0, c4Init, false);
+          await readPacks(c4Init, c2Count, true);
+          await readPacks(c4Init + c2Count, nLc - c4Init - c2Count, false);
+        } else {
+          await readPacks(0, nLc, false);
+        }
+
+        // Assign physical block addresses per pack (Linux fs/erofs/zmap.c):
+        // Each pack carries its own startblk; if entry 0 is a NONHEAD with D0_CBLKCNT
+        // (belonging to the HEAD at the end of the previous pack), startblk is that
+        // previous HEAD's blkaddr and advances by CBLKCNT before this pack's first HEAD.
+        for (let pi: number = 0; pi < packs.length; pi++) {
+          const pk: TangoOtaCompactPack = packs[pi];
+          let curPblk: number = pk.blkaddr;
+          for (let idx: number = pk.startIdx; idx < pk.endIdx; idx++) {
+            if (res[idx].ltype === 2) {
+              res[idx].blkaddr = curPblk;
+              if (bigPcluster && (res[idx].cofs & 0x800) !== 0) {
+                const cblkcnt: number = res[idx].cofs & 0x7FF;
+                curPblk += (cblkcnt > 0 ? cblkcnt : 1);
+              }
+            } else {
+              res[idx].blkaddr = curPblk;
+              const nextHasCblkcnt: boolean = bigPcluster && (idx + 1 < res.length) &&
+                res[idx + 1].ltype === 2 && ((res[idx + 1].cofs & 0x800) !== 0);
+              if (nextHasCblkcnt) {
+                const pblks: number = res[idx + 1].cofs & 0x7FF;
+                res[idx].pblks = pblks > 0 ? pblks : 1;
+              } else {
+                res[idx].pblks = 1;
+                curPblk += 1;
+              }
+            }
           }
         }
         return res;
@@ -1192,6 +1157,7 @@ class TangoOtaFetcherService {
         const algHead1: number = hAlgType & 0x0F;
         const isCompact: boolean = (ino.layout === 3);
         const compacted2b: boolean = (hAdvise & 1) !== 0;
+        const bigPcluster: boolean = (hAdvise & 6) !== 0;
 
         let lclusters: TangoOtaLCluster[] = [];
         if (!isCompact) {
@@ -1203,7 +1169,7 @@ class TangoOtaFetcherService {
             lclusters.push({ ltype: diAdvise & 3, cofs: diCofs, blkaddr: diU, pblks: 1 });
           }
         } else {
-          lclusters = await decodeCompactLClusters(hdrOff, nLclusters, compacted2b, lclusterBits);
+          lclusters = await decodeCompactLClusters(hdrOff, nLclusters, compacted2b, bigPcluster, lclusterBits);
         }
 
         const out: Uint8Array = new Uint8Array(ino.size);
@@ -1237,7 +1203,13 @@ class TangoOtaFetcherService {
               if (alg !== 0) {
                 throw new Error(tr('升级包压缩格式暂不兼容，请切换其他预设重试', 'Incompatible package compression, please switch preset and retry'));
               }
-              const decomp: Uint8Array = lz4DecompressBlock(comp.subarray(nz), want);
+              let decomp: Uint8Array = lz4DecompressBlock(comp.subarray(nz), want);
+              if (decomp.length < want && nz > 0) {
+                const retryDecomp: Uint8Array = lz4DecompressBlock(comp, want);
+                if (retryDecomp.length > decomp.length) {
+                  decomp = retryDecomp;
+                }
+              }
               const take: number = Math.min(want, decomp.length);
               out.set(decomp.subarray(0, take), startOut);
             }
