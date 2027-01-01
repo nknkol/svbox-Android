@@ -1,7 +1,6 @@
 import { AbilityConstant, Configuration, ConfigurationConstant, UIAbility, Want } from '@kit.AbilityKit';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { display, window } from '@kit.ArkUI';
-import { image } from '@kit.ImageKit';
 import native from 'libentry.so';
 import { applyImmersiveDecor, updateDecorButtonTheme } from '../common/WindowHelper';
 import { isPcDevice } from '../common/DeviceProfile';
@@ -26,7 +25,6 @@ const TAG = 'SvboxAndroid';
 
 export default class EntryAbility extends UIAbility {
   private mainWindow: window.Window | undefined = undefined;
-  private launchSeq: number = 0;
 
   private updateAvoidArea(win: window.Window): void {
     try {
@@ -68,201 +66,16 @@ export default class EntryAbility extends UIAbility {
     }
   }
 
-  private applyWant(want: Want, isNewWant: boolean): void {
+  private applyWant(want: Want, _isNewWant: boolean): void {
     if (want && want.action === 'ohos.want.action.sendData') {
       handleIncomingHarmonyShare(this.context, this.context.filesDir, want).catch(() => {});
       return;
     }
-    const rawAuto: Object | undefined = want.parameters ? want.parameters['autoStart'] : undefined;
-    const rawUiMode: Object | undefined = want.parameters ? want.parameters['uiMode'] : undefined;
-    const rawGpu: Object | undefined = want.parameters ? want.parameters['gpuMode'] : undefined;
-    const rawRes: Object | undefined = want.parameters ? want.parameters['resolution'] : undefined;
-    const rawHz: Object | undefined = want.parameters ? want.parameters['refreshRate'] : undefined;
-    const rawSetHz: Object | undefined = want.parameters ? want.parameters['setRefreshRate'] : undefined;
-    const rawSnap: Object | undefined = want.parameters ? want.parameters['snapPath'] : undefined;
-    const rawCmd: Object | undefined = want.parameters ? want.parameters['guestCmd'] : undefined;
-    const rawCmdOut: Object | undefined = want.parameters ? want.parameters['guestCmdOut'] : undefined;
-    const rawDump: Object | undefined = want.parameters ? want.parameters['dumpProcs'] : undefined;
-    const rawTap: Object | undefined = want.parameters ? want.parameters['injectTap'] : undefined;
-    const rawRoot: Object | undefined = want.parameters ? want.parameters['enableRoot'] : undefined;
-    const rawSyscall: Object | undefined = want.parameters ? want.parameters['syscallMode'] : undefined;
-    const rawExecMode: Object | undefined = want.parameters ? want.parameters['executionMode'] : undefined;
-    const rawDiskGb: Object | undefined = want.parameters ? want.parameters['diskLimitGb'] : undefined;
-    const rawMemMb: Object | undefined = want.parameters ? want.parameters['memLimitMb'] : undefined;
-    const rawGms: Object | undefined = want.parameters ? want.parameters['enableGms'] : undefined;
-    const rawForm: Object | undefined = want.parameters ? want.parameters['deviceForm'] : undefined;
-    const rawInstId: Object | undefined = want.parameters ? want.parameters['instanceId'] : undefined;
-    const rawShareApk: Object | undefined = want.parameters ? want.parameters['shareApk'] : undefined;
-    const rawStopInst: Object | undefined = want.parameters ? want.parameters['stopInstance'] : undefined;
     const rawOpenNav: Object | undefined = want.parameters ? want.parameters['openNav'] : undefined;
     if (typeof rawOpenNav === 'string' && (rawOpenNav === 'wall' || rawOpenNav === 'apps' || rawOpenNav === 'devices')) {
       AppStorage.setOrCreate<string>('requestedNav', rawOpenNav);
       AppStorage.setOrCreate<number>('requestedNavSeq', (AppStorage.get<number>('requestedNavSeq') ?? 0) + 1);
     }
-    const rawWallStart: Object | undefined = want.parameters ? want.parameters['wallStart'] : undefined;
-    if (typeof rawWallStart === 'string' && rawWallStart.length > 0) {
-      AppStorage.setOrCreate<string>('requestedWallStart', rawWallStart);
-      AppStorage.setOrCreate<number>('requestedWallStartSeq', (AppStorage.get<number>('requestedWallStartSeq') ?? 0) + 1);
-    }
-    const rawDisplayHost: Object | undefined = want.parameters ? want.parameters['displayHost'] : undefined;
-    if (typeof rawDisplayHost === 'string' && (rawDisplayHost === 'embedded' || rawDisplayHost === 'standalone')) {
-      AppStorage.setOrCreate<string>('requestedDisplayHost', rawDisplayHost);
-    }
-    const autoStr: string = typeof rawAuto === 'string' ? rawAuto : '';
-    const uiModeStr: string = typeof rawUiMode === 'string' ? rawUiMode : '';
-    const gpuStr: string = typeof rawGpu === 'string' ? rawGpu : '';
-    const resStr: string = typeof rawRes === 'string' ? rawRes : '';
-    const hzStr: string = typeof rawHz === 'string' ? rawHz : (typeof rawHz === 'number' ? String(rawHz) : '');
-    const setHzStr: string = typeof rawSetHz === 'string' ? rawSetHz : (typeof rawSetHz === 'number' ? String(rawSetHz) : '');
-    const snapStr: string = typeof rawSnap === 'string' ? rawSnap : '';
-    const cmdStr: string = typeof rawCmd === 'string' ? rawCmd : '';
-    const cmdOutStr: string = typeof rawCmdOut === 'string' ? rawCmdOut : '';
-    const dumpStr: string = typeof rawDump === 'string' ? rawDump : '';
-    const tapStr: string = typeof rawTap === 'string' ? rawTap : '';
-    const rootStr: string = typeof rawRoot === 'string' ? rawRoot : (typeof rawRoot === 'boolean' ? String(rawRoot) : '');
-    const syscallStr: string = typeof rawSyscall === 'string' ? rawSyscall : '';
-    const execModeStr: string = typeof rawExecMode === 'string' ? rawExecMode : '';
-    const diskGbStr: string = typeof rawDiskGb === 'string' ? rawDiskGb : (typeof rawDiskGb === 'number' ? String(rawDiskGb) : '');
-    const memMbStr: string = typeof rawMemMb === 'string' ? rawMemMb : (typeof rawMemMb === 'number' ? String(rawMemMb) : '');
-    const gmsStr: string = typeof rawGms === 'string' ? rawGms : (typeof rawGms === 'boolean' ? String(rawGms) : '');
-    const formStr: string = typeof rawForm === 'string' ? rawForm : '';
-    const instIdStr: string = typeof rawInstId === 'string' ? rawInstId : '';
-    if (formStr === 'pc' || formStr === 'tablet' || formStr === 'foldable' || formStr === 'phone' || formStr === 'mobile') {
-      AppStorage.setOrCreate<string>('deviceFormOverride', formStr);
-    }
-    if (instIdStr.length > 0) {
-      AppStorage.setOrCreate<string>('requestedInstanceId', instIdStr);
-    }
-
-    if (setHzStr.length > 0 && autoStr.length === 0) {
-      const hz: number = Number(setHzStr);
-      if (hz === 30 || hz === 45 || hz === 60 || hz === 90 || hz === 120) {
-        AppStorage.setOrCreate<number>('refreshRate', hz);
-        native.setRefreshRate(hz);
-      }
-      return;
-    }
-
-    const shareApkStr: string = typeof rawShareApk === 'string' ? rawShareApk : '';
-    const stopInstStr: string = typeof rawStopInst === 'string' ? rawStopInst : '';
-    if (shareApkStr.length > 0 && autoStr.length === 0) {
-      native.addSharedAppAsync(this.context.filesDir, shareApkStr, '').catch(() => {});
-      return;
-    }
-    if (stopInstStr.length > 0 && autoStr.length === 0) {
-      native.daemonStopAsync(stopInstStr).catch(() => {});
-      native.sendInstanceCtrlAsync(this.context.tempDir, stopInstStr, 'STOP', 15000).catch(() => {});
-      return;
-    }
-
-    if (cmdStr.length > 0 && autoStr.length === 0) {
-      if (native.getStatus(false).running && instIdStr.length === 0) {
-        native.runGuestCmd(cmdStr, cmdOutStr);
-      } else {
-        const targetId: string = instIdStr.length > 0 ? instIdStr : 'inst_0';
-        native.sendInstanceCtrlAsync(
-          this.context.tempDir,
-          targetId,
-          `GUEST_CMD ${cmdOutStr}\t${cmdStr}`,
-          30000
-        ).catch(() => {});
-      }
-      return;
-    }
-    if (dumpStr.length > 0 && autoStr.length === 0) {
-      native.dumpProcs(dumpStr);
-      return;
-    }
-    if (tapStr.length > 0 && autoStr.length === 0) {
-      const parts: string[] = tapStr.split(',');
-      if (parts.length === 2) {
-        const x: number = Number(parts[0]);
-        const y: number = Number(parts[1]);
-        if (!Number.isNaN(x) && !Number.isNaN(y)) {
-          native.injectTap(x, y);
-        }
-      }
-      return;
-    }
-
-    if (snapStr.length > 0 && autoStr.length === 0) {
-      this.captureWindowSnapshot(snapStr);
-      return;
-    }
-
-    if (uiModeStr === 'multiwindow' || uiModeStr === 'emulator') {
-      AppStorage.setOrCreate<string>('requestedUiMode', uiModeStr);
-    }
-    if (gpuStr.length > 0) {
-      AppStorage.setOrCreate<string>('gpuMode', gpuStr);
-    }
-    if (rootStr === 'true' || rootStr === 'false') {
-      AppStorage.setOrCreate<string>('requestedEnableRoot', rootStr);
-    }
-    if (syscallStr === 'adaptive' || syscallStr === 'pure_seccomp' ||
-        syscallStr === 'hybrid' || syscallStr === 'inline') {
-      AppStorage.setOrCreate<string>('requestedSyscallMode', syscallStr);
-    }
-    if (execModeStr.length > 0) {
-      AppStorage.setOrCreate<string>('requestedExecutionMode', 'native');
-      native.setExecutionMode('native');
-    }
-    if (diskGbStr.length > 0) {
-      const gb: number = Number(diskGbStr);
-      if (gb === 8 || gb === 16 || gb === 32 || gb === 64 || gb === 128) {
-        AppStorage.setOrCreate<number>('requestedDiskLimitGb', gb);
-      }
-    }
-    if (memMbStr.length > 0) {
-      const mb: number = Number(memMbStr);
-      if (mb >= 1024 && mb <= 32768) {
-        AppStorage.setOrCreate<number>('requestedMemLimitMb', mb);
-      }
-    }
-    if (gmsStr === 'true' || gmsStr === 'false') {
-      AppStorage.setOrCreate<string>('requestedEnableGms', gmsStr);
-    }
-    if (resStr.length > 0) {
-      AppStorage.setOrCreate<string>('resolution', resStr);
-    }
-    if (hzStr.length > 0) {
-      const hz: number = Number(hzStr);
-      if (hz === 30 || hz === 45 || hz === 60 || hz === 90 || hz === 120) {
-        AppStorage.setOrCreate<number>('refreshRate', hz);
-        AppStorage.setOrCreate<number>('requestedRefreshRate', hz);
-      }
-    }
-    if (autoStr.length > 0 || !isNewWant) {
-      AppStorage.setOrCreate<string>('autoStart', autoStr);
-    }
-    if (isNewWant && autoStr.length > 0) {
-      this.launchSeq += 1;
-      AppStorage.setOrCreate<number>('launchSeq', this.launchSeq);
-    }
-  }
-
-  private captureWindowSnapshot(outPath: string): void {
-    if (!this.mainWindow) {
-      hilog.error(0x0000, TAG, 'captureWindowSnapshot: mainWindow unavailable');
-      return;
-    }
-    this.mainWindow.snapshot().then((pm: image.PixelMap) => {
-      pm.getImageInfo().then((info: image.ImageInfo) => {
-        const w: number = info.size.width;
-        const h: number = info.size.height;
-        const buf: ArrayBuffer = new ArrayBuffer(w * h * 4);
-        pm.readPixelsToBufferSync(buf);
-        const ok: boolean = native.saveRawSnapshot(outPath, w, h, buf);
-        hilog.info(0x0000, TAG, 'Snapshot saved %{public}s (%{public}dx%{public}d fmt=%{public}d ok=%{public}d)',
-          outPath, w, h, info.pixelFormat, ok ? 1 : 0);
-        pm.release();
-      }).catch((err: Error) => {
-        hilog.error(0x0000, TAG, 'snapshot getImageInfo failed: %{public}s', String(err));
-        pm.release();
-      });
-    }).catch((err: Error) => {
-      hilog.error(0x0000, TAG, 'window.snapshot failed: %{public}s', String(err));
-    });
   }
 
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {

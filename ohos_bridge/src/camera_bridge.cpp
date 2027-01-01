@@ -1235,7 +1235,7 @@ bool CameraBridge::Start(const std::string& sockPath) {
         close(fd);
         return false;
     }
-    chmod(sockPath_.c_str(), 0666);
+    chmod(sockPath_.c_str(), 0600);
     listenFd_ = fd;
     running_.store(true);
     acceptThread_ = std::thread(&CameraBridge::AcceptLoop, this);

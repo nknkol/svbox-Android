@@ -3160,7 +3160,7 @@ void HybridJitServer::RunServerLoop(int listenFd, HybridJitConfig cfg, HybridJit
                         if (bind(ctlFd, reinterpret_cast<struct sockaddr*>(&addr),
                                  static_cast<socklen_t>(offsetof(struct sockaddr_un, sun_path) + cfg.aotCtlSockPath.size() + 1)) == 0 &&
                             listen(ctlFd, 16) == 0) {
-                            (void)chmod(cfg.aotCtlSockPath.c_str(), 0666);
+                            (void)chmod(cfg.aotCtlSockPath.c_str(), 0600);
                         } else {
                             close(ctlFd); ctlFd = -1;
                         }

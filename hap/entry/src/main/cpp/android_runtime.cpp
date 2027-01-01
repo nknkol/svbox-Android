@@ -6007,8 +6007,8 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
     unlink((runBase_ + "/ksu_state.bin").c_str());
     MkdirP(ipcDir + "/icons");
     MkdirP(dataBase_ + "/icons");
-    chmod(ipcDir.c_str(), 0777);
-    chmod((dataBase_ + "/icons").c_str(), 0777);
+    chmod(ipcDir.c_str(), 0755);
+    chmod((dataBase_ + "/icons").c_str(), 0755);
     {
         std::lock_guard<std::mutex> lk(mu_);
         wmSockPath_ = ipcDir + "/wm_agent.sock";
@@ -7304,10 +7304,10 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             }
         }
         // Native Android 14 64-bit adbd:
-        //  - allowRoot=true: listens on TCP targetAdbPort + /dev/socket/adbd + TLS wireless debugging
+        //  - allowRoot=true: listens on loopback-only TCP targetAdbPort + /dev/socket/adbd + TLS wireless debugging
         //  - allowRoot=false: secure TLS-only mode (service.adb.tcp.port=-1), wakes on Wireless Debugging
         if (FileExists(rootfs_ + "/system/apex/com.android.adbd/bin/adbd")) {
-            int adbdFd = MakeListenUnix(sockDir + "/adbd", SOCK_SEQPACKET, 0666);
+            int adbdFd = MakeListenUnix(sockDir + "/adbd", SOCK_SEQPACKET, 0600);
             if (adbdFd >= 0) {
                 std::lock_guard<std::mutex> lk(procMu_);
                 ownedFds_.push_back(adbdFd);
@@ -7317,6 +7317,13 @@ void AndroidRuntime::BootWorker(std::string mode, int32_t width, int32_t height)
             if (adbdFd >= 0) {
                 adbdCmd.push_back("-e");
                 adbdCmd.push_back("ANDROID_SOCKET_adbd=" + std::to_string(adbdFd));
+            }
+            if (allowRoot && targetAdbPort > 0) {
+                // Keep unauthenticated root TCP ADB strictly loopback-only (127.0.0.1)
+                // so it is never exposed on LAN/public Wi-Fi; authenticated TLS Wireless
+                // Debugging on dynamic ports continues to work over Wi-Fi.
+                adbdCmd.push_back("--loopback-bind-port");
+                adbdCmd.push_back(std::to_string(targetAdbPort));
             }
             adbdCmd.push_back("--");
             adbdCmd.push_back("system/bin/sh");

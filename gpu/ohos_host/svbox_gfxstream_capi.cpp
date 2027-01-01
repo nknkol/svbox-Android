@@ -1184,7 +1184,7 @@ int svbox_gfx_init(int32_t width, int32_t height, int mode, const char* sockPath
             std::strncpy(psa.sun_path, st.presentSockPath.c_str(), sizeof(psa.sun_path) - 1);
         }
         if (bind(pfd, reinterpret_cast<struct sockaddr*>(&psa), psaLen) == 0 && listen(pfd, 32) == 0) {
-            if (!isAbstract) chmod(st.presentSockPath.c_str(), 0666);
+            if (!isAbstract) chmod(st.presentSockPath.c_str(), 0600);
             st.presentListenFd = pfd;
             st.presentThread = std::thread(PresentServerLoop);
             GFX_LOGI("Secondary display present server listening on %s", st.presentSockPath.c_str());

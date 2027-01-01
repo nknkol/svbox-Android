@@ -152,7 +152,7 @@
         "orientation": "auto_rotation_unspecified",
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
-        "exported": true
+        "exported": false
       },
       {
         "name": "EmulatorWindowAbility",
@@ -169,7 +169,7 @@
         "orientation": "auto_rotation_unspecified",
         "startWindowIcon": "$media:startIcon",
         "startWindowBackground": "$color:start_window_background",
-        "exported": true
+        "exported": false
       }
     ],
     "extensionAbilities": [

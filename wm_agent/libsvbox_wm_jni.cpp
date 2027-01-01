@@ -321,7 +321,7 @@ Java_org_svbox_wm_SvboxWmAgent_nativeListenUnix(JNIEnv* env, jclass, jstring jPa
         return -1;
     }
     if (!isAbstract) {
-        chmod(p.c_str(), 0666);
+        chmod(p.c_str(), 0600);
     }
     return fd;
 }

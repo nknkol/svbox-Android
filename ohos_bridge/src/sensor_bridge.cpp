@@ -582,7 +582,7 @@ bool SensorBridge::Start(const std::string& sockPath) {
         close(fd);
         return false;
     }
-    chmod(sockPath.c_str(), 0666);
+    chmod(sockPath.c_str(), 0600);
 
     if (listen(fd, 4) != 0) {
         OB_LOG_WARN("SvboxSensor", "listen(%s) failed: errno=%d", sockPath.c_str(), errno);

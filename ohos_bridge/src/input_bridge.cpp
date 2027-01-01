@@ -513,7 +513,7 @@ void InputBridge::RunServer(EvdevServer* srv) {
         close(sfd);
         return;
     }
-    chmod(srv->sockPath.c_str(), 0666);
+    chmod(srv->sockPath.c_str(), 0600);
     srv->listenFd = sfd;
     OB_LOG_INFO("SvboxInput", "InputBridge listening on %s", srv->sockPath.c_str());
 

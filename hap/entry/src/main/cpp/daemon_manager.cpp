@@ -397,7 +397,7 @@ void StartChildFastInputServer(const std::string& sockPath) {
         close(fd);
         return;
     }
-    chmod(sockPath.c_str(), 0666);
+    chmod(sockPath.c_str(), 0600);
     g_fastInFd = fd;
     g_fastInPath = sockPath;
     g_fastInStop.store(false);

@@ -174,9 +174,43 @@ function resolveUtdForFile(fileName: string, mime: string): string {
   return utd.UniformDataType.FILE;
 }
 
+function safeReqId(raw: string | undefined): string {
+  const s: string = (raw ?? '').trim();
+  if (s.length === 0 || s.length > 64) return '';
+  return /^[A-Za-z0-9_-]+$/.test(s) ? s : '';
+}
+
 function safeCleanRel(rel: string): string {
-  if (rel.length === 0 || rel.includes('..') || rel.startsWith('/')) return '';
+  if (rel.length === 0 || rel.includes('..') || rel.includes('\\') ||
+      rel.includes('\0') || rel.startsWith('/')) {
+    return '';
+  }
   return rel;
+}
+
+function resolveSafeBridgeFile(bridgeDir: string, rawRel: string): string {
+  const rel: string = safeCleanRel(rawRel);
+  if (rel.length === 0) return '';
+  const segs: string[] = rel.split('/');
+  let cur: string = bridgeDir;
+  for (let i: number = 0; i < segs.length; i++) {
+    const seg: string = segs[i];
+    if (seg.length === 0 || seg === '.' || seg === '..') return '';
+    cur = `${cur}/${seg}`;
+    try {
+      const st: fs.Stat = fs.lstatSync(cur);
+      if (st.isSymbolicLink()) {
+        hilog.warn(0x0000, TAG, 'Blocked symlink in host_bridge path: %{public}s', rel);
+        return '';
+      }
+      if (i + 1 === segs.length && !st.isFile()) {
+        return '';
+      }
+    } catch (_e) {
+      return '';
+    }
+  }
+  return cur;
 }
 
 function sanitizeIncomingFileName(raw: string, fallback: string): string {
@@ -211,7 +245,7 @@ export async function handleHostShareEvent(instanceId: string, b64Json: string):
     hilog.error(0x0000, TAG, 'handleHostShareEvent parse error: %{public}s', String(e));
     return;
   }
-  const reqId: string = payload.reqId ?? String(Date.now());
+  const reqId: string = safeReqId(payload.reqId) || String(Date.now());
   if (!markReqHandled(`share_${reqId}`)) return;
 
   const bridgeDir: string = resolveBridgeHostDir(instanceId);
@@ -224,11 +258,9 @@ export async function handleHostShareEvent(instanceId: string, b64Json: string):
 
   for (let i: number = 0; i < files.length; i++) {
     const f: BridgeShareFile = files[i];
-    const rel: string = safeCleanRel(f.rel ?? '');
-    if (rel.length === 0) continue;
-    const hostPath: string = `${bridgeDir}/${rel}`;
+    const hostPath: string = resolveSafeBridgeFile(bridgeDir, f.rel ?? '');
+    if (hostPath.length === 0) continue;
     try {
-      if (!fs.accessSync(hostPath)) continue;
       const uriStr: string = fileUri.getUriFromPath(hostPath);
       const name: string = f.name && f.name.length > 0 ? f.name : `file_${i}`;
       const mime: string = f.mime ?? '*/*';
@@ -303,7 +335,7 @@ export async function handleHostPickEvent(instanceId: string, b64Json: string): 
   } catch (_e) {
     return;
   }
-  const reqId: string = payload.reqId ?? '';
+  const reqId: string = safeReqId(payload.reqId);
   if (reqId.length === 0 || !markReqHandled(`pick_${reqId}`)) return;
 
   const bridgeDir: string = resolveBridgeHostDir(instanceId);
@@ -347,20 +379,18 @@ export async function handleHostSaveEvent(instanceId: string, b64Json: string): 
   } catch (_e) {
     return;
   }
-  const reqId: string = payload.reqId ?? String(Date.now());
+  const reqId: string = safeReqId(payload.reqId) || String(Date.now());
   if (!markReqHandled(`save_${reqId}`)) return;
 
   const ctx: common.UIAbilityContext | undefined = getActiveBridgeContext();
   if (!ctx) return;
 
-  const rel: string = safeCleanRel(payload.rel ?? '');
-  if (rel.length === 0) return;
   const bridgeDir: string = resolveBridgeHostDir(instanceId);
-  const hostPath: string = `${bridgeDir}/${rel}`;
+  const hostPath: string = resolveSafeBridgeFile(bridgeDir, payload.rel ?? '');
+  if (hostPath.length === 0) return;
   const suggestedName: string = payload.name && payload.name.length > 0 ? payload.name : `export_${reqId}.bin`;
 
   try {
-    if (!fs.accessSync(hostPath)) return;
     await exportFileViaPicker(ctx, hostPath, suggestedName);
     hilog.info(0x0000, TAG, 'SAF export completed for %{public}s', suggestedName);
   } catch (e) {

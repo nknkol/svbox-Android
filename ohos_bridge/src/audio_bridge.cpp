@@ -727,7 +727,7 @@ void AudioBridge::ServerLoop() {
         close(sfd);
         return;
     }
-    chmod(sockPath_.c_str(), 0666);
+    chmod(sockPath_.c_str(), 0600);
     listenFd_ = sfd;
     OB_LOG_WARN("SvboxAudio", "AudioBridge listening on %s (full-duplex playback + mic)", sockPath_.c_str());
 

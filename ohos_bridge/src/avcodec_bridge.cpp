@@ -454,7 +454,7 @@ bool AvcodecBridge::Start(const std::string& sockPath, const std::string& status
         close(fd);
         return false;
     }
-    chmod(sockPath_.c_str(), 0666);
+    chmod(sockPath_.c_str(), 0600);
     if (listen(fd, 16) != 0) {
         VDEC_LOGE("listen() failed: errno=%d", errno);
         close(fd);

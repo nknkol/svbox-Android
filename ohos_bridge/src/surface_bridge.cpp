@@ -475,7 +475,7 @@ void SurfaceBridge::FbServerLoop(std::string sockPath, int32_t defaultW, int32_t
         close(sfd);
         return;
     }
-    chmod(sockPath.c_str(), 0666);
+    chmod(sockPath.c_str(), 0600);
     fbListenFd_ = sfd;
     OB_LOG_INFO("SvboxSurface", "Generic RGBA framebuffer listening on %s (%dx%d)",
                 sockPath.c_str(), defaultW, defaultH);

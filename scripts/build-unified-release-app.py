@@ -94,7 +94,7 @@ def load_signing_material(bundle_name: str):
     profile_file, profile_json = find_matching_release_profile(bundle_name)
     cert_file = os.path.join(SIGNING_DIR, cfg["certFile"])
     if not os.path.exists(cert_file):
-        for alt in ("release.cer"):
+        for alt in ("release.cer",):
             cand = os.path.join(SIGNING_DIR, alt)
             if os.path.exists(cand):
                 cert_file = cand

@@ -280,7 +280,7 @@ void UsbBridge::RunServer(VdevServer* srv) {
         close(sfd);
         return;
     }
-    chmod(srv->sockPath.c_str(), 0666);
+    chmod(srv->sockPath.c_str(), 0600);
     srv->listenFd = sfd;
     OB_LOG_INFO("SvboxUsb", "UsbBridge listening on %s", srv->sockPath.c_str());
 
